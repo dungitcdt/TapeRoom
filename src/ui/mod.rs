@@ -1212,7 +1212,7 @@ mod tests {
         s.click("Settings");
         // The box is measured in its first frames.
         (0..20).for_each(|_| s.frame(vec![]));
-        for (page, content) in [("Shortcuts", "Play or stop"), ("Audio device", "Driver type"), ("Language", "English"), ("Overview", "Not connected")] {
+        for (page, content) in [("Shortcuts", "Play or stop"), ("Audio device", "Driver type"), ("Language", "English"), ("About", "Le Tien Dung"), ("Overview", "Not connected")] {
             s.click(page);
             s.frame(vec![]);
             s.find(content);

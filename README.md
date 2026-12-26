@@ -125,3 +125,7 @@ Early development. Expect rough edges, and keep copies of important recordings.
 ## Changed libraries
 
 `vendor/epaint` and `vendor/egui_glow` are copies of version 0.38.1 (MIT or Apache-2.0) with small changes for ClearType text, marked `TapeRoom` in the code. When you update egui, carry these changes over.
+
+## Author
+
+TapeRoom is made by Le Tien Dung.

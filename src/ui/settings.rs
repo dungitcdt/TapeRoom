@@ -19,10 +19,11 @@ pub enum Page {
     Wallpaper,
     Language,
     Shortcuts,
+    About,
 }
 
 impl Page {
-    pub const ALL: [Page; 8] = [Page::Overview, Page::Audio, Page::AppAudio, Page::Plugins, Page::Themes, Page::Wallpaper, Page::Language, Page::Shortcuts];
+    pub const ALL: [Page; 9] = [Page::Overview, Page::Audio, Page::AppAudio, Page::Plugins, Page::Themes, Page::Wallpaper, Page::Language, Page::Shortcuts, Page::About];
 
     fn look(self) -> (&'static str, &'static str, &'static str) {
         match self {
@@ -34,6 +35,7 @@ impl Page {
             Page::Wallpaper => (icon::PICTURE, tr("Wallpaper"), tr("A picture behind the whole window")),
             Page::Language => (icon::GLOBE, tr("Language"), tr("Changes at once, without a restart")),
             Page::Shortcuts => (icon::KEYBOARD, tr("Shortcuts"), tr("Keys that work anywhere in the main window")),
+            Page::About => (icon::INFO, tr("About"), tr("The program and who made it")),
         }
     }
 }
@@ -141,6 +143,7 @@ impl App {
                 }
             }
             Page::Shortcuts => shortcuts(ui, theme),
+            Page::About => about(ui, theme),
         }
     }
 
@@ -463,6 +466,27 @@ fn preview(p: &Painter, t: &Theme, rect: Rect) {
         p.rect_filled(part(x + 3.0, knob, x + 8.0, knob + 4.0), 1, *t.text);
         p.rect_filled(part(x + 11.0, knob + 2.0, x + 13.0, 85.0), 0, *t.meter_low);
     }
+}
+
+fn about(ui: &mut Ui, theme: &Theme) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
+    let p = ui.painter();
+    let mark = Rect::from_min_size(rect.min + vec2(2.0, 6.0), vec2(62.0, 44.0));
+    theme.accent_fill(p, mark, 9, 1.0);
+    for x in [-14.0, 14.0] {
+        p.circle_filled(mark.center() + vec2(x, 0.0), 8.2, *theme.panel);
+    }
+    let x = mark.right() + 16.0;
+    p.text(pos2(x, mark.center().y - 10.0), Align2::LEFT_CENTER, "TapeRoom", strong(20.0), *theme.text);
+    p.text(pos2(x, mark.center().y + 13.0), Align2::LEFT_CENTER, tr("Multitrack recording for Windows"), FontId::proportional(12.0), *theme.text_dim);
+    let author = env!("CARGO_PKG_AUTHORS");
+    Grid::new("about").num_columns(2).spacing(vec2(28.0, 8.0)).show(ui, |ui| {
+        for (name, value) in [(tr("Author"), author.to_string()), (tr("Version"), env!("CARGO_PKG_VERSION").into()), (tr("Copyright"), format!("© 2026 {author}"))] {
+            ui.label(RichText::new(name).color(*theme.text_dim));
+            ui.label(value);
+            ui.end_row();
+        }
+    });
 }
 
 fn shortcuts(ui: &mut Ui, theme: &Theme) {

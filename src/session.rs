@@ -2152,6 +2152,8 @@ mod tests {
         // Beside a project of its own, not among the recordings of whoever runs the tests.
         let dir = std::env::temp_dir().join(format!("taperoom-freeze-{}", std::process::id()));
         s.path = Some(dir.join("test.taperoom"));
+        // Whether a sound card is free must not matter.
+        (s.config.audio.backend, s.config.audio.asio_driver) = (crate::audio::Backend::Asio, "none".into());
         let id = s.project.tracks[0].id;
         s.add_builtin(Chain::Track(id), fx::Kind::Saturation);
         s.project.tracks[0].gain_db = 3.0;
@@ -2161,7 +2163,8 @@ mod tests {
         s.freeze(id);
         for _ in 0..1000 {
             s.update();
-            if s.export.is_none() && !s.importing() {
+            // The file is read once something asks for it.
+            if s.export.is_none() && s.build_graph(true).tracks[0].clips.iter().all(|c| c.len > 48_000) && !s.importing() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));

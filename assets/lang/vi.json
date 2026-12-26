@@ -518,5 +518,11 @@
   "Unfreeze": "Bỏ đóng băng",
   "Ungroup": "Bỏ nhóm",
   "{} is no longer frozen, so that its plugins can be heard.": "{} không còn đóng băng nữa, để nghe được plugin.",
-  "{} was changed, so it is no longer frozen.": "{} đã bị sửa nên không còn đóng băng nữa."
+  "{} was changed, so it is no longer frozen.": "{} đã bị sửa nên không còn đóng băng nữa.",
+  "About": "Giới thiệu",
+  "Author": "Tác giả",
+  "Copyright": "Bản quyền",
+  "Multitrack recording for Windows": "Phần mềm thu âm nhiều track cho Windows",
+  "The program and who made it": "Thông tin về chương trình và tác giả",
+  "Version": "Phiên bản"
 }

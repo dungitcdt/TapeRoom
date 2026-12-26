@@ -29,6 +29,7 @@ pub mod icon {
     pub const PEOPLE: &str = "\u{E716}";
     pub const CHAT: &str = "\u{E8F2}";
     pub const LIVE: &str = "\u{E93E}";
+    pub const INFO: &str = "\u{E946}";
     pub const HOME: &str = "\u{E80F}";
     pub const NEXT: &str = "\u{E76C}";
     pub const ADD: &str = "\u{E710}";
