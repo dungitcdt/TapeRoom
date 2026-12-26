@@ -47,6 +47,13 @@ pub struct Theme {
     pub background: Color,
     pub lane: Color,
     pub panel: Color,
+    /// Menu, toolbar and status bar.
+    pub toolbar: Color,
+    /// Track headers and mixer strips.
+    pub header: Color,
+    /// Position display and other readouts.
+    pub lcd: Color,
+    pub lcd_text: Color,
     /// Buttons and fields.
     pub control: Color,
     pub control_hover: Color,
@@ -76,28 +83,32 @@ impl Default for Theme {
         Theme {
             name: "Tape".into(),
             dark: true,
-            background: c(0x1b1a19),
-            lane: c(0x232120),
-            panel: c(0x2b2928),
-            control: c(0x3a3735),
-            control_hover: c(0x4a4643),
-            outline: c(0x45413e),
-            text: c(0xece7e1),
-            text_dim: c(0xa39c95),
-            text_on_color: c(0x171615),
-            accent: c(0xe8a14b),
+            background: c(0x161718),
+            lane: c(0x1d1e20),
+            panel: c(0x242628),
+            toolbar: c(0x2b2d30),
+            header: c(0x2a2c2f),
+            lcd: c(0x111213),
+            lcd_text: c(0xf3c887),
+            control: c(0x393c40),
+            control_hover: c(0x474b50),
+            outline: c(0x121314),
+            text: c(0xdfe1e4),
+            text_dim: c(0x9a9ea4),
+            text_on_color: c(0x121314),
+            accent: c(0xe9a045),
             record: c(0xf0574b),
             mute: c(0x6fb3e0),
             solo: c(0xf2cc4d),
             play: c(0x7ccf7a),
-            grid: c(0x2c2a28),
-            grid_bar: c(0x3d3a37),
-            playhead: c(0xfff3df),
+            grid: c(0x26282a),
+            grid_bar: c(0x36393c),
+            playhead: c(0xffffff),
             meter_low: c(0x6cc070),
             meter_mid: c(0xe6c84f),
             meter_high: c(0xf0574b),
-            tracks: [0xd98e4a, 0x5fa8a0, 0xb77fb5, 0x7d9fd3, 0xa5b45c, 0xd4776f].map(c).to_vec(),
-            rounding: 4,
+            tracks: [0x4f9fd8, 0x4db39e, 0x8fb84e, 0xd9b13f, 0xdd8446, 0xd4626b, 0xb86fc0, 0x8179d6, 0x7f93a8, 0x4bb6c9].map(c).to_vec(),
+            rounding: 3,
         }
     }
 }
@@ -107,46 +118,53 @@ pub fn built_in() -> Vec<Theme> {
         Theme::default(),
         Theme {
             name: "Midnight".into(),
-            background: c(0x10141c),
-            lane: c(0x161b25),
-            panel: c(0x1c2330),
-            control: c(0x2a3345),
-            control_hover: c(0x38445b),
-            outline: c(0x344056),
+            background: c(0x0d1119),
+            lane: c(0x131924),
+            panel: c(0x19202d),
+            toolbar: c(0x1e2635),
+            header: c(0x1d2533),
+            lcd: c(0x090c12),
+            lcd_text: c(0x9bd3ff),
+            control: c(0x2b3548),
+            control_hover: c(0x38455d),
+            outline: c(0x090c12),
             text: c(0xe3e9f4),
             text_dim: c(0x93a0b8),
             text_on_color: c(0x0c1018),
             accent: c(0x5cb8ff),
-            grid: c(0x1e2532),
-            grid_bar: c(0x2f3a4e),
+            grid: c(0x1a212e),
+            grid_bar: c(0x2a3447),
             playhead: c(0xffffff),
-            tracks: [0x4fa3e0, 0x59c3a5, 0xa58be6, 0xe08bb0, 0xe0b05a, 0x7fc46b].map(c).to_vec(),
             ..Theme::default()
         },
         Theme {
             name: "Daylight".into(),
             dark: false,
-            background: c(0xdcdfe3),
-            lane: c(0xeceef0),
-            panel: c(0xf7f8f9),
-            control: c(0xe0e4e8),
-            control_hover: c(0xd0d6dc),
-            outline: c(0xb9c0c8),
+            background: c(0xc9cdd2),
+            lane: c(0xe6e8ea),
+            panel: c(0xeff1f2),
+            toolbar: c(0xe2e5e8),
+            header: c(0xf4f5f6),
+            lcd: c(0x23282d),
+            lcd_text: c(0xbfe3f5),
+            control: c(0xd6dade),
+            control_hover: c(0xc6ccd2),
+            outline: c(0xb4bac1),
             text: c(0x1f2529),
-            text_dim: c(0x5c666f),
+            text_dim: c(0x535c64),
             text_on_color: c(0xffffff),
             accent: c(0x0b6e99),
             record: c(0xc8322b),
             mute: c(0x2f78b7),
             solo: c(0x9a6a00),
             play: c(0x2c7d3a),
-            grid: c(0xdfe2e5),
-            grid_bar: c(0xc3c9cf),
+            grid: c(0xd9dcdf),
+            grid_bar: c(0xbec4c9),
             playhead: c(0x111111),
             meter_low: c(0x3b9a4a),
             meter_mid: c(0xd3a51c),
             meter_high: c(0xc8322b),
-            tracks: [0xe0a468, 0x74bdb4, 0xc79ac6, 0x93b2e0, 0xb7c673, 0xe59a92].map(c).to_vec(),
+            tracks: [0x5fa9dd, 0x57b9a5, 0x97bd5b, 0xdcb84e, 0xe19158, 0xdc757d, 0xbf80c7, 0x8f88dc, 0x8c9fb2, 0x5bbfd0].map(c).to_vec(),
             ..Theme::default()
         },
     ]
@@ -192,13 +210,13 @@ impl Theme {
         v.weak_text_color = Some(*self.text_dim);
         v.panel_fill = *self.panel;
         v.window_fill = *self.panel;
-        v.window_stroke = Stroke::new(1.0, *self.outline);
+        v.window_stroke = hair(*self.outline);
         v.window_corner_radius = CornerRadius::same(self.rounding + 2);
         v.menu_corner_radius = CornerRadius::same(self.rounding + 2);
         v.extreme_bg_color = *self.background;
         v.faint_bg_color = *self.lane;
         v.selection.bg_fill = self.accent.gamma_multiply(0.45);
-        v.selection.stroke = Stroke::new(1.0, *self.text);
+        v.selection.stroke = hair(*self.text);
         v.hyperlink_color = *self.accent;
         v.warn_fg_color = *self.solo;
         v.error_fg_color = *self.record;
@@ -212,15 +230,150 @@ impl Theme {
         ] {
             state.bg_fill = *fill;
             state.weak_bg_fill = *fill;
-            state.bg_stroke = Stroke::new(1.0, *line);
-            state.fg_stroke = Stroke::new(1.0, *self.text);
+            state.bg_stroke = hair(*line);
+            state.fg_stroke = hair(*self.text);
             state.corner_radius = CornerRadius::same(self.rounding);
         }
         w.inactive.bg_stroke = Stroke::NONE;
+        w.hovered.bg_stroke = Stroke::NONE;
+        w.active.bg_stroke = Stroke::NONE;
+        w.open.bg_stroke = Stroke::NONE;
+        // egui grows hovered widgets by default, which reads as jitter here.
+        w.hovered.expansion = 0.0;
+        w.active.expansion = 0.0;
+        // Fits letters to whole pixels in height only (see `install_fonts`): sharp lines, untouched shapes.
+        v.text_options.font_hinting = true;
+        // egui thickens light text by default, which turns smooth edges into steps.
+        v.text_options.color_transfer_function = egui::epaint::FontColorTransferFunction::Gamma(0.8);
+        v.text_options.subpixel_binning = true;
+        v.window_shadow = egui::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(90) };
+        v.popup_shadow = egui::Shadow { offset: [0, 3], blur: 10, spread: 0, color: Color32::from_black_alpha(80) };
+        v.button_frame = true;
         // The theme decides, not the Windows light or dark setting.
         ctx.set_theme(if self.dark { egui::Theme::Dark } else { egui::Theme::Light });
         ctx.set_visuals(v);
+        ctx.global_style_mut(|s| {
+            use egui::{FontId, TextStyle, vec2};
+            s.text_styles = [
+                (TextStyle::Small, FontId::proportional(10.5)),
+                (TextStyle::Body, FontId::proportional(12.0)),
+                (TextStyle::Button, FontId::proportional(12.0)),
+                (TextStyle::Heading, strong(13.0)),
+                (TextStyle::Monospace, digits(12.0)),
+            ]
+            .into();
+            s.spacing.item_spacing = vec2(6.0, 4.0);
+            s.spacing.button_padding = vec2(8.0, 3.0);
+            s.spacing.interact_size = vec2(28.0, 20.0);
+            s.spacing.icon_width = 13.0;
+            s.spacing.icon_width_inner = 7.0;
+            s.spacing.icon_spacing = 5.0;
+            s.spacing.menu_margin = egui::Margin::same(4);
+            s.spacing.window_margin = egui::Margin::same(12);
+            s.spacing.scroll = egui::style::ScrollStyle { bar_width: 8.0, ..egui::style::ScrollStyle::thin() };
+            s.interaction.tooltip_delay = 0.4;
+        });
     }
+}
+
+/// Semibold text, for names and headings.
+pub fn strong(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name("strong".into()))
+}
+/// Even-width numerals that do not jump about while they count.
+pub fn digits(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name("digits".into()))
+}
+/// Real pixels per point of the main window.
+static SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Remembers the scale of the screen; true if it changed.
+pub fn set_scale(pixels_per_point: f32) -> bool {
+    let bits = pixels_per_point.to_bits();
+    SCALE.swap(bits, std::sync::atomic::Ordering::Relaxed) != bits
+}
+
+/// A width that covers whole pixels of the screen. In points, a line of 1 is 1.5 pixels at 150%,
+/// which spreads into its neighbours and looks blurred. Here it is 1 pixel, and 2 from 200% on.
+pub fn px(width: f32) -> f32 {
+    let scale = f32::from_bits(SCALE.load(std::sync::atomic::Ordering::Relaxed));
+    if scale > 0.0 { width * scale.floor().max(1.0) / scale } else { width }
+}
+
+/// The thinnest sharp line.
+pub fn hair(color: impl Into<Color32>) -> Stroke {
+    Stroke::new(px(1.0), color)
+}
+
+pub fn icons(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name("icons".into()))
+}
+
+/// Smooths text the way Windows is set to: ClearType with the stripes of this screen, or plain grey.
+/// Call it before the window opens.
+pub fn follow_windows_text_smoothing() {
+    use egui::epaint::text::{LcdText, set_lcd_text};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let read = |what| {
+        let mut value = 0u32;
+        let to = Some(&raw mut value as *mut _);
+        unsafe { SystemParametersInfoW(what, 0, to, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) }.is_ok().then_some(value)
+    };
+    let clear_type = read(SPI_GETFONTSMOOTHING).is_some_and(|on| on != 0) && read(SPI_GETFONTSMOOTHINGTYPE) == Some(FE_FONTSMOOTHINGCLEARTYPE);
+    set_lcd_text(match read(SPI_GETFONTSMOOTHINGORIENTATION) {
+        _ if !clear_type => LcdText::Off,
+        Some(FE_FONTSMOOTHINGORIENTATIONBGR) => LcdText::Bgr,
+        _ => LcdText::Rgb,
+    });
+}
+
+/// The font used unless the user chooses another.
+pub const SEGOE: &str = "Segoe UI";
+
+/// Uses the fonts of Windows, with `family` for the words; false if that one is missing.
+/// Each family falls back to the ones egui brings.
+pub fn install_fonts(ctx: &egui::Context, family: &str) -> bool {
+    use egui::{FontData, FontDefinitions, FontFamily};
+    use egui::epaint::text::{HintingTarget, SmoothHinting, VariationCoords};
+    let dir = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:/Windows".into())).join("Fonts");
+    let mut fonts = FontDefinitions::default();
+    let base = fonts.families[&FontFamily::Proportional].clone();
+    let hinted = |mut font: FontData| {
+        font.tweak.hinting_target = HintingTarget::Smooth(SmoothHinting { light: true, symmetric_rendering: true, preserve_linear_metrics: true });
+        font
+    };
+    // The chosen font, regular and bold. Fonts with one file for all weights get theirs by number.
+    let mut chosen = vec![];
+    if family != SEGOE {
+        for weight in [400, 700] {
+            if let Some((data, index)) = crate::fonts::load(family, weight) {
+                let mut font = hinted(FontData::from_blob(std::sync::Arc::new(data), index));
+                font.tweak.coords = VariationCoords::new([(b"wght", if weight == 400 { 400.0 } else { 600.0 })]);
+                let name = format!("{family} {weight}");
+                fonts.font_data.insert(name.clone(), std::sync::Arc::new(font));
+                chosen.push(name);
+            }
+        }
+    }
+    let mut add = |family: FontFamily, first: Option<&String>, files: &[&str]| {
+        let mut list: Vec<String> = first.into_iter().cloned().collect();
+        for f in files {
+            if let Ok(data) = std::fs::read(dir.join(f)) {
+                fonts.font_data.insert(f.to_string(), std::sync::Arc::new(hinted(FontData::from_owned(data))));
+                list.push(f.to_string());
+            }
+        }
+        list.extend(base.clone());
+        fonts.families.insert(family, list);
+    };
+    add(FontFamily::Proportional, chosen.first(), &["segoeui.ttf"]);
+    add(FontFamily::Name("strong".into()), chosen.last(), &["seguisb.ttf", "segoeui.ttf"]);
+    add(FontFamily::Name("digits".into()), None, &["bahnschrift.ttf", "segoeui.ttf"]);
+    // Windows 11, then Windows 10. They share the codes used here.
+    add(FontFamily::Name("icons".into()), None, &["SegoeIcons.ttf", "segmdl2.ttf"]);
+    let ok = family == SEGOE || !chosen.is_empty();
+    ctx.set_fonts(fonts);
+    ok
 }
 
 #[cfg(test)]
@@ -254,6 +407,9 @@ mod tests {
                 ("text", t.text, t.panel),
                 ("text on control", t.text, t.control),
                 ("dim text", t.text_dim, t.panel),
+                ("dim text on header", t.text_dim, t.header),
+                ("dim text on toolbar", t.text_dim, t.toolbar),
+                ("display", t.lcd_text, t.lcd),
                 ("on accent", t.text_on_color, t.accent),
                 ("on record", t.text_on_color, t.record),
                 ("on mute", t.text_on_color, t.mute),

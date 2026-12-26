@@ -110,9 +110,9 @@ fn link_test(args: &[String]) {
         [exe, ..] => {
             let (link, input) = applink::AppLink::new(exe, 48000);
             let (mut p, h) = engine::Processor::new(48000.0, Default::default());
-            let mut t = engine::GTrack { clips: vec![], input: model::Input::App, monitor: true, gain: 1.0, pan: 0.0, fx: vec![], state: engine::StripState::new() };
+            let mut t = engine::GTrack { clips: vec![], input: model::Input::App, monitor: true, gain: 1.0, pan: 0.0, fx: vec![], out: engine::Out::Master, sends: vec![], state: engine::StripState::new() };
             t.gain = 1.0;
-            let g = engine::Graph { tracks: vec![t], master_fx: vec![], master_gain: 1.0, master: engine::StripState::new(), metronome: false, bpm: 120.0, beats_per_bar: 4, loop_range: None };
+            let g = engine::Graph { tracks: vec![t], buses: vec![], dry: engine::StripState::new(), master_fx: vec![], master_gain: 1.0, master: engine::StripState::new(), metronome: false, bpm: 120.0, beats_per_bar: 4, loop_range: None };
             h.cmd.send(engine::Cmd::Graph(Box::new(g))).unwrap();
             h.cmd.send(engine::Cmd::Link(Some(input))).unwrap();
             let (mut l, mut r) = (vec![0.0; 480], vec![0.0; 480]);

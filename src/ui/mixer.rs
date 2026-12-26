@@ -1,134 +1,229 @@
-//! The mixer: one strip per track plus the master.
+//! The mixer: a narrow strip per track and bus, with the master on the right.
+//! Its effect rack and sends are shared with the inspector.
 
-use super::App;
-use super::theme::Theme;
+use super::theme::{Theme, digits, strong};
+use super::timeline::child;
 use super::widgets::*;
+use super::App;
+use crate::engine::MAX_SENDS;
+use crate::fx;
 use crate::i18n::{tr, trf};
+use crate::model::{Input, Kind, MIN_DB, SendTo};
 use crate::session::Chain;
+use crate::vst3_host::PluginInfo;
 use eframe::egui::*;
 
-const STRIP: f32 = 124.0;
+const STRIP: f32 = 96.0;
 /// Meter key of the master strip. Track ids start above it.
 pub const MASTER: u64 = 0;
+
+/// An effect on its way from the browser to a track.
+#[derive(Clone)]
+pub enum Pick {
+    Builtin(fx::Kind),
+    Vst(PluginInfo),
+}
 
 impl App {
     pub fn mixer(&mut self, ui: &mut Ui) {
         let theme = self.theme.clone();
-        // Drawn in a child so that contents a few pixels too tall cannot push the
-        // panel taller on every frame.
+        // Drawn in children of fixed size so that contents a few pixels too tall
+        // cannot push the panel taller on every frame.
         let area = ui.available_rect_before_wrap();
         ui.allocate_rect(area, Sense::hover());
-        let mut ui = ui.new_child(UiBuilder::new().max_rect(area));
-        ui.set_clip_rect(area.intersect(ui.clip_rect()));
-        let height = area.height();
-        ui.horizontal_top(|ui| {
-            self.strip(ui, &theme, Chain::Master, height);
-            ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
-                ui.horizontal_top(|ui| {
-                    for id in self.session.project.tracks.iter().map(|t| t.id).collect::<Vec<_>>() {
-                        self.strip(ui, &theme, Chain::Track(id), height - 10.0);
+        let master = area.with_min_x(area.right() - STRIP - 14.0);
+        let mut m = child(ui, "master", master, master);
+        self.strip(&mut m, &theme, Chain::Master, master);
+        let rest = area.with_max_x(master.left() - 4.0);
+        let mut ui = child(ui, "strips", rest, rest);
+        let list = |kind: Kind, app: &App| app.session.project.tracks.iter().filter(|t| t.kind == kind).map(|t| t.id).collect::<Vec<_>>();
+        let (tracks, buses) = (list(Kind::Audio, self), list(Kind::Bus, self));
+        ScrollArea::horizontal().auto_shrink([false, false]).show(&mut ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.horizontal_top(|ui| {
+                for id in tracks.iter().chain(&buses) {
+                    if buses.first() == Some(id) {
+                        ui.add_space(8.0);
+                    }
+                    let (rect, _) = ui.allocate_exact_size(vec2(STRIP, rest.height()), Sense::hover());
+                    if ui.is_rect_visible(rect) {
+                        self.strip(ui, &theme, Chain::Track(*id), rect);
+                    }
+                }
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.add_space(6.0);
+                    let tip = tr("A bus collects several tracks, or the sends of a shared reverb.");
+                    if ui.button(tr("Add bus")).on_hover_text(tip).clicked() {
+                        self.view.track = Some(self.session.project.add_bus().id);
                     }
                 });
             });
         });
     }
 
-    fn strip(&mut self, ui: &mut Ui, theme: &Theme, chain: Chain, height: f32) {
-        let (key, name, color) = match chain {
-            Chain::Master => (MASTER, tr("Master").to_string(), *theme.accent),
+    fn strip(&mut self, ui: &mut Ui, theme: &Theme, chain: Chain, rect: Rect) {
+        let (key, name, color, kind) = match chain {
+            Chain::Master => (MASTER, tr("Master").to_string(), *theme.accent, Kind::Bus),
             Chain::Track(id) => {
                 let Some(t) = self.session.project.track_mut(id) else { return };
-                (id, t.name.clone(), theme.track(t.color))
+                (id, t.name.clone(), theme.track(t.color), t.kind)
             }
         };
-        let frame = Frame::new().fill(*theme.lane).corner_radius(theme.corner()).inner_margin(7);
-        frame.show(ui, |ui| {
-            ui.push_id(key, |ui| {
-                ui.set_width(STRIP - 14.0);
-                ui.set_height(height - 14.0);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 5.0;
-                    ui.painter().rect_filled(ui.available_rect_before_wrap().with_max_y(ui.cursor().top() + 3.0), 1, color);
-                    ui.add_space(6.0);
-                    ui.add(Label::new(RichText::new(&name).strong()).truncate());
-                    let list = (height * 0.32).max(48.0);
-                    ScrollArea::vertical().max_height(list).min_scrolled_height(list).auto_shrink([false, false]).show(ui, |ui| {
-                        self.chain(ui, theme, chain);
-                    });
-                    if let Chain::Track(id) = chain
-                        && let Some(t) = self.session.project.track_mut(id)
-                    {
-                        pan(ui, theme, &mut t.pan, STRIP - 14.0, &trf("{} pan", &[&name]));
-                        ui.horizontal(|ui| {
-                            letter_toggle(ui, theme, "M", &mut t.mute, *theme.mute, tr("Mute"));
-                            letter_toggle(ui, theme, "S", &mut t.solo, *theme.solo, tr("Solo"));
-                            letter_toggle(ui, theme, "R", &mut t.armed, *theme.record, tr("Arm for recording"));
-                        });
-                    }
-                    let project = &mut self.session.project;
-                    let db = match chain {
-                        Chain::Master => &mut project.master_db,
-                        Chain::Track(id) => &mut project.track_mut(id).unwrap().volume_db,
-                    };
-                    let room = (ui.available_height() - 20.0).max(40.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(14.0);
-                        fader(ui, theme, db, vec2(30.0, room), &trf("{} volume", &[&name]));
-                        ui.add_space(8.0);
-                        self.meters.show(ui, theme, key, vec2(18.0, room));
-                    });
-                    ui.vertical_centered(|ui| ui.label(RichText::new(db_text(*db)).size(12.0).color(*theme.text_dim)));
-                });
+        let clip = rect.intersect(ui.clip_rect());
+        let selected = chain != Chain::Master && self.view.track == Some(key);
+        let bg = ui.interact(clip, ui.scope_id().with(("strip", key)), Sense::click());
+        if bg.clicked() && chain != Chain::Master {
+            self.view.track = Some(key);
+        }
+        let label = rect.with_min_y(rect.bottom() - 19.0);
+        let p = ui.painter().with_clip_rect(clip);
+        gradient(&p, rect, mix(*theme.header, color, if selected { 0.30 } else { 0.16 }), mix(*theme.header, color, if selected { 0.18 } else { 0.06 }));
+        p.rect_filled(rect.with_max_y(rect.top() + 2.0), 0, color);
+        p.rect_filled(label, 0, if selected { mix(color, Color32::WHITE, 0.25) } else { color });
+        let text = p.with_clip_rect(label.shrink2(vec2(3.0, 0.0)).intersect(clip));
+        let galley = p.layout_no_wrap(name.clone(), strong(11.0), ink_on(color));
+        // Long names keep their beginning.
+        let x = (label.center().x - galley.size().x / 2.0).max(label.left() + 4.0);
+        text.galley(pos2(x, label.center().y - galley.size().y / 2.0), galley, Color32::WHITE);
+
+        let inner = Rect::from_min_max(rect.min + vec2(5.0, 6.0), pos2(rect.right() - 5.0, label.top() - 4.0));
+        let mut ui = child(ui, ("strip", key), inner, clip);
+        let ui = &mut ui;
+        ui.spacing_mut().item_spacing = vec2(3.0, 4.0);
+        let controls = if chain == Chain::Master { 22.0 } else { 22.0 + 21.0 + 32.0 + 20.0 };
+        let free = inner.height() - controls;
+        let tall = (free * 0.5).max(118.0).min(free);
+        let racks = free - tall - 6.0;
+        if racks > 24.0 {
+            let area = Rect::from_min_size(ui.cursor().min, vec2(inner.width(), racks));
+            ui.allocate_rect(area, Sense::hover());
+            let mut r = child(ui, "racks", area, area);
+            ScrollArea::vertical().auto_shrink([false, false]).show(&mut r, |ui| {
+                self.rack(ui, theme, chain);
+                if let (Chain::Track(id), Kind::Audio) = (chain, kind) {
+                    self.sends(ui, theme, id);
+                }
             });
+        }
+        if let Chain::Track(id) = chain {
+            if kind == Kind::Audio {
+                self.output_picker(ui, theme, id, inner.width());
+            } else {
+                ui.add_sized(vec2(inner.width(), 17.0), Label::new(RichText::new(tr("Bus")).size(10.5).color(*theme.text_dim)));
+            }
+            let Some(t) = self.session.project.track_mut(id) else { return };
+            ui.horizontal(|ui| {
+                ui.set_height(28.0);
+                ui.add_space(inner.width() / 2.0 - 29.0);
+                pan(ui, theme, &mut t.pan, 26.0, &trf("{} pan", &[&name]));
+                ui.label(RichText::new(pan_text(t.pan)).font(digits(10.0)).color(*theme.text_dim));
+            });
+            ui.horizontal(|ui| {
+                let count = if kind == Kind::Audio { 3.0 } else { 2.0 };
+                ui.add_space(((inner.width() - count * 18.0 - (count - 1.0) * 3.0) / 2.0 - 3.0).max(0.0));
+                letter_toggle(ui, theme, "M", &mut t.mute, *theme.mute, tr("Mute"));
+                letter_toggle(ui, theme, "S", &mut t.solo, *theme.solo, tr("Solo"));
+                if kind == Kind::Audio {
+                    letter_toggle(ui, theme, "R", &mut t.armed, *theme.record, tr("Arm for recording"));
+                }
+            });
+        }
+        let project = &mut self.session.project;
+        let db = match chain {
+            Chain::Master => &mut project.master_db,
+            Chain::Track(id) => &mut project.track_mut(id).unwrap().volume_db,
+        };
+        let room = (ui.available_height() - 20.0).max(40.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.add_space((inner.width() - 14.0 - 28.0 - 14.0 - 6.0) / 2.0);
+            db_scale(ui, theme, vec2(14.0, room));
+            fader(ui, theme, db, vec2(28.0, room), &trf("{} volume", &[&name]));
+            self.meters.show(ui, theme, key, vec2(12.0, room), true);
         });
+        // Fader level on the left, highest recent peak on the right.
+        let (r, _) = ui.allocate_exact_size(vec2(inner.width(), 15.0), Sense::hover());
+        let hold = self.meters.hold(key);
+        let p = ui.painter();
+        p.rect_filled(r, 2, *theme.lcd);
+        p.text(r.left_center() + vec2(5.0, 0.0), Align2::LEFT_CENTER, db_short(*db), digits(10.0), *theme.lcd_text);
+        let ink = if hold > 0.0 { *theme.meter_high } else { theme.lcd_text.gamma_multiply(0.7) };
+        p.text(r.right_center() - vec2(5.0, 0.0), Align2::RIGHT_CENTER, db_short(hold), digits(10.0), ink);
+
+        if chain != Chain::Master {
+            bg.context_menu(|ui| self.track_menu(ui, key));
+        }
+        self.drop_effect_on(ui, theme, chain, clip);
     }
 
-    fn chain(&mut self, ui: &mut Ui, theme: &Theme, chain: Chain) {
+    // ---- Effects ----
+
+    /// The insert effects of a track or the master.
+    pub fn rack(&mut self, ui: &mut Ui, theme: &Theme, chain: Chain) {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        let width = ui.available_width();
+        ui.horizontal(|ui| {
+            caption(ui, theme, tr("Effects"));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let r = tool_button(ui, theme, Glyph::Font(icon::ADD), None, vec2(16.0, 14.0), tr("Add effect"));
+                Popup::menu(&r).show(|ui| self.effect_menu(ui, chain));
+            });
+        });
         let slots = self.session.chain_mut(chain).cloned().unwrap_or_default();
-        let (mut open, mut remove, mut toggle, mut up, mut resize) = (None, None, None, None, None);
+        let (mut open, mut remove, mut toggle, mut resize, mut swap) = (None, None, None, None, None);
         for (i, slot) in slots.iter().enumerate() {
             let error = self.session.plugins.get(&slot.uid).and_then(|p| p.live.as_ref().err());
-            let ink = if error.is_some() {
-                *theme.record
-            } else if slot.bypass {
-                *theme.text_dim
-            } else {
-                *theme.text
-            };
-            let mut text = RichText::new(&slot.name).size(12.0).color(ink);
-            if slot.bypass {
-                text = text.strikethrough();
+            let (rect, _) = ui.allocate_exact_size(vec2(width, 17.0), Sense::hover());
+            let r = ui.interact(rect, ui.scope_id().with(("slot", slot.uid)), Sense::click());
+            r.widget_info(|| WidgetInfo::labeled(Role::Button, true, &slot.name));
+            let power = rect.with_max_x(rect.left() + 16.0);
+            let pr = ui.interact(power, ui.scope_id().with(("power", slot.uid)), Sense::click());
+            pr.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, !slot.bypass, tr("Bypass")));
+            let p = ui.painter();
+            let lit = !slot.bypass && error.is_none();
+            let fill = if r.hovered() { *theme.control_hover } else { *theme.control };
+            p.rect_filled(rect, 2, if lit { mix(fill, *theme.accent, 0.16) } else { fill });
+            let dot = if error.is_some() { *theme.record } else if lit { *theme.accent } else { *theme.text_dim };
+            p.text(power.center(), Align2::CENTER_CENTER, icon::POWER, super::theme::icons(8.5), dot);
+            let ink = if error.is_some() { *theme.record } else if lit { *theme.text } else { *theme.text_dim };
+            let text = rect.with_min_x(power.right() + 1.0).with_max_x(rect.right() - 3.0);
+            p.with_clip_rect(text.intersect(ui.clip_rect())).text(text.left_center(), Align2::LEFT_CENTER, &slot.name, FontId::proportional(10.5), ink);
+            if pr.clicked() {
+                toggle = Some(i);
             }
-            let r = ui.add_sized(vec2(ui.available_width(), 20.0), Button::new(text).truncate());
+            pr.on_hover_text(if slot.bypass { tr("Turn on") } else { tr("Bypass") });
+            if r.clicked() {
+                open = Some(slot.uid);
+            }
             let r = r.on_hover_text(match error {
                 Some(e) => e.clone(),
                 None => format!("{}\n{}", slot.name, tr("Click to open. Right-click for more.")),
             });
-            if r.clicked() {
-                open = Some(slot.uid);
-            }
             r.context_menu(|ui| {
                 if ui.button(if slot.bypass { tr("Turn on") } else { tr("Bypass") }).clicked() {
                     toggle = Some(i);
                 }
-                let mut original = self.session.config.original_size.contains(&slot.cid);
-                let tip = tr("Choose this if the plugin looks blurry on a high-resolution screen.");
-                if ui.checkbox(&mut original, tr("Original window size (sharpest)")).on_hover_text(tip).clicked() {
-                    resize = Some(slot.uid);
+                if fx::Kind::from_id(&slot.cid).is_none() {
+                    let mut original = self.session.config.original_size.contains(&slot.cid);
+                    let tip = tr("Choose this if the plugin looks blurry on a high-resolution screen.");
+                    if ui.checkbox(&mut original, tr("Original window size (sharpest)")).on_hover_text(tip).clicked() {
+                        resize = Some(slot.uid);
+                    }
                 }
                 if i > 0 && ui.button(tr("Move up")).clicked() {
-                    up = Some(i);
+                    swap = Some((i, i - 1));
+                }
+                if i + 1 < slots.len() && ui.button(tr("Move down")).clicked() {
+                    swap = Some((i, i + 1));
                 }
                 if ui.button(tr("Remove")).clicked() {
                     remove = Some(i);
                 }
             });
         }
-        if ui.add_sized(vec2(ui.available_width(), 20.0), Button::new(RichText::new(tr("+ Effect")).size(12.0))).clicked() {
-            self.browse_plugins(chain);
-        }
         if let Some(uid) = open {
-            self.session.open_editor(uid);
+            self.open_effect(uid);
         }
         if let Some(uid) = resize {
             self.session.toggle_original_size(uid);
@@ -137,12 +232,152 @@ impl App {
             if let Some(i) = toggle {
                 slots[i].bypass = !slots[i].bypass;
             }
-            if let Some(i) = up {
-                slots.swap(i, i - 1);
+            if let Some((a, b)) = swap {
+                slots.swap(a, b);
             }
             if let Some(i) = remove {
                 slots.remove(i);
             }
         }
+        ui.add_space(3.0);
     }
+
+    pub fn effect_menu(&mut self, ui: &mut Ui, chain: Chain) {
+        for kind in fx::ALL {
+            if ui.button(kind.name()).clicked() {
+                self.add_effect(chain, &Pick::Builtin(kind));
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button(tr("VST3 plugins...")).clicked() {
+            self.browse_plugins(chain);
+            ui.close();
+        }
+    }
+
+    pub fn add_effect(&mut self, chain: Chain, pick: &Pick) {
+        match pick {
+            Pick::Builtin(kind) => {
+                let uid = self.session.add_builtin(chain, *kind);
+                self.open_effect(uid);
+            }
+            Pick::Vst(info) => self.session.add_plugin(chain, info),
+        }
+    }
+
+    pub fn open_effect(&mut self, uid: u64) {
+        let builtin = self.session.project.slots().any(|s| s.uid == uid && fx::Kind::from_id(&s.cid).is_some());
+        if !builtin {
+            self.session.open_editor(uid);
+        } else if self.open_fx.contains(&uid) {
+            self.open_fx.retain(|u| *u != uid);
+        } else {
+            self.open_fx.push(uid);
+        }
+    }
+
+    pub fn drop_effect(&mut self, ui: &mut Ui, theme: &Theme, track: u64, rect: Rect) {
+        self.drop_effect_on(ui, theme, Chain::Track(track), rect);
+    }
+
+    /// Accepts an effect dragged here from the browser.
+    fn drop_effect_on(&mut self, ui: &mut Ui, theme: &Theme, chain: Chain, rect: Rect) {
+        if !DragAndDrop::has_payload_of_type::<Pick>(ui.ctx()) || !ui.rect_contains_pointer(rect) {
+            return;
+        }
+        ui.painter().rect_stroke(rect, 0, Stroke::new(super::theme::px(2.0), *theme.accent), StrokeKind::Inside);
+        if ui.input(|i| i.pointer.any_released())
+            && let Some(pick) = DragAndDrop::take_payload::<Pick>(ui.ctx())
+        {
+            self.add_effect(chain, &pick);
+        }
+    }
+
+    // ---- Routing ----
+
+    pub fn sends(&mut self, ui: &mut Ui, theme: &Theme, id: u64) {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        let buses: Vec<(u64, String)> = self.session.project.buses().map(|b| (b.id, b.name.clone())).collect();
+        let mut new_bus = false;
+        let Some(track) = self.session.project.track_mut(id) else { return };
+        ui.horizontal(|ui| {
+            caption(ui, theme, tr("Sends"));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let r = tool_button(ui, theme, Glyph::Font(icon::ADD), None, vec2(16.0, 14.0), tr("Add send"));
+                Popup::menu(&r).show(|ui| {
+                    for (bus, name) in &buses {
+                        let used = track.sends.iter().any(|s| s.to == *bus) || track.sends.len() >= MAX_SENDS;
+                        if ui.add_enabled(!used, Button::new(name)).clicked() {
+                            track.sends.push(SendTo { to: *bus, db: -12.0 });
+                        }
+                    }
+                    if ui.button(tr("New bus")).clicked() {
+                        new_bus = true;
+                    }
+                });
+            });
+        });
+        let mut remove = None;
+        for (i, send) in track.sends.iter_mut().enumerate() {
+            let Some((_, name)) = buses.iter().find(|(b, _)| *b == send.to) else { continue };
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 17.0), Sense::hover());
+            let r = ui.interact(rect, ui.scope_id().with(("send", i)), Sense::click_and_drag());
+            r.widget_info(|| WidgetInfo::slider(true, send.db as f64, name));
+            if r.dragged() {
+                let speed = if ui.input(|i| i.modifiers.shift) { 0.05 } else { 0.4 };
+                send.db = (send.db + r.drag_delta().x * speed).clamp(MIN_DB, MAX_DB);
+            }
+            if r.double_clicked() {
+                send.db = 0.0;
+            }
+            let p = ui.painter();
+            p.rect_filled(rect, 2, if r.hovered() { *theme.control_hover } else { *theme.control });
+            let level = rect.with_max_x(rect.left() + rect.width() * (send.db - MIN_DB) / (MAX_DB - MIN_DB));
+            p.rect_filled(level, 2, theme.accent.gamma_multiply(0.35));
+            let text = p.with_clip_rect(rect.with_max_x(rect.right() - 26.0).intersect(ui.clip_rect()));
+            text.text(rect.left_center() + vec2(5.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(10.5), *theme.text);
+            p.text(rect.right_center() - vec2(4.0, 0.0), Align2::RIGHT_CENTER, db_short(send.db), digits(9.5), *theme.text);
+            let r = r.on_hover_text(tr("Drag sideways to set the level. Right-click to remove."));
+            r.context_menu(|ui| {
+                if ui.button(tr("Remove")).clicked() {
+                    remove = Some(i);
+                }
+            });
+        }
+        if let Some(i) = remove {
+            track.sends.remove(i);
+        }
+        if new_bus {
+            let to = self.session.project.add_bus().id;
+            if let Some(t) = self.session.project.track_mut(id).filter(|t| t.sends.len() < MAX_SENDS) {
+                t.sends.push(SendTo { to, db: -12.0 });
+            }
+        }
+        ui.add_space(3.0);
+    }
+
+    pub fn output_picker(&mut self, ui: &mut Ui, theme: &Theme, id: u64, width: f32) {
+        let buses: Vec<(u64, String)> = self.session.project.buses().map(|b| (b.id, b.name.clone())).collect();
+        let Some(track) = self.session.project.track_mut(id) else { return };
+        let now = buses.iter().find(|(b, _)| Some(*b) == track.output).map_or(tr("Master"), |(_, n)| n);
+        dropdown(ui, theme, now, width, tr("Output"), |ui| {
+            ui.selectable_value(&mut track.output, None, tr("Master"));
+            for (bus, name) in &buses {
+                ui.selectable_value(&mut track.output, Some(*bus), name);
+            }
+        });
+    }
+}
+
+/// Chooses what a track records. Returns true when app audio was picked.
+pub fn input_picker(ui: &mut Ui, theme: &Theme, input: &mut Input, choices: &[(Input, String)], width: f32) -> bool {
+    let picked = dropdown(ui, theme, &input.label(), width, tr("Input"), |ui| {
+        let mut link = false;
+        for (choice, label) in choices {
+            link |= ui.selectable_value(input, *choice, label).clicked() && *choice == Input::App;
+        }
+        link
+    });
+    picked == Some(true)
 }

@@ -47,6 +47,8 @@ pub struct Clip {
     pub fade_out: f64,
     #[serde(default)]
     pub gain_db: f32,
+    #[serde(default)]
+    pub muted: bool,
 }
 
 impl Clip {
@@ -88,6 +90,35 @@ pub struct PluginSlot {
     pub component_state: String,
     #[serde(default)]
     pub controller_state: String,
+    /// Settings of a built-in effect.
+    #[serde(default)]
+    pub params: Vec<f32>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Kind {
+    #[default]
+    Audio,
+    /// Carries the sound of other tracks instead of clips.
+    Bus,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SendTo {
+    /// Id of the bus.
+    pub to: u64,
+    pub db: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Marker {
+    pub id: u64,
+    pub time: f64,
+    pub name: String,
+}
+
+fn default_height() -> f32 {
+    68.0
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -105,6 +136,15 @@ pub struct Track {
     pub input: Input,
     pub clips: Vec<Clip>,
     pub plugins: Vec<PluginSlot>,
+    #[serde(default)]
+    pub kind: Kind,
+    #[serde(default)]
+    pub sends: Vec<SendTo>,
+    /// Bus this track plays into, or the master.
+    #[serde(default)]
+    pub output: Option<u64>,
+    #[serde(default = "default_height")]
+    pub height: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -128,6 +168,8 @@ pub struct Project {
     pub looping: bool,
     pub loop_start: f64,
     pub loop_end: f64,
+    #[serde(default)]
+    pub markers: Vec<Marker>,
     pub next_id: u64,
 }
 
@@ -146,6 +188,7 @@ impl Default for Project {
             looping: false,
             loop_start: 0.0,
             loop_end: 8.0,
+            markers: vec![],
             next_id: 1,
         };
         p.add_track();
@@ -175,8 +218,46 @@ impl Project {
             input: Input::Mono(0),
             clips: vec![],
             plugins: vec![],
+            kind: Kind::Audio,
+            sends: vec![],
+            output: None,
+            height: default_height(),
         });
         self.tracks.last_mut().unwrap()
+    }
+
+    pub fn add_bus(&mut self) -> &mut Track {
+        let n = self.buses().count() + 1;
+        let t = self.add_track();
+        (t.kind, t.input, t.height) = (Kind::Bus, Input::None, 44.0);
+        t.name = trf("Bus {}", &[&n]);
+        t
+    }
+
+    pub fn buses(&self) -> impl Iterator<Item = &Track> {
+        self.tracks.iter().filter(|t| t.kind == Kind::Bus)
+    }
+
+    /// Removes a track along with everything that was routed to it.
+    pub fn remove_track(&mut self, id: u64) {
+        self.tracks.retain(|t| t.id != id);
+        for t in &mut self.tracks {
+            t.sends.retain(|s| s.to != id);
+            t.output = t.output.filter(|o| *o != id);
+        }
+    }
+
+    /// Copies a track below itself. Its effects start as fresh instances.
+    pub fn duplicate_track(&mut self, id: u64) -> Option<u64> {
+        let i = self.tracks.iter().position(|t| t.id == id)?;
+        let mut copy = self.tracks[i].clone();
+        copy.id = self.new_id();
+        copy.armed = false;
+        copy.clips.iter_mut().for_each(|c| c.id = self.new_id());
+        copy.plugins.iter_mut().for_each(|p| p.uid = self.new_id());
+        let id = copy.id;
+        self.tracks.insert(i + 1, copy);
+        Some(id)
     }
 
     pub fn track_mut(&mut self, id: u64) -> Option<&mut Track> {
@@ -302,6 +383,7 @@ mod tests {
             fade_in: 0.0,
             fade_out: 0.0,
             gain_db: 0.0,
+            muted: false,
         }
     }
 
@@ -341,6 +423,16 @@ mod tests {
         assert!(!std::fs::read_to_string(&file).unwrap().contains("taperoom-model"));
         assert_eq!(Project::load(&file).unwrap(), p);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn removing_a_bus_unhooks_it() {
+        let mut p = Project::default();
+        let bus = p.add_bus().id;
+        p.tracks[0].sends.push(SendTo { to: bus, db: 0.0 });
+        p.tracks[0].output = Some(bus);
+        p.remove_track(bus);
+        assert_eq!((p.tracks.len(), p.tracks[0].sends.len(), p.tracks[0].output), (1, 0, None));
     }
 
     #[test]

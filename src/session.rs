@@ -4,6 +4,7 @@
 use crate::applink::AppLink;
 use crate::audio::{AudioConfig, AudioIo};
 use crate::engine::*;
+use crate::fx::{self, Builtin};
 use crate::i18n::{tr, trf};
 use crate::media::{self, AudioSource, VideoInfo, VideoPlayer};
 use crate::model::*;
@@ -27,6 +28,9 @@ pub const VIDEO_TYPES: [&str; 8] = ["mp4", "mov", "mkv", "avi", "wmv", "webm", "
 pub struct Config {
     pub audio: AudioConfig,
     pub theme: String,
+    /// The theme to return to when changing between light and dark.
+    pub other_theme: String,
+    pub font: String,
     pub language: String,
     /// Program whose sound feeds the "App audio" input, such as "chrome.exe".
     pub linked_app: String,
@@ -36,7 +40,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { audio: AudioConfig::default(), theme: "Tape".into(), language: "en".into(), linked_app: String::new(), original_size: vec![] }
+        Config { audio: AudioConfig::default(), theme: "Tape".into(), other_theme: String::new(), font: "Segoe UI".into(), language: "en".into(), linked_app: String::new(), original_size: vec![] }
     }
 }
 
@@ -169,12 +173,14 @@ pub struct Session {
     imports: Vec<(PathBuf, f64)>,
 
     pub plugins: HashMap<u64, Plugin>,
+    pub builtins: HashMap<u64, Arc<Builtin>>,
     pub catalog: Vec<PluginInfo>,
     pub scan_failures: Vec<(PathBuf, String)>,
     pub scanning: bool,
 
     strips: HashMap<u64, Arc<StripState>>,
     pub master: Arc<StripState>,
+    dry: Arc<StripState>,
     sent: Option<Project>,
     graph_latency: usize,
     pub recording: Option<Recording>,
@@ -232,6 +238,8 @@ impl Session {
             done,
             imports: vec![],
             plugins: HashMap::new(),
+            builtins: HashMap::new(),
+            dry: StripState::new(),
             catalog: read_json("plugins.json"),
             scan_failures: vec![],
             scanning: false,
@@ -399,7 +407,7 @@ impl Session {
     fn start_recording(&mut self) -> Result<()> {
         let audio = self.audio.as_ref().context(tr("No audio device is open. Choose one in Settings."))?;
         let inputs = audio.input_names.len();
-        let armed: Vec<&Track> = self.project.tracks.iter().filter(|t| t.armed).collect();
+        let armed: Vec<&Track> = self.project.tracks.iter().filter(|t| t.armed && t.kind == Kind::Audio).collect();
         anyhow::ensure!(!armed.is_empty(), "{}", tr("Arm a track first: press the R button on it."));
         for t in &armed {
             let last = match t.input {
@@ -493,6 +501,7 @@ impl Session {
                 fade_in: 0.0,
                 fade_out: 0.0,
                 gain_db: 0.0,
+                muted: false,
             });
         }
     }
@@ -528,7 +537,7 @@ impl Session {
             let id = self.project.new_id();
             let track = self.project.add_track();
             track.name = name.clone();
-            track.clips.push(Clip { id, name, source: path, start: at, offset: 0.0, len, fade_in: 0.0, fade_out: 0.0, gain_db: 0.0 });
+            track.clips.push(Clip { id, name, source: path, start: at, offset: 0.0, len, fade_in: 0.0, fade_out: 0.0, gain_db: 0.0, muted: false });
         }
     }
 
@@ -579,6 +588,7 @@ impl Session {
             bypass: false,
             component_state: String::new(),
             controller_state: String::new(),
+            params: vec![],
         };
         if let Some(c) = self.chain_mut(chain) {
             c.push(slot);
@@ -587,11 +597,46 @@ impl Session {
         self.open_editor(uid);
     }
 
+    /// Copies a track with the present settings of its plugins.
+    pub fn duplicate_track(&mut self, id: u64) -> Option<u64> {
+        let new = self.project.duplicate_track(id)?;
+        let from: Vec<u64> = self.project.track_mut(id)?.plugins.iter().map(|p| p.uid).collect();
+        for (slot, uid) in self.project.track_mut(new)?.plugins.iter_mut().zip(from) {
+            if let Some(Plugin { live: Ok(v), .. }) = self.plugins.get(&uid) {
+                (slot.component_state, slot.controller_state) = v.state();
+            }
+        }
+        Some(new)
+    }
+
+    /// Adds one of the effects that come with TapeRoom and returns its id.
+    pub fn add_builtin(&mut self, chain: Chain, kind: fx::Kind) -> u64 {
+        let uid = self.project.new_id();
+        let slot = PluginSlot {
+            uid,
+            path: PathBuf::new(),
+            cid: kind.id(),
+            name: kind.name().into(),
+            bypass: false,
+            component_state: String::new(),
+            controller_state: String::new(),
+            params: kind.defaults(),
+        };
+        if let Some(c) = self.chain_mut(chain) {
+            c.push(slot);
+        }
+        uid
+    }
+
     /// Creates the plugins the project refers to. Ones that were removed stay
     /// alive so that undo restores them with their settings.
     fn load_plugins(&mut self) {
         let rate = self.rate() as f64;
         for slot in self.project.slots() {
+            if let Some(kind) = fx::Kind::from_id(&slot.cid) {
+                self.builtins.entry(slot.uid).or_insert_with(|| Arc::new(Builtin::new(kind)));
+                continue;
+            }
             if self.plugins.contains_key(&slot.uid) {
                 continue;
             }
@@ -647,8 +692,20 @@ impl Session {
         self.strips.entry(track).or_insert_with(StripState::new).clone()
     }
 
-    fn live_fx(&self, slots: &[PluginSlot]) -> Vec<Arc<dyn Fx>> {
+    fn live_fx(&self, slots: &[PluginSlot], export: bool) -> Vec<Arc<dyn Fx>> {
         let live = |s: &PluginSlot| {
+            if let (true, Some(kind)) = (export, fx::Kind::from_id(&s.cid)) {
+                // A fresh one, so no tail from playback leaks into the file.
+                let b = Builtin::new(kind);
+                b.bypass.store(s.bypass, Relaxed);
+                b.set(&s.params);
+                return Some(Arc::new(b) as Arc<dyn Fx>);
+            }
+            if let Some(b) = self.builtins.get(&s.uid) {
+                b.bypass.store(s.bypass, Relaxed);
+                b.set(&s.params);
+                return Some(b.clone() as Arc<dyn Fx>);
+            }
             let v = self.plugins.get(&s.uid)?.live.as_ref().ok()?.clone();
             v.bypass.store(s.bypass, Relaxed);
             Some(v as Arc<dyn Fx>)
@@ -659,12 +716,24 @@ impl Session {
     fn build_graph(&mut self, export: bool) -> Graph {
         let rate = self.rate() as f64;
         let at = |t: f64| (t * rate).round() as i64;
-        let any_solo = self.project.tracks.iter().any(|t| t.solo);
         let project = self.project.clone();
+        // Soloing a bus silences what goes past it, soloing a track silences
+        // the other tracks; either way sends keep feeding their buses.
+        let solo = |kind: Kind| project.tracks.iter().any(|t| t.kind == kind && t.solo);
+        let (track_solo, bus_solo) = (solo(Kind::Audio), solo(Kind::Bus));
+        let bus_ids: Vec<u64> = project.buses().map(|b| b.id).collect();
+        let mut buses = vec![];
+        for b in project.buses() {
+            let silent = b.mute || bus_solo && !b.solo;
+            let gain = if silent { 0.0 } else { db_to_gain(b.volume_db) };
+            let state = if export { StripState::new() } else { self.strip(b.id) };
+            buses.push(GBus::new(gain, b.pan, self.live_fx(&b.plugins, export), state));
+        }
+        let bus_index = |id: u64| bus_ids.iter().position(|b| *b == id);
         let mut tracks = vec![];
-        for t in &project.tracks {
+        for t in project.tracks.iter().filter(|t| t.kind == Kind::Audio) {
             let mut clips = vec![];
-            for c in &t.clips {
+            for c in t.clips.iter().filter(|c| !c.muted) {
                 if let Source::Ready(s) = self.source(&c.source) {
                     // Both ends are rounded on their own so that the halves of
                     // a split clip meet without a gap.
@@ -680,22 +749,30 @@ impl Session {
                     });
                 }
             }
-            let silent = t.mute || any_solo && !t.solo;
+            let silent = t.mute || track_solo && !t.solo;
             tracks.push(GTrack {
                 clips,
                 input: t.input,
                 monitor: t.monitor && !export,
                 gain: if silent { 0.0 } else { db_to_gain(t.volume_db) },
                 pan: t.pan,
-                fx: self.live_fx(&t.plugins),
+                fx: self.live_fx(&t.plugins, export),
                 // Exporting must not disturb the state used for playback.
                 state: if export { StripState::new() } else { self.strip(t.id) },
+                out: match t.output.and_then(bus_index) {
+                    Some(b) => Out::Bus(b),
+                    None if bus_solo && !t.solo => Out::Nowhere,
+                    None => Out::Master,
+                },
+                sends: t.sends.iter().filter_map(|s| Some((bus_index(s.to)?, db_to_gain(s.db)))).take(MAX_SENDS).collect(),
             });
         }
         let looping = project.looping && project.loop_end - project.loop_start > 0.05 && !export;
         Graph {
             tracks,
-            master_fx: self.live_fx(&project.master_plugins),
+            buses,
+            dry: if export { StripState::new() } else { self.dry.clone() },
+            master_fx: self.live_fx(&project.master_plugins, export),
             master_gain: db_to_gain(project.master_db),
             master: if export { StripState::new() } else { self.master.clone() },
             metronome: project.metronome && !export,
@@ -752,8 +829,8 @@ impl Session {
         let factor = rate as f64 / self.rate() as f64;
         if factor != 1.0 {
             let at = |t: f64| (t * rate as f64).round() as i64;
-            for (t, model) in g.tracks.iter_mut().zip(&self.project.tracks) {
-                for (c, m) in t.clips.iter_mut().zip(&model.clips) {
+            for (t, model) in g.tracks.iter_mut().zip(self.project.tracks.iter().filter(|t| t.kind == Kind::Audio)) {
+                for (c, m) in t.clips.iter_mut().zip(model.clips.iter().filter(|c| !c.muted && matches!(self.sources.get(&c.source), Some(Source::Ready(_))))) {
                     c.start = at(m.start);
                     c.len = at(m.end()) - c.start;
                     c.shift = at(m.offset - m.start);
@@ -862,6 +939,7 @@ impl Session {
         self.sources.clear();
         self.strips.clear();
         self.video = None;
+        self.builtins.clear();
         // Ids restart with each project, so old plugins must not be matched.
         for (_, mut p) in self.plugins.drain() {
             p.window = None;

@@ -1,21 +1,50 @@
-//! The arrange view: ruler, video lane, track headers and clips.
+//! The arrange view: ruler, markers, video lane, track headers and clips.
 
 use super::App;
-use super::theme::Theme;
+use super::theme::{self, Theme, digits, strong};
 use super::widgets::*;
 use crate::i18n::{tr, trf};
 use crate::media::AudioSource;
 use crate::model::*;
-use crate::session::{Chain, Source};
+use crate::session::Source;
 use eframe::egui::*;
 
-const HEADER: f32 = 236.0;
-const RULER: f32 = 30.0;
-const VIDEO: f32 = 46.0;
-const TRACK: f32 = 96.0;
-const CLIP_TITLE: f32 = 16.0;
+pub const HEADER: f32 = 232.0;
+/// Strip above the bar numbers that holds markers and the loop.
+const STRIP: f32 = 20.0;
+const RULER: f32 = 47.0;
+const VIDEO: f32 = 40.0;
+const CLIP_TITLE: f32 = 14.0;
+const TRACK_HEIGHTS: std::ops::RangeInclusive<f32> = 46.0..=260.0;
 /// Shortest clip that editing can produce, in seconds.
 const MIN_CLIP: f64 = 0.01;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Tool {
+    Select,
+    Split,
+    Erase,
+    Mute,
+}
+
+/// Grid choices: name and spacing in beats. 0 stands for a whole bar.
+pub const GRIDS: [(&str, Option<f64>); 9] = [
+    ("Auto", None),
+    ("Bar", Some(0.0)),
+    ("1/2", Some(2.0)),
+    ("1/4", Some(1.0)),
+    ("1/8", Some(0.5)),
+    ("1/8 T", Some(1.0 / 3.0)),
+    ("1/16", Some(0.25)),
+    ("1/16 T", Some(1.0 / 6.0)),
+    ("1/32", Some(0.125)),
+];
+
+struct Row {
+    track: u64,
+    top: f32,
+    bottom: f32,
+}
 
 pub struct View {
     /// Pixels per second.
@@ -24,16 +53,38 @@ pub struct View {
     pub left: f64,
     pub top: f32,
     pub snap: bool,
-    pub clip: Option<u64>,
+    /// Index into `GRIDS`.
+    pub grid: usize,
+    pub tool: Tool,
+    /// Selected clips. The last one is shown in the inspector.
+    pub clips: Vec<u64>,
     pub track: Option<u64>,
-    drag: Option<Drag>,
-    width: f32,
     pub follow: bool,
+    pub width: f32,
+    drag: Option<Drag>,
+    /// Where a selection box began: time and height.
+    marquee: Option<(f64, f32)>,
+    /// Track rows as drawn last.
+    rows: Vec<Row>,
 }
 
 impl Default for View {
     fn default() -> Self {
-        View { zoom: 60.0, left: 0.0, top: 0.0, snap: true, clip: None, track: None, drag: None, width: 800.0, follow: true }
+        View {
+            zoom: 60.0,
+            left: 0.0,
+            top: 0.0,
+            snap: true,
+            grid: 0,
+            tool: Tool::Select,
+            clips: vec![],
+            track: None,
+            follow: true,
+            width: 800.0,
+            drag: None,
+            marquee: None,
+            rows: vec![],
+        }
     }
 }
 
@@ -48,12 +99,20 @@ enum Grip {
 
 struct Drag {
     grip: Grip,
+    /// The clip under the pointer, as it was.
     clip: Clip,
+    /// Everything that moves along, with its row.
+    all: Vec<(u64, f64, usize)>,
     /// Pointer position when the drag began.
     from: Pos2,
 }
 
 impl View {
+    /// Keeps the tools as they are and forgets what belonged to the old project.
+    pub fn for_new_project(&self) -> View {
+        View { snap: self.snap, grid: self.grid, tool: self.tool, follow: self.follow, width: self.width, ..View::default() }
+    }
+
     fn x(&self, area: Rect, t: f64) -> f32 {
         area.left() + ((t - self.left) * self.zoom) as f32
     }
@@ -73,8 +132,8 @@ impl View {
         self.zoom = (self.width as f64 * 0.95 / seconds.max(1.0)).clamp(0.5, 20_000.0);
     }
 
-    /// Grid line spacing in beats, wide enough to read.
-    fn grid(&self, p: &Project) -> f64 {
+    /// Spacing of the drawn lines in beats, wide enough to read.
+    fn lines(&self, p: &Project) -> f64 {
         let beat = 60.0 / p.bpm * self.zoom;
         let bar = p.beats_per_bar as f64;
         let steps = [0.25, 0.5, 1.0].into_iter().chain((0..14).map(|n| bar * f64::from(1 << n)));
@@ -85,8 +144,33 @@ impl View {
         if !self.snap || free {
             return t.max(0.0);
         }
-        let step = self.grid(p) * 60.0 / p.bpm;
+        let beats = match GRIDS[self.grid].1 {
+            None => self.lines(p),
+            Some(0.0) => p.beats_per_bar as f64,
+            Some(b) => b,
+        };
+        let step = beats * 60.0 / p.bpm;
         ((t / step).round() * step).max(0.0)
+    }
+
+    pub fn clip(&self) -> Option<u64> {
+        self.clips.last().copied()
+    }
+
+    fn select(&mut self, clip: u64, add: bool) {
+        if add && self.clips.contains(&clip) {
+            self.clips.retain(|c| *c != clip);
+        } else {
+            if !add {
+                self.clips.clear();
+            }
+            self.clips.push(clip);
+        }
+    }
+
+    /// The row at a height, or the nearest one.
+    fn row_at(&self, y: f32) -> usize {
+        self.rows.iter().position(|r| y < r.bottom).unwrap_or(self.rows.len().saturating_sub(1))
     }
 }
 
@@ -107,42 +191,46 @@ impl App {
             self.video_lane(ui, &theme, Rect::from_x_y_ranges(full.x_range(), y..=y + VIDEO), lanes);
             y += VIDEO + 1.0;
         }
-        let first_track = y;
-        let mut remove = None;
-        for i in 0..self.session.project.tracks.len() {
-            let row = Rect::from_x_y_ranges(full.x_range(), y..=y + TRACK);
-            y += TRACK + 1.0;
-            if row.intersects(full.with_min_y(lanes.top())) {
-                self.track_lane(ui, &theme, i, row, lanes, first_track);
-                if self.track_header(ui, &theme, i, row.with_max_x(full.left() + HEADER - 1.0), full.with_min_y(lanes.top())) {
-                    remove = Some(i);
-                }
+        self.view.rows.clear();
+        for t in self.session.project.tracks.iter().filter(|t| t.kind == Kind::Audio) {
+            let bottom = y + t.height.clamp(*TRACK_HEIGHTS.start(), *TRACK_HEIGHTS.end());
+            self.view.rows.push(Row { track: t.id, top: y, bottom });
+            y = bottom + 1.0;
+        }
+        let below = full.with_min_y(lanes.top());
+        for i in 0..self.view.rows.len() {
+            let Row { track, top, bottom } = self.view.rows[i];
+            let row = Rect::from_x_y_ranges(full.x_range(), top..=bottom);
+            if row.intersects(below) {
+                self.track_lane(ui, &theme, track, row, lanes);
+                self.track_header(ui, &theme, i, track, row.with_max_x(full.left() + HEADER - 1.0), below);
             }
         }
-        if let Some(i) = remove {
-            self.session.project.tracks.remove(i);
+        self.empty_area(ui, &theme, lanes.with_min_y(y.max(lanes.top())));
+        if let Some((t, from)) = self.view.marquee
+            && let Some(at) = ui.input(|i| i.pointer.hover_pos())
+        {
+            let area = Rect::from_two_pos(pos2(self.view.x(lanes, t), from), at).intersect(lanes);
+            let p = ui.painter();
+            p.rect_filled(area, 0, theme.accent.gamma_multiply(0.12));
+            p.rect_stroke(area, 0, super::theme::hair(*theme.accent), StrokeKind::Inside);
         }
-        let add = Rect::from_min_size(pos2(full.left() + 10.0, y + 10.0), vec2(HEADER - 24.0, 28.0));
-        if add.bottom() < full.bottom() + 40.0 {
-            let mut b = child(ui, add, full.with_min_y(lanes.top()));
-            if b.add_sized(add.size(), Button::new(tr("Add track"))).clicked() {
-                let id = self.session.project.add_track().id;
-                self.view.track = Some(id);
-            }
-        }
-        self.ruler(ui, &theme, ruler, full.with_min_x(lanes.left()));
-        ui.painter().rect_filled(Rect::from_min_size(full.min, vec2(HEADER, RULER)), 0, *theme.panel);
+        self.ruler(ui, &theme, ruler);
+        self.corner(ui, &theme, Rect::from_min_size(full.min, vec2(HEADER - 1.0, RULER)));
+        ui.painter().vline(full.left() + HEADER - 0.5, full.y_range(), super::theme::hair(*theme.outline));
 
         // The playhead covers everything but the headers.
         let x = self.view.x(lanes, position);
         if lanes.x_range().contains(x) {
-            ui.painter().vline(x, full.top() + 14.0..=full.bottom(), Stroke::new(1.5, *theme.playhead));
-            let tip = pos2(x, full.top() + 20.0);
-            let head = vec![tip + vec2(-5.0, -8.0), tip + vec2(5.0, -8.0), tip];
-            ui.painter().add(Shape::convex_polygon(head, *theme.playhead, Stroke::NONE));
+            let p = ui.painter().with_clip_rect(full.with_min_x(lanes.left() - 6.0));
+            p.vline(x, full.top() + STRIP + 6.0..=full.bottom(), super::theme::hair(*theme.playhead));
+            let tip = pos2(x, full.top() + STRIP + 8.0);
+            let head = vec![tip + vec2(-4.5, -8.0), tip + vec2(4.5, -8.0), tip + vec2(4.5, -4.0), tip, tip + vec2(-4.5, -4.0)];
+            p.add(Shape::convex_polygon(head, *theme.playhead, Stroke::NONE));
         }
         if !ui.input(|i| i.pointer.any_down()) {
             self.view.drag = None;
+            self.view.marquee = None;
         }
         self.content_height = y + 60.0 + self.view.top - lanes.top();
     }
@@ -170,66 +258,196 @@ impl App {
         }
     }
 
-    fn ruler(&mut self, ui: &mut Ui, theme: &Theme, rect: Rect, area: Rect) {
+    /// The space above the track headers.
+    fn corner(&mut self, ui: &mut Ui, theme: &Theme, rect: Rect) {
+        ui.painter().rect_filled(rect, 0, *theme.toolbar);
+        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, super::theme::hair(*theme.outline));
+        let mut ui = child(ui, "corner", rect.shrink2(vec2(8.0, 0.0)), rect);
+        ui.horizontal_centered(|ui| {
+            if ui.button(tr("Add track")).clicked() {
+                self.add_track();
+            }
+            if tool_button(ui, theme, Glyph::Font(icon::LINK), None, vec2(24.0, 22.0), tr("App audio...")).clicked() {
+                self.open_link();
+            }
+            if tool_button(ui, theme, Glyph::Font(icon::FOLDER), None, vec2(24.0, 22.0), tr("Import audio or video...")).clicked() {
+                self.import();
+            }
+            if tool_button(ui, theme, Glyph::Font(icon::FLAG), None, vec2(24.0, 22.0), tr("Add marker (M)")).clicked() {
+                self.add_marker();
+            }
+        });
+    }
+
+    pub fn add_track(&mut self) {
+        self.view.track = Some(self.session.project.add_track().id);
+    }
+
+    pub fn add_marker(&mut self) {
+        let time = self.session.position();
+        let project = &mut self.session.project;
+        if project.markers.iter().any(|m| (m.time - time).abs() < 1e-3) {
+            return;
+        }
+        let id = project.new_id();
+        let name = trf("Marker {}", &[&(project.markers.len() + 1)]);
+        project.markers.push(Marker { id, time, name });
+        project.markers.sort_by(|a, b| a.time.total_cmp(&b.time));
+    }
+
+    /// Jumps to the next or previous marker.
+    pub fn go_to_marker(&mut self, forward: bool) {
+        let now = self.session.position();
+        let times = self.session.project.markers.iter().map(|m| m.time);
+        let to = if forward {
+            times.filter(|t| *t > now + 0.01).reduce(f64::min)
+        } else {
+            times.filter(|t| *t < now - 0.01).reduce(f64::max)
+        };
+        if let Some(t) = to {
+            self.session.seek(t);
+        }
+    }
+
+    fn empty_area(&mut self, ui: &mut Ui, theme: &Theme, rect: Rect) {
+        if !rect.is_positive() {
+            return;
+        }
+        let r = ui.interact(rect, ui.scope_id().with("empty"), Sense::click());
+        if r.clicked() {
+            self.view.clips.clear();
+        }
+        r.context_menu(|ui| {
+            if ui.button(tr("Add track")).clicked() {
+                self.add_track();
+            }
+            if ui.button(tr("Import audio or video...")).clicked() {
+                self.import();
+            }
+        });
+        let nothing = self.session.project.tracks.iter().all(|t| t.clips.is_empty()) && self.session.recording.is_none();
+        if nothing && rect.height() > 60.0 {
+            let p = ui.painter().with_clip_rect(rect);
+            p.text(rect.center() - vec2(0.0, 10.0), Align2::CENTER_CENTER, tr("Drop audio or video files here"), strong(14.0), *theme.text_dim);
+            let tip = tr("To record, press R on a track, then the red button above");
+            p.text(rect.center() + vec2(0.0, 11.0), Align2::CENTER_CENTER, tip, FontId::proportional(12.0), *theme.text_dim);
+        }
+    }
+
+    fn ruler(&mut self, ui: &mut Ui, theme: &Theme, rect: Rect) {
+        let strip = rect.with_max_y(rect.top() + STRIP);
         let p = ui.painter().with_clip_rect(rect);
-        p.rect_filled(rect, 0, *theme.panel);
+        p.rect_filled(rect, 0, *theme.toolbar);
+        p.rect_filled(strip, 0, *theme.panel);
         let project = &self.session.project;
         let view = &self.view;
-        if project.looping {
-            let band = Rect::from_x_y_ranges(
-                view.x(area, project.loop_start)..=view.x(area, project.loop_end),
-                rect.top()..=rect.top() + 6.0,
-            );
-            p.rect_filled(band, 0, *theme.accent);
+        if project.loop_end > project.loop_start {
+            let band = Rect::from_x_y_ranges(view.x(rect, project.loop_start)..=view.x(rect, project.loop_end), strip.bottom() - 6.0..=strip.bottom() - 1.0);
+            let color = if project.looping { *theme.accent } else { *theme.control_hover };
+            p.rect_filled(band, 1, color.gamma_multiply(if project.looping { 0.55 } else { 0.7 }));
+            for x in [band.left(), band.right() - 3.0] {
+                p.rect_filled(Rect::from_min_size(pos2(x, band.top()), vec2(3.0, band.height())), 1, color);
+            }
         }
         let beat = 60.0 / project.bpm;
-        let step = view.grid(project);
+        let step = view.lines(project);
         let bar = project.beats_per_bar as f64;
         let mut n = (view.left / beat / step).floor();
         let mut free_from = f32::MIN;
         loop {
             let b = n * step;
-            let x = view.x(area, b * beat);
+            let x = view.x(rect, b * beat);
             if x > rect.right() {
                 break;
             }
             let whole = (b / bar).fract().abs() < 1e-6;
-            p.vline(x, rect.bottom() - if whole { 10.0 } else { 5.0 }..=rect.bottom(), Stroke::new(1.0, *theme.text_dim));
-            if whole && x >= free_from {
+            let text_here = whole && x >= free_from;
+            let height = if text_here { rect.bottom() - strip.bottom() } else if whole { 9.0 } else { 5.0 };
+            p.vline(x, rect.bottom() - height..=rect.bottom(), super::theme::hair(theme.text_dim.gamma_multiply(if whole { 0.55 } else { 0.35 })));
+            if text_here {
                 let text = format!("{}", (b / bar) as i64 + 1);
-                let r = p.text(pos2(x + 4.0, rect.top() + 7.0), Align2::LEFT_TOP, text, FontId::proportional(12.0), *theme.text_dim);
-                free_from = r.right() + 22.0;
+                let a = p.text(pos2(x + 4.0, strip.bottom() + 1.0), Align2::LEFT_TOP, text, digits(11.5), *theme.text);
+                let b = p.text(pos2(x + 4.0, rect.bottom() - 1.0), Align2::LEFT_BOTTOM, short_clock(b * beat), digits(8.5), *theme.text_dim);
+                free_from = a.right().max(b.right()) + 14.0;
             }
             n += 1.0;
         }
-        p.hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, *theme.outline));
+        p.hline(rect.x_range(), rect.bottom() - 0.5, super::theme::hair(*theme.outline));
 
         let r = ui.interact(rect, ui.scope_id().with("ruler"), Sense::click_and_drag());
-        let r = r.on_hover_text(tr("Click to move the playhead. Shift+drag to set the loop."));
-        let free = ui.input(|i| i.modifiers.alt);
-        let shift = ui.input(|i| i.modifiers.shift);
+        let (free, shift) = ui.input(|i| (i.modifiers.alt, i.modifiers.shift));
         if let Some(at) = r.interact_pointer_pos() {
-            let t = self.view.snapped(self.view.time(area, at.x), &self.session.project, free);
-            if r.drag_started() && shift {
-                self.loop_anchor = Some(t);
+            let project = &self.session.project;
+            let t = self.view.snapped(self.view.time(rect, at.x), project, free);
+            let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(at);
+            let looping = shift || strip.y_range().contains(origin.y);
+            if r.drag_started() && looping {
+                // Grabbing one end keeps the other in place.
+                let near = |t: f64| (self.view.x(rect, t) - origin.x).abs() < 6.0;
+                self.loop_anchor = Some(if near(project.loop_end) {
+                    project.loop_start
+                } else if near(project.loop_start) {
+                    project.loop_end
+                } else {
+                    self.view.snapped(self.view.time(rect, origin.x), project, free)
+                });
             }
             if let Some(anchor) = self.loop_anchor {
                 let project = &mut self.session.project;
-                (project.loop_start, project.loop_end) = (anchor.min(t), anchor.max(t));
-                project.looping = project.loop_end > project.loop_start;
-            } else if r.is_pointer_button_down_on() || r.clicked() {
+                if anchor != t {
+                    (project.loop_start, project.loop_end) = (anchor.min(t), anchor.max(t));
+                    project.looping = true;
+                }
+            } else if r.clicked() || r.is_pointer_button_down_on() && !looping {
                 self.session.seek(t);
             }
         }
         if !r.is_pointer_button_down_on() {
             self.loop_anchor = None;
         }
+        r.on_hover_text(tr("Click to move the playhead. Drag in the top strip to set the loop."));
+        self.markers(ui, theme, strip);
+    }
+
+    fn markers(&mut self, ui: &mut Ui, theme: &Theme, strip: Rect) {
+        let mut remove = None;
+        for i in 0..self.session.project.markers.len() {
+            let m = self.session.project.markers[i].clone();
+            let x = self.view.x(strip, m.time);
+            let p = ui.painter().with_clip_rect(strip);
+            let galley = p.layout_no_wrap(m.name.clone(), FontId::proportional(9.5), ink_on(*theme.play));
+            let tag = Rect::from_min_size(pos2(x, strip.top() + 1.0), vec2(galley.size().x + 8.0, 13.0));
+            if !tag.intersects(strip) {
+                continue;
+            }
+            p.rect_filled(tag, CornerRadius { ne: 3, se: 3, ..CornerRadius::ZERO }, *theme.play);
+            p.galley(pos2(tag.left() + 4.0, tag.center().y - galley.size().y / 2.0), galley, Color32::WHITE);
+            let r = ui.interact(tag.intersect(strip), ui.scope_id().with(("marker", m.id)), Sense::click_and_drag());
+            r.widget_info(|| WidgetInfo::labeled(Role::Button, true, &m.name));
+            if r.clicked() {
+                self.session.seek(m.time);
+            }
+            if r.dragged() && let Some(at) = r.interact_pointer_pos() {
+                let free = ui.input(|i| i.modifiers.alt);
+                self.session.project.markers[i].time = self.view.snapped(self.view.time(strip, at.x), &self.session.project, free);
+            }
+            Popup::context_menu(&r).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                ui.add(TextEdit::singleline(&mut self.session.project.markers[i].name).desired_width(140.0));
+                if ui.button(tr("Delete marker")).clicked() {
+                    remove = Some(m.id);
+                    ui.close();
+                }
+            });
+        }
+        if let Some(id) = remove {
+            self.session.project.markers.retain(|m| m.id != id);
+        }
     }
 
     fn grid(&self, p: &Painter, theme: &Theme, row: Rect, lanes: Rect) {
         let project = &self.session.project;
         let beat = 60.0 / project.bpm;
-        let step = self.view.grid(project);
+        let step = self.view.lines(project);
         let mut n = (self.view.left / beat / step).floor();
         loop {
             let x = self.view.x(lanes, n * step * beat);
@@ -237,12 +455,15 @@ impl App {
                 break;
             }
             let whole = (n * step / project.beats_per_bar as f64).fract().abs() < 1e-6;
-            p.vline(x, row.y_range(), Stroke::new(1.0, if whole { *theme.grid_bar } else { *theme.grid }));
+            p.vline(x, row.y_range(), super::theme::hair(if whole { *theme.grid_bar } else { *theme.grid }));
             n += 1.0;
         }
         if project.looping {
             let x = self.view.x(lanes, project.loop_start)..=self.view.x(lanes, project.loop_end);
-            p.rect_filled(Rect::from_x_y_ranges(x, row.y_range()), 0, theme.accent.gamma_multiply(0.08));
+            p.rect_filled(Rect::from_x_y_ranges(x, row.y_range()), 0, theme.accent.gamma_multiply(0.05));
+        }
+        for m in &project.markers {
+            p.vline(self.view.x(lanes, m.time), row.y_range(), super::theme::hair(theme.play.gamma_multiply(0.5)));
         }
     }
 
@@ -254,10 +475,19 @@ impl App {
         let Some(video) = self.session.project.video.clone() else { return };
         let name = video.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let x = self.view.x(lanes, video.start)..=self.view.x(lanes, video.start + video.len);
-        let rect = Rect::from_x_y_ranges(x, lane.top() + 4.0..=lane.bottom() - 4.0);
-        p.rect_filled(rect, theme.corner(), theme.text_dim.gamma_multiply(0.35));
+        let rect = Rect::from_x_y_ranges(x, lane.top() + 2.0..=lane.bottom() - 2.0);
+        p.rect_filled(rect, theme.corner(), mix(*theme.lane, *theme.text_dim, 0.3));
+        // Film perforations tell it apart from sound.
+        let mut hole = rect.left().max(lanes.left() - 12.0) + 4.0;
+        hole -= (hole - rect.left() - 4.0) % 12.0;
+        while hole < rect.right().min(lanes.right()) - 6.0 {
+            for y in [rect.top() + 3.0, rect.bottom() - 7.0] {
+                p.rect_filled(Rect::from_min_size(pos2(hole, y), vec2(6.0, 4.0)), 1, *theme.lane);
+            }
+            hole += 12.0;
+        }
         let text = p.with_clip_rect(rect.intersect(lanes));
-        text.text(pos2(rect.left().max(lanes.left()) + 8.0, rect.center().y), Align2::LEFT_CENTER, &name, FontId::proportional(12.0), *theme.text);
+        text.text(pos2(rect.left().max(lanes.left()) + 8.0, rect.center().y), Align2::LEFT_CENTER, &name, FontId::proportional(11.0), *theme.text);
         let r = ui.interact(rect.intersect(lanes), ui.scope_id().with("video"), Sense::click_and_drag()).on_hover_text(&name);
         let id = r.id.with("from");
         if r.drag_started() {
@@ -271,106 +501,167 @@ impl App {
             self.session.project.video.as_mut().unwrap().start = t;
         }
         let head = row.with_max_x(lanes.left() - 1.0);
-        let mut ui = child(ui, head.shrink2(vec2(10.0, 8.0)), head.intersect(ui.clip_rect().with_min_y(lanes.top())));
-        ui.painter().rect_filled(head, 0, *theme.panel);
+        let clip = head.intersect(ui.clip_rect().with_min_y(lanes.top()));
+        let mut ui = child(ui, "video head", head.shrink2(vec2(8.0, 0.0)), clip);
+        ui.painter().rect_filled(head, 0, *theme.header);
         ui.horizontal_centered(|ui| {
-            ui.strong(tr("Video"));
-            ui.toggle_value(&mut self.show_video, tr("Preview"));
-            if ui.button(tr("Remove")).clicked() {
+            ui.label(RichText::new(tr("Video")).font(strong(12.0)));
+            let on = self.show_video.then_some(*theme.accent);
+            if tool_button(ui, theme, Glyph::Font(icon::VIDEO), on, vec2(24.0, 20.0), tr("Video preview")).clicked() {
+                self.show_video = !self.show_video;
+            }
+            if tool_button(ui, theme, Glyph::Font(icon::CLOSE), None, vec2(20.0, 20.0), tr("Remove video")).clicked() {
                 self.session.project.video = None;
             }
         });
     }
 
-    /// Returns true if the user removed the track.
-    fn track_header(&mut self, ui: &mut Ui, theme: &Theme, index: usize, rect: Rect, clip: Rect) -> bool {
-        let id = self.session.project.tracks[index].id;
+    fn track_header(&mut self, ui: &mut Ui, theme: &Theme, row: usize, id: u64, rect: Rect, clip: Rect) {
         let selected = self.view.track == Some(id);
-        let bg = ui.interact(rect.intersect(clip), ui.scope_id().with(("head", id)), Sense::click());
-        if bg.clicked() {
+        let seen = rect.intersect(clip);
+        let bg = ui.interact(seen, ui.scope_id().with(("head", id)), Sense::click());
+        let number = rect.with_max_x(rect.left() + 20.0);
+        let grab = ui.interact(number.intersect(clip), ui.scope_id().with(("order", id)), Sense::click_and_drag());
+        if bg.clicked() || grab.clicked() {
             self.view.track = Some(id);
         }
-        let mut ui = child(ui, rect.shrink2(vec2(12.0, 7.0)), clip.intersect(rect));
-        let p = ui.painter().clone();
-        p.rect_filled(rect, 0, if selected { *theme.control } else { *theme.panel });
-        let inputs = self.input_choices();
-        let mut remove = false;
-        let mut link = false;
-        let track = &mut self.session.project.tracks[index];
-        p.rect_filled(rect.with_max_x(rect.left() + 5.0), 0, theme.track(track.color));
-        let name = track.name.clone();
-        ui.spacing_mut().item_spacing = vec2(5.0, 6.0);
-        ui.horizontal(|ui| {
-            let edit = TextEdit::singleline(&mut track.name).frame(Frame::NONE).desired_width(88.0);
-            if ui.add(edit).on_hover_text(tr("Track name")).gained_focus() {
-                self.view.track = Some(id);
-            }
-            letter_toggle(ui, theme, "M", &mut track.mute, *theme.mute, tr("Mute"));
-            letter_toggle(ui, theme, "S", &mut track.solo, *theme.solo, tr("Solo"));
-            letter_toggle(ui, theme, "R", &mut track.armed, *theme.record, tr("Arm for recording"));
-        });
-        ui.horizontal(|ui| {
-            ComboBox::from_id_salt(("input", id)).width(118.0).truncate().selected_text(track.input.label()).show_ui(ui, |ui| {
-                for (input, label) in &inputs {
-                    if ui.selectable_value(&mut track.input, *input, label).clicked() && *input == Input::App {
-                        link = true;
-                    }
-                }
-            });
-            letter_toggle(ui, theme, "I", &mut track.monitor, *theme.play, tr("Hear the input live"));
-            ui.menu_button("...", |ui| {
-                if ui.button(tr("Next colour")).clicked() {
-                    track.color += 1;
-                }
-                if ui.button(tr("Delete track")).clicked() {
-                    remove = true;
-                }
-            });
-        });
-        ui.horizontal(|ui| {
-            fader(ui, theme, &mut track.volume_db, vec2(112.0, 14.0), &trf("{} volume", &[&name]));
-            self.meters.show(ui, theme, id, vec2(86.0, 12.0));
-        });
-        if link && self.session.config.linked_app.is_empty() {
-            self.dialog = Some(super::Dialog::LinkApp);
+        if grab.hovered() || grab.dragged() {
+            ui.set_cursor_icon(CursorIcon::Grab);
         }
-        bg.context_menu(|ui| {
-            if ui.button(tr("Add effect...")).clicked() {
-                self.browse_plugins(Chain::Track(id));
+        if grab.dragged() && let Some(at) = grab.interact_pointer_pos() {
+            self.reorder(id, self.view.row_at(at.y));
+        }
+        let grab = grab.on_hover_text(tr("Drag to reorder"));
+        let edge = Rect::from_x_y_ranges(rect.x_range(), rect.bottom() - 3.0..=rect.bottom() + 1.0);
+        let inputs = self.input_choices();
+        let mut link = false;
+        let Some(track) = self.session.project.track_mut(id) else { return };
+        let color = theme.track(track.color);
+        let name = track.name.clone();
+        let p = ui.painter().with_clip_rect(clip);
+        p.rect_filled(rect, 0, if selected { mix(*theme.header, *theme.text, 0.09) } else { *theme.header });
+        p.rect_filled(number, 0, if selected { color } else { mix(color, *theme.header, 0.35) });
+        p.text(number.center_top() + vec2(0.0, 13.0), Align2::CENTER_CENTER, row + 1, digits(11.0), ink_on(color));
+        p.hline(rect.x_range(), rect.bottom() + 0.5, super::theme::hair(*theme.outline));
+
+        let inner = Rect::from_min_max(pos2(number.right() + 7.0, rect.top() + 5.0), pos2(rect.right() - 17.0, rect.bottom()));
+        {
+            let mut ui = child(ui, ("head", id), inner, seen);
+            ui.spacing_mut().item_spacing = vec2(3.0, 5.0);
+            ui.spacing_mut().interact_size.y = 16.0;
+            ui.horizontal(|ui| {
+                let width = inner.width() - 4.0 * 21.0;
+                let edit = TextEdit::singleline(&mut track.name).font(strong(12.0)).frame(Frame::NONE).margin(Margin::ZERO).desired_width(width);
+                if ui.add_sized(vec2(width, 16.0), edit).on_hover_text(tr("Track name")).gained_focus() {
+                    self.view.track = Some(id);
+                }
+                letter_toggle(ui, theme, "M", &mut track.mute, *theme.mute, tr("Mute"));
+                letter_toggle(ui, theme, "S", &mut track.solo, *theme.solo, tr("Solo"));
+                letter_toggle(ui, theme, "R", &mut track.armed, *theme.record, tr("Arm for recording"));
+                letter_toggle(ui, theme, icon::HEADPHONES, &mut track.monitor, *theme.play, tr("Hear the input live"));
+            });
+            ui.horizontal(|ui| {
+                link = super::mixer::input_picker(ui, theme, &mut track.input, &inputs, 88.0);
+                fader(ui, theme, &mut track.volume_db, vec2(inner.width() - 91.0, 17.0), &trf("{} volume", &[&name]));
+            });
+            if rect.height() >= 64.0 && !track.plugins.is_empty() {
+                let list = track.plugins.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ");
+                let text = RichText::new(list).size(10.0).color(*theme.text_dim);
+                if ui.add(Label::new(text).truncate().selectable(false).sense(Sense::click())).clicked() {
+                    self.view.track = Some(id);
+                    self.show_inspector = true;
+                }
             }
-            if ui.button(tr("Delete track")).clicked() {
-                remove = true;
-            }
-        });
-        remove
+        }
+        let meter = Rect::from_min_max(pos2(rect.right() - 11.0, rect.top() + 5.0), pos2(rect.right() - 4.0, rect.bottom() - 5.0));
+        let mut m = child(ui, ("meter", id), meter, seen);
+        self.meters.show(&mut m, theme, id, meter.size(), false);
+        if link && self.session.config.linked_app.is_empty() {
+            self.open_link();
+        }
+        let resize = ui.interact(edge.intersect(clip), ui.scope_id().with(("height", id)), Sense::drag());
+        if resize.hovered() || resize.dragged() {
+            ui.set_cursor_icon(CursorIcon::ResizeVertical);
+        }
+        if resize.dragged() && let (Some(at), Some(t)) = (resize.interact_pointer_pos(), self.session.project.track_mut(id)) {
+            t.height = (at.y - rect.top()).clamp(*TRACK_HEIGHTS.start(), *TRACK_HEIGHTS.end());
+        }
+        self.drop_effect(ui, theme, id, seen);
+        for r in [bg, grab] {
+            r.context_menu(|ui| self.track_menu(ui, id));
+        }
     }
 
-    fn track_lane(&mut self, ui: &mut Ui, theme: &Theme, index: usize, row: Rect, lanes: Rect, first_track: f32) {
+    /// Moves a track to another row among the audio tracks.
+    fn reorder(&mut self, id: u64, row: usize) {
+        let Some(target) = self.view.rows.get(row).map(|r| r.track).filter(|t| *t != id) else { return };
+        let tracks = &mut self.session.project.tracks;
+        let place = |tracks: &[Track], id: u64| tracks.iter().position(|t| t.id == id);
+        if let (Some(from), Some(to)) = (place(tracks, id), place(tracks, target)) {
+            let t = tracks.remove(from);
+            tracks.insert(to, t);
+        }
+    }
+
+    pub fn track_menu(&mut self, ui: &mut Ui, id: u64) {
+        let Some(track) = self.session.project.track_mut(id) else { return };
+        let theme = &self.theme;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for i in 0..theme.tracks.len() {
+                if swatch(ui, theme.track(i), track.color % theme.tracks.len() == i, trf("Colour {}", &[&(i + 1)])) {
+                    track.color = i;
+                    ui.close();
+                }
+            }
+        });
+        ui.separator();
+        let audio = track.kind == Kind::Audio;
+        ui.menu_button(tr("Add effect"), |ui| self.effect_menu(ui, crate::session::Chain::Track(id)));
+        if audio && ui.button(tr("Duplicate track")).clicked() {
+            self.view.track = self.session.duplicate_track(id);
+        }
+        if ui.button(if audio { tr("Delete track") } else { tr("Delete bus") }).clicked() {
+            self.session.project.remove_track(id);
+        }
+    }
+
+    fn track_lane(&mut self, ui: &mut Ui, theme: &Theme, id: u64, row: Rect, lanes: Rect) {
         let lane = row.with_min_x(lanes.left());
         let p = ui.painter().with_clip_rect(lanes);
-        p.rect_filled(lane, 0, *theme.lane);
+        let selected = self.view.track == Some(id);
+        p.rect_filled(lane, 0, if selected { mix(*theme.lane, *theme.text, 0.03) } else { *theme.lane });
         self.grid(&p, theme, lane, lanes);
-        let track = self.session.project.tracks[index].clone();
-        let bg = ui.interact(lane.intersect(lanes), ui.scope_id().with(("lane", track.id)), Sense::click());
+        let Some(track) = self.session.project.track_mut(id).cloned() else { return };
+        let bg = ui.interact(lane.intersect(lanes), ui.scope_id().with(("lane", id)), Sense::click_and_drag());
+        let free = ui.input(|i| i.modifiers.alt);
         if bg.clicked() {
-            self.view.clip = None;
-            self.view.track = Some(track.id);
+            self.view.clips.clear();
+            self.view.track = Some(id);
             if let Some(at) = bg.interact_pointer_pos() {
                 let t = self.view.time(lanes, at.x);
-                self.session.seek(self.view.snapped(t, &self.session.project, ui.input(|i| i.modifiers.alt)));
+                self.session.seek(self.view.snapped(t, &self.session.project, free));
+            }
+        }
+        if self.view.tool == Tool::Select {
+            if bg.drag_started() && let Some(from) = ui.input(|i| i.pointer.press_origin()) {
+                self.view.marquee = Some((self.view.time(lanes, from.x), from.y));
+            }
+            if bg.dragged() && let (Some((t, y)), Some(at)) = (self.view.marquee, bg.interact_pointer_pos()) {
+                self.select_box((t, self.view.time(lanes, at.x)), (y, at.y));
             }
         }
         let color = theme.track(track.color);
         for clip in &track.clips {
             let x = self.view.x(lanes, clip.start)..=self.view.x(lanes, clip.end());
-            let rect = Rect::from_x_y_ranges(x, lane.top() + 3.0..=lane.bottom() - 3.0);
+            let rect = Rect::from_x_y_ranges(x, lane.top() + 1.0..=lane.bottom() - 1.0);
             if rect.intersects(lanes) {
-                self.draw_clip(&p, theme, clip, rect, lanes, color, track.mute);
-                self.edit_clip(ui, clip, &track, rect, lanes, first_track);
+                self.draw_clip(&p, theme, clip, rect, lanes, color, track.mute || clip.muted);
+                self.edit_clip(ui, theme, clip, &track, rect, lanes);
             }
         }
         if let Some(rec) = &self.session.recording
-            && let Some((_, peaks)) = rec.tracks.iter().find(|(id, _)| *id == track.id)
+            && let Some((_, peaks)) = rec.tracks.iter().find(|(t, _)| *t == id)
             && let Some(start) = rec.start()
         {
             let peaks = peaks.lock().unwrap();
@@ -378,88 +669,134 @@ impl App {
             let end = start + peaks.len() as f64 * rec.seconds_per_peak();
             let rect = Rect::from_x_y_ranges(
                 self.view.x(lanes, start + rec.latency())..=self.view.x(lanes, end),
-                lane.top() + 3.0..=lane.bottom() - 3.0,
+                lane.top() + 1.0..=lane.bottom() - 1.0,
             );
-            p.rect_filled(rect, theme.corner(), theme.record.gamma_multiply(0.3));
+            p.rect_filled(rect, theme.corner(), mix(*theme.lane, *theme.record, 0.3));
             let view = &self.view;
-            waveform(&p, rect.intersect(lanes), *theme.record, 1.0, |x| {
+            waveform(&p, rect.intersect(lanes), mix(*theme.record, Color32::WHITE, 0.35), 1.0, |a, b| {
                 let at = |x: f32| ((view.time(lanes, x) - start) / rec.seconds_per_peak()).max(0.0) as usize;
-                let (a, b) = (at(x), at(x + 1.0).max(at(x) + 1).min(peaks.len()));
+                let (a, b) = (at(a), at(b).max(at(a) + 1).min(peaks.len()));
                 peaks.get(a..b)?.iter().copied().reduce(crate::media::widen)
             });
+        }
+        self.drop_effect(ui, theme, id, lane.intersect(lanes));
+    }
+
+    /// Selects every clip that touches a box.
+    fn select_box(&mut self, time: (f64, f64), height: (f32, f32)) {
+        let (from, to) = (time.0.min(time.1), time.0.max(time.1));
+        let (top, bottom) = (height.0.min(height.1), height.0.max(height.1));
+        self.view.clips.clear();
+        for row in self.view.rows.iter().filter(|r| r.top < bottom && r.bottom > top) {
+            let track = self.session.project.tracks.iter().find(|t| t.id == row.track);
+            let hit = track.iter().flat_map(|t| &t.clips).filter(|c| c.start < to && c.end() > from);
+            self.view.clips.extend(hit.map(|c| c.id));
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn draw_clip(&self, p: &Painter, theme: &Theme, clip: &Clip, rect: Rect, lanes: Rect, color: Color32, muted: bool) {
-        let selected = self.view.clip == Some(clip.id);
-        let fade = if muted { 0.4 } else { 1.0 };
-        p.rect_filled(rect, theme.corner(), color.gamma_multiply(0.28 * fade));
+        let selected = self.view.clips.contains(&clip.id);
+        let color = if muted { mix(color, *theme.control, 0.75) } else { color };
+        let fill = mix(*theme.lane, color, if selected { 0.5 } else { 0.36 });
+        p.rect_filled(rect, theme.corner(), fill);
         let title = rect.with_max_y(rect.top() + CLIP_TITLE);
-        p.rect_filled(title, theme.corner(), color.gamma_multiply(fade));
+        let bar = if selected { mix(color, Color32::WHITE, 0.35) } else { color };
+        let r = theme.rounding;
+        p.rect_filled(title, CornerRadius { nw: r, ne: r, sw: 0, se: 0 }, bar);
         let seen = rect.intersect(lanes);
         let missing = matches!(self.session.sources.get(&clip.source), Some(Source::Failed));
-        let label = if missing { format!("{}: {}", tr("File missing"), clip.name) } else { clip.name.clone() };
-        // Black or white, whichever reads better on the track colour.
-        let [r, g, b, _] = color.to_array();
-        let bright = r as u32 * 3 + g as u32 * 6 + b as u32 > 1300;
-        let ink = if bright { Color32::from_gray(20) } else { Color32::from_gray(250) };
-        p.with_clip_rect(title.intersect(lanes)).text(pos2(seen.left() + 6.0, title.center().y), Align2::LEFT_CENTER, label, FontId::proportional(11.5), ink);
-        let body = Rect::from_min_max(pos2(seen.left(), title.bottom() + 1.0), seen.max);
+        let mut label = if missing { format!("{}: {}", tr("File missing"), clip.name) } else { clip.name.clone() };
+        if clip.gain_db != 0.0 {
+            label += &format!("   {}", db_text(clip.gain_db));
+        }
+        let text = p.with_clip_rect(title.shrink2(vec2(3.0, 0.0)).intersect(lanes));
+        let mut x = seen.left() + 5.0;
+        if clip.muted {
+            text.text(pos2(x, title.center().y), Align2::LEFT_CENTER, icon::MUTE, theme::icons(9.0), ink_on(bar));
+            x += 13.0;
+        }
+        text.text(pos2(x, title.center().y), Align2::LEFT_CENTER, label, FontId::proportional(10.0), ink_on(bar));
+        let body = Rect::from_min_max(pos2(seen.left(), title.bottom()), seen.max);
+        // Light on dark themes, deep on light ones.
+        let wave = if theme.dark { mix(color, Color32::WHITE, 0.42) } else { mix(color, Color32::BLACK, 0.4) };
         match self.session.sources.get(&clip.source) {
             Some(Source::Ready(s)) => {
                 let view = &self.view;
                 let rate = s.rate as f64;
                 let gain = db_to_gain(clip.gain_db);
                 let source: &AudioSource = s;
-                waveform(p, body, color.gamma_multiply(fade), gain, |x| {
-                    let at = |x: f32| ((view.time(lanes, x) - clip.start + clip.offset) * rate).max(0.0) as usize;
-                    source.range(at(x), at(x + 1.0))
-                });
+                let at = |x: f32| ((view.time(lanes, x) - clip.start + clip.offset) * rate).max(0.0) as usize;
+                waveform(p, body.shrink2(vec2(0.0, 1.0)), wave, gain, |a, b| source.range(at(a), at(b)));
             }
             Some(Source::Loading) => {
-                p.text(body.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, tr("Loading..."), FontId::proportional(12.0), *theme.text_dim);
+                p.text(body.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, tr("Loading..."), FontId::proportional(11.0), *theme.text_dim);
             }
             _ => {}
         }
-        let line = Stroke::new(1.5, *theme.text);
+        // Fades darken the part they take away.
         let (fi, fo) = (self.view.x(lanes, clip.start + clip.fade_in), self.view.x(lanes, clip.end() - clip.fade_out));
         let (top, bottom) = (title.bottom(), rect.bottom());
-        if clip.fade_in > 0.0 {
-            p.line_segment([pos2(rect.left(), bottom), pos2(fi, top)], line);
+        let shade = theme.lane.gamma_multiply(0.6);
+        for (on, corner, inner) in [(clip.fade_in > 0.0, rect.left(), fi), (clip.fade_out > 0.0, rect.right(), fo)] {
+            if on {
+                p.add(Shape::convex_polygon(vec![pos2(corner, top), pos2(inner, top), pos2(corner, bottom)], shade, Stroke::NONE));
+                p.line_segment([pos2(corner, bottom), pos2(inner, top)], Stroke::new(1.0, mix(color, Color32::WHITE, 0.6)));
+            }
         }
-        if clip.fade_out > 0.0 {
-            p.line_segment([pos2(fo, top), pos2(rect.right(), bottom)], line);
-        }
-        if selected {
-            p.rect_stroke(rect, theme.corner(), Stroke::new(2.0, *theme.text), StrokeKind::Inside);
+        p.rect_stroke(rect, theme.corner(), super::theme::hair(if selected { *theme.text } else { mix(color, Color32::BLACK, 0.45) }), StrokeKind::Inside);
+        if selected && rect.width() > 30.0 {
             for x in [fi.max(rect.left() + 4.0), fo.min(rect.right() - 4.0)] {
-                p.circle_filled(pos2(x, top), 4.0, *theme.text);
+                p.circle(pos2(x, top), 3.0, *theme.text, Stroke::new(1.0, *theme.lane));
             }
         }
     }
 
-    fn edit_clip(&mut self, ui: &mut Ui, clip: &Clip, track: &Track, rect: Rect, lanes: Rect, first_track: f32) {
+    fn edit_clip(&mut self, ui: &mut Ui, theme: &Theme, clip: &Clip, track: &Track, rect: Rect, lanes: Rect) {
         let base = ui.scope_id().with(("clip", clip.id));
-        let edge = (rect.width() / 4.0).min(7.0);
-        let y = rect.top() + CLIP_TITLE;
-        let fade_x = [self.view.x(lanes, clip.start + clip.fade_in), self.view.x(lanes, clip.end() - clip.fade_out)];
+        let (free, add) = ui.input(|i| (i.modifiers.alt, i.modifiers.command || i.modifiers.shift));
+        let seen = rect.intersect(lanes);
+        let tool = self.view.tool;
+        let sense = if tool == Tool::Select { Sense::click_and_drag() } else { Sense::click() };
+        let body = ui.interact(seen, base.with(Grip::Body as u8), sense);
+        if tool != Tool::Select {
+            if body.hovered() {
+                ui.set_cursor_icon(if tool == Tool::Split { CursorIcon::Text } else { CursorIcon::PointingHand });
+            }
+            let at = body.hover_pos().map(|p| self.view.snapped(self.view.time(lanes, p.x), &self.session.project, free));
+            if let (Tool::Split, Some(t)) = (tool, at) {
+                ui.painter().with_clip_rect(seen).vline(self.view.x(lanes, t), rect.y_range(), super::theme::hair(*theme.record));
+            }
+            if body.clicked() {
+                match tool {
+                    Tool::Split => at.into_iter().for_each(|t| self.split_at(t, Some(&[clip.id]))),
+                    Tool::Erase => self.delete_clips(&[clip.id]),
+                    _ => self.session.project.clip_mut(clip.id).into_iter().for_each(|c| c.muted = !c.muted),
+                }
+            }
+            return;
+        }
+
+        let edge = (rect.width() / 4.0).min(6.0);
         let mut grips = vec![
-            (Grip::Body, rect),
             (Grip::Left, rect.with_max_x(rect.left() + edge)),
             (Grip::Right, rect.with_min_x(rect.right() - edge)),
         ];
-        if self.view.clip == Some(clip.id) && rect.width() > 30.0 {
-            let dot = |x: f32| Rect::from_center_size(pos2(x, y), vec2(14.0, 12.0));
+        if self.view.clips.contains(&clip.id) && rect.width() > 30.0 {
+            let y = rect.top() + CLIP_TITLE;
+            let dot = |x: f32| Rect::from_center_size(pos2(x, y), vec2(13.0, 12.0));
+            let fade_x = [self.view.x(lanes, clip.start + clip.fade_in), self.view.x(lanes, clip.end() - clip.fade_out)];
             grips.push((Grip::FadeIn, dot(fade_x[0].max(rect.left() + 4.0))));
             grips.push((Grip::FadeOut, dot(fade_x[1].min(rect.right() - 4.0))));
         }
+        let mut all = vec![(Grip::Body, body)];
         for (grip, area) in grips {
             let area = area.intersect(lanes);
-            if !area.is_positive() {
-                continue;
+            if area.is_positive() {
+                all.push((grip, ui.interact(area, base.with(grip as u8), Sense::click_and_drag())));
             }
-            let r = ui.interact(area, base.with(grip as u8), Sense::click_and_drag());
+        }
+        for (grip, r) in all {
             if r.hovered() || r.dragged() {
                 ui.set_cursor_icon(match grip {
                     Grip::Body => CursorIcon::Grab,
@@ -467,31 +804,58 @@ impl App {
                     _ => CursorIcon::PointingHand,
                 });
             }
-            if r.clicked() || r.drag_started() || r.secondary_clicked() {
-                self.view.clip = Some(clip.id);
+            if r.clicked() {
+                self.view.select(clip.id, add);
+                self.view.track = Some(track.id);
+                if let Some(at) = r.interact_pointer_pos().filter(|_| !add) {
+                    let t = self.view.time(lanes, at.x);
+                    self.session.seek(self.view.snapped(t, &self.session.project, free));
+                }
+            }
+            if (r.drag_started() || r.secondary_clicked()) && (grip != Grip::Body || !self.view.clips.contains(&clip.id)) {
+                self.view.select(clip.id, false);
                 self.view.track = Some(track.id);
             }
-            if r.clicked() && let Some(at) = r.interact_pointer_pos() {
-                let t = self.view.time(lanes, at.x);
-                self.session.seek(self.view.snapped(t, &self.session.project, ui.input(|i| i.modifiers.alt)));
-            }
             if r.drag_started() && let Some(from) = ui.input(|i| i.pointer.press_origin()) {
-                self.view.drag = Some(Drag { grip, clip: clip.clone(), from });
+                self.start_drag(grip, clip, from, ui.input(|i| i.modifiers.command));
             }
             if r.dragged() && let Some(at) = r.interact_pointer_pos() {
-                self.drag_clip(clip.id, at, ui.input(|i| i.modifiers.alt), first_track);
+                self.drag_clip(clip.id, at, free);
             }
             if grip == Grip::Body {
-                r.context_menu(|ui| self.clip_menu(ui, clip.id));
+                r.context_menu(|ui| self.clip_menu(ui));
             }
         }
     }
 
-    fn drag_clip(&mut self, id: u64, at: Pos2, free: bool, first_track: f32) {
+    fn start_drag(&mut self, grip: Grip, clip: &Clip, from: Pos2, copy: bool) {
+        let mut all = vec![];
+        for (i, row) in self.view.rows.iter().enumerate() {
+            let track = self.session.project.tracks.iter().find(|t| t.id == row.track);
+            let moving = track.iter().flat_map(|t| &t.clips).filter(|c| self.view.clips.contains(&c.id));
+            all.extend(moving.map(|c| (c.id, c.start, i)));
+        }
+        if copy && grip == Grip::Body {
+            // The copies stay behind and the originals move.
+            let project = &mut self.session.project;
+            for (id, ..) in &all {
+                let new = project.new_id();
+                for t in &mut project.tracks {
+                    if let Some(c) = t.clips.iter().find(|c| c.id == *id) {
+                        let stay = Clip { id: new, ..c.clone() };
+                        t.clips.push(stay);
+                        break;
+                    }
+                }
+            }
+        }
+        self.view.drag = Some(Drag { grip, clip: clip.clone(), all, from });
+    }
+
+    fn drag_clip(&mut self, id: u64, at: Pos2, free: bool) {
         let Some(drag) = self.view.drag.as_ref().filter(|d| d.clip.id == id) else { return };
-        let was = drag.clip.clone();
+        let was = &drag.clip;
         let moved = (at.x - drag.from.x) as f64 / self.view.zoom;
-        let grip = drag.grip;
         let source_len = match self.session.sources.get(&was.source) {
             Some(Source::Ready(s)) => s.duration(),
             _ => was.offset + was.len,
@@ -499,65 +863,98 @@ impl App {
         let project = &self.session.project;
         let start = self.view.snapped(was.start + moved, project, free);
         let end = self.view.snapped(was.end() + moved, project, free);
-        let Some(clip) = self.session.project.clip_mut(id) else { return };
-        match grip {
-            Grip::Body => {
-                clip.start = start;
-                let row = ((at.y - first_track) / (TRACK + 1.0)).floor();
+        if drag.grip == Grip::Body {
+            // The group keeps its shape, so its outermost clips set the limits.
+            let first = drag.all.iter().map(|c| c.1).fold(f64::MAX, f64::min);
+            let by = (start - was.start).max(-first);
+            let rows = self.view.row_at(at.y) as i64 - self.view.row_at(drag.from.y) as i64;
+            let top = drag.all.iter().map(|c| c.2).min().unwrap_or(0) as i64;
+            let bottom = drag.all.iter().map(|c| c.2).max().unwrap_or(0) as i64;
+            let rows = rows.clamp(-top, self.view.rows.len() as i64 - 1 - bottom);
+            for (id, from, row) in &drag.all {
+                let target = self.view.rows[(*row as i64 + rows) as usize].track;
                 let tracks = &mut self.session.project.tracks;
-                if row >= 0.0 && (row as usize) < tracks.len() {
-                    let from = tracks.iter().position(|t| t.clips.iter().any(|c| c.id == id)).unwrap();
-                    if from != row as usize {
-                        let i = tracks[from].clips.iter().position(|c| c.id == id).unwrap();
-                        let clip = tracks[from].clips.remove(i);
-                        tracks[row as usize].clips.push(clip);
-                        self.view.track = Some(tracks[row as usize].id);
-                    }
+                let Some(now) = tracks.iter().position(|t| t.clips.iter().any(|c| c.id == *id)) else { continue };
+                let i = tracks[now].clips.iter().position(|c| c.id == *id).unwrap();
+                tracks[now].clips[i].start = from + by;
+                if tracks[now].id != target {
+                    let clip = tracks[now].clips.remove(i);
+                    tracks.iter_mut().find(|t| t.id == target).unwrap().clips.push(clip);
+                }
+                if *id == was.id {
+                    self.view.track = Some(target);
                 }
             }
+            return;
+        }
+        let Some(clip) = self.session.project.clip_mut(id) else { return };
+        match drag.grip {
+            Grip::Body => {}
             Grip::Left => {
                 let start = start.max(was.start - was.offset).min(was.end() - MIN_CLIP).max(0.0);
                 clip.start = start;
                 clip.offset = was.offset + start - was.start;
                 clip.len = was.end() - start;
                 clip.fade_in = was.fade_in.min(clip.len);
+                clip.fade_out = was.fade_out.min(clip.len - clip.fade_in);
             }
             Grip::Right => {
                 clip.len = (end - was.start).max(MIN_CLIP).min(source_len - was.offset);
                 clip.fade_out = was.fade_out.min(clip.len);
+                clip.fade_in = was.fade_in.min(clip.len - clip.fade_out);
             }
             Grip::FadeIn => clip.fade_in = (was.fade_in + moved).clamp(0.0, was.len - was.fade_out),
             Grip::FadeOut => clip.fade_out = (was.fade_out - moved).clamp(0.0, was.len - was.fade_in),
         }
     }
 
-    fn clip_menu(&mut self, ui: &mut Ui, id: u64) {
-        if ui.button(tr("Split at playhead")).clicked() {
+    pub fn clip_menu(&mut self, ui: &mut Ui) {
+        let item = |ui: &mut Ui, text: &str, keys: &str| ui.add(Button::new(text).shortcut_text(keys)).clicked();
+        if item(ui, tr("Cut"), "Ctrl+X") {
+            self.copy_clips(ui.ctx());
+            self.delete_selected();
+        }
+        if item(ui, tr("Copy"), "Ctrl+C") {
+            self.copy_clips(ui.ctx());
+        }
+        if item(ui, tr("Duplicate"), "Ctrl+D") {
+            self.duplicate_clips();
+        }
+        if item(ui, tr("Split at playhead"), "S") {
             self.split();
         }
-        if ui.button(tr("Duplicate")).clicked() {
-            self.duplicate_clip();
+        ui.separator();
+        if item(ui, tr("Mute clip"), "Ctrl+M") {
+            self.mute_clips();
         }
-        if let Some(clip) = self.session.project.clip_mut(id) {
-            ui.horizontal(|ui| {
-                ui.label(tr("Clip gain"));
-                ui.add(DragValue::new(&mut clip.gain_db).range(-40.0..=24.0).speed(0.1).fixed_decimals(1).suffix(" dB"));
-            });
+        if item(ui, tr("Normalize"), "") {
+            self.normalize_clips();
         }
-        if ui.button(tr("Delete clip")).clicked() {
-            self.delete_clip();
+        if item(ui, tr("Crossfade overlaps"), "X") {
+            self.crossfade();
+        }
+        ui.separator();
+        if item(ui, tr("Delete clip"), "Delete") {
+            self.delete_selected();
         }
     }
 
-    /// Splits the selected clip, or every clip under the playhead.
+    // ---- Clip commands ----
+
+    /// Splits the selected clips, or every clip under the playhead.
     pub fn split(&mut self) {
         let t = self.session.position();
+        let chosen = self.view.clips.clone();
+        let hit = chosen.iter().any(|id| self.session.project.clip_mut(*id).is_some_and(|c| c.start < t && t < c.end()));
+        self.split_at(t, hit.then_some(&chosen));
+    }
+
+    fn split_at(&mut self, t: f64, only: Option<&[u64]>) {
         let project = &mut self.session.project;
-        let only = self.view.clip.filter(|id| project.clip_mut(*id).is_some_and(|c| c.start < t && t < c.end()));
         let mut next = project.next_id;
         for track in &mut project.tracks {
             let mut parts = vec![];
-            for clip in track.clips.iter_mut().filter(|c| only.is_none_or(|id| id == c.id)) {
+            for clip in track.clips.iter_mut().filter(|c| only.is_none_or(|ids| ids.contains(&c.id))) {
                 if let Some(right) = clip.split(t, next + 1) {
                     next += 1;
                     parts.push(right);
@@ -568,52 +965,139 @@ impl App {
         project.next_id = next;
     }
 
-    pub fn delete_clip(&mut self) {
-        if let Some(id) = self.view.clip.take() {
-            for t in &mut self.session.project.tracks {
-                t.clips.retain(|c| c.id != id);
+    fn delete_clips(&mut self, ids: &[u64]) {
+        for t in &mut self.session.project.tracks {
+            t.clips.retain(|c| !ids.contains(&c.id));
+        }
+        self.view.clips.retain(|c| !ids.contains(c));
+    }
+
+    pub fn delete_selected(&mut self) {
+        let ids = std::mem::take(&mut self.view.clips);
+        self.delete_clips(&ids);
+    }
+
+    /// The selected clips with the index of their track.
+    fn chosen(&self) -> Vec<(usize, Clip)> {
+        let tracks = self.session.project.tracks.iter().enumerate();
+        tracks.flat_map(|(i, t)| t.clips.iter().filter(|c| self.view.clips.contains(&c.id)).map(move |c| (i, c.clone()))).collect()
+    }
+
+    fn insert(&mut self, clips: Vec<(usize, Clip)>, by: f64) {
+        self.view.clips.clear();
+        for (track, mut clip) in clips {
+            clip.id = self.session.project.new_id();
+            clip.start += by;
+            if let Some(t) = self.session.project.tracks.get_mut(track) {
+                self.view.clips.push(clip.id);
+                t.clips.push(clip);
             }
         }
     }
 
-    pub fn duplicate_clip(&mut self) {
-        let Some(id) = self.view.clip else { return };
-        let new = self.session.project.new_id();
+    pub fn duplicate_clips(&mut self) {
+        let clips = self.chosen();
+        let first = clips.iter().map(|(_, c)| c.start).fold(f64::MAX, f64::min);
+        let last = clips.iter().map(|(_, c)| c.end()).fold(0.0, f64::max);
+        if !clips.is_empty() {
+            self.insert(clips, last - first);
+        }
+    }
+
+    pub fn copy_clips(&mut self, ctx: &Context) {
+        let clips = self.chosen();
+        if let Some((_, c)) = clips.first() {
+            // Windows reports Ctrl+V only while its clipboard holds text.
+            ctx.copy_text(c.name.clone());
+            self.clipboard = clips;
+        }
+    }
+
+    /// Pastes at the playhead, starting from the selected track.
+    pub fn paste_clips(&mut self) {
+        let at = self.session.position();
+        let first = self.clipboard.iter().map(|(_, c)| c.start).fold(f64::MAX, f64::min);
+        let Some(top) = self.clipboard.iter().map(|(i, _)| *i).min() else { return };
+        let rows: Vec<usize> = (0..self.session.project.tracks.len()).filter(|i| self.session.project.tracks[*i].kind == Kind::Audio).collect();
+        let row = |i: usize| rows.iter().position(|r| *r == i);
+        let chosen = self.session.project.tracks.iter().position(|t| Some(t.id) == self.view.track);
+        let to = chosen.and_then(row).or(row(top)).unwrap_or(0);
+        let from = row(top).unwrap_or(0);
+        let Some(end) = rows.len().checked_sub(1) else { return };
+        let clips = self.clipboard.iter().map(|(i, c)| (rows[(row(*i).unwrap_or(from).saturating_sub(from) + to).min(end)], c.clone()));
+        let clips = clips.collect();
+        self.insert(clips, at - first);
+    }
+
+    pub fn mute_clips(&mut self) {
+        let muted = self.chosen().iter().all(|(_, c)| c.muted);
+        for id in self.view.clips.clone() {
+            if let Some(c) = self.session.project.clip_mut(id) {
+                c.muted = !muted;
+            }
+        }
+    }
+
+    /// Raises or lowers each selected clip so that it peaks at 0 dB.
+    pub fn normalize_clips(&mut self) {
+        for (_, c) in self.chosen() {
+            let Some(Source::Ready(s)) = self.session.sources.get(&c.source) else { continue };
+            let at = |t: f64| (t * s.rate as f64) as usize;
+            let peak = s.range(at(c.offset), at(c.offset + c.len)).map_or(0.0, |[lo, hi]| hi.max(-lo));
+            if peak > 0.001 && let Some(clip) = self.session.project.clip_mut(c.id) {
+                clip.gain_db = (-gain_to_db(peak)).clamp(-40.0, 24.0);
+            }
+        }
+    }
+
+    /// Blends each selected clip into the clips it overlaps.
+    pub fn crossfade(&mut self) {
         for t in &mut self.session.project.tracks {
-            if let Some(c) = t.clips.iter().find(|c| c.id == id) {
-                let copy = Clip { id: new, start: c.end(), ..c.clone() };
-                t.clips.push(copy);
-                self.view.clip = Some(new);
-                return;
+            let mut order: Vec<usize> = (0..t.clips.len()).collect();
+            order.sort_by(|a, b| t.clips[*a].start.total_cmp(&t.clips[*b].start));
+            for pair in order.windows(2) {
+                let (a, b) = (t.clips[pair[0]].clone(), t.clips[pair[1]].clone());
+                let shared = a.end() - b.start;
+                let wanted = self.view.clips.contains(&a.id) || self.view.clips.contains(&b.id);
+                if wanted && shared > 0.0 && shared < a.len.min(b.len) {
+                    t.clips[pair[0]].fade_out = shared.min(a.len - a.fade_in);
+                    t.clips[pair[1]].fade_in = shared.min(b.len - b.fade_out);
+                }
             }
         }
     }
 }
 
-/// Draws one min/max line per pixel column.
-fn waveform(p: &Painter, rect: Rect, color: Color32, gain: f32, level: impl Fn(f32) -> Option<[f32; 2]>) {
+/// `m:ss`, with the fraction only where it matters.
+fn short_clock(t: f64) -> String {
+    let text = clock(t + 0.0004);
+    text.strip_suffix(".000").map(String::from).unwrap_or(text)
+}
+
+/// Draws one column per screen pixel. `level` gets the span of a column.
+fn waveform(p: &Painter, rect: Rect, color: Color32, gain: f32, level: impl Fn(f32, f32) -> Option<[f32; 2]>) {
     if !rect.is_positive() {
         return;
     }
+    let px = 1.0 / p.pixels_per_point();
     let mid = rect.center().y;
-    let half = rect.height() / 2.0 - 1.0;
-    let mut lines = vec![];
-    let mut x = rect.left().floor();
+    let half = rect.height() / 2.0;
+    let mut mesh = Mesh::default();
+    let mut x = (rect.left() / px).floor() * px;
     while x < rect.right() {
-        if let Some([lo, hi]) = level(x) {
+        if let Some([lo, hi]) = level(x, x + px) {
             let y = |v: f32| mid - (v * gain).clamp(-1.0, 1.0) * half;
             // At least a hairline, so silence still shows as a line.
-            let (top, bottom) = (y(hi).min(mid - 0.4), y(lo).max(mid + 0.4));
-            lines.push(Shape::line_segment([pos2(x + 0.5, top), pos2(x + 0.5, bottom)], Stroke::new(1.0, color)));
+            let (top, bottom) = (y(hi).min(mid - px / 2.0), y(lo).max(mid + px / 2.0));
+            mesh.add_colored_rect(Rect::from_min_max(pos2(x, top), pos2(x + px, bottom)), color);
         }
-        x += 1.0;
+        x += px;
     }
-    p.with_clip_rect(rect.intersect(p.clip_rect())).extend(lines);
+    p.with_clip_rect(rect.intersect(p.clip_rect())).add(Shape::mesh(mesh));
 }
 
-fn child(ui: &mut Ui, rect: Rect, clip: Rect) -> Ui {
-    let salt = (rect.left() as i32, rect.top() as i32, "child");
-    let mut c = ui.new_child(UiBuilder::new().id_salt(salt).max_rect(rect).layout(Layout::top_down(Align::Min)));
+pub fn child(ui: &mut Ui, salt: impl std::hash::Hash + std::fmt::Debug, rect: Rect, clip: Rect) -> Ui {
+    let mut c = ui.new_child(UiBuilder::new().id_salt(("child", salt)).max_rect(rect).layout(Layout::top_down(Align::Min)));
     c.set_clip_rect(clip.intersect(ui.clip_rect()));
     c
 }

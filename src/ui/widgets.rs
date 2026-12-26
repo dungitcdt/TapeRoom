@@ -1,7 +1,7 @@
 //! Small drawn controls shared by the panels. They take every colour from the
 //! theme.
 
-use super::theme::Theme;
+use super::theme::{Theme, digits, icons, strong};
 use crate::engine::StripState;
 use crate::i18n::trf;
 use crate::model::{MIN_DB, gain_to_db};
@@ -9,83 +9,311 @@ use eframe::egui::*;
 use std::collections::HashMap;
 use std::time::Instant;
 
+/// Symbols from the icon font of Windows.
+pub mod icon {
+    pub const START: &str = "\u{E892}";
+    pub const UNDO: &str = "\u{E7A7}";
+    pub const REDO: &str = "\u{E7A6}";
+    pub const CUT: &str = "\u{E8C6}";
+    pub const ERASE: &str = "\u{E75C}";
+    pub const MUTE: &str = "\u{E74F}";
+    pub const SPEAKER: &str = "\u{E767}";
+    pub const PLUG: &str = "\u{EA86}";
+    pub const PALETTE: &str = "\u{E790}";
+    pub const GLOBE: &str = "\u{E774}";
+    pub const KEYBOARD: &str = "\u{E765}";
+    pub const HOME: &str = "\u{E80F}";
+    pub const NEXT: &str = "\u{E76C}";
+    pub const ADD: &str = "\u{E710}";
+    pub const CLOSE: &str = "\u{E711}";
+    pub const DOWN: &str = "\u{E70D}";
+    pub const FOLDER: &str = "\u{E8B7}";
+    pub const REFRESH: &str = "\u{E72C}";
+    pub const LEFT_PANEL: &str = "\u{E90C}";
+    pub const RIGHT_PANEL: &str = "\u{E90D}";
+    pub const BOTTOM_PANEL: &str = "\u{E90E}";
+    pub const VIDEO: &str = "\u{E714}";
+    pub const POWER: &str = "\u{E7E8}";
+    pub const HEADPHONES: &str = "\u{E7F6}";
+    pub const LOOP: &str = "\u{E8EE}";
+    pub const FLAG: &str = "\u{E7C1}";
+    pub const ZOOM_IN: &str = "\u{E8A3}";
+    pub const ZOOM_OUT: &str = "\u{E71F}";
+    pub const FIT: &str = "\u{E9A6}";
+    pub const LINK: &str = "\u{E71B}";
+    pub const SUN: &str = "\u{E706}";
+    pub const MOON: &str = "\u{E708}";
+    pub const MINIMIZE: &str = "\u{E921}";
+    pub const MAXIMIZE: &str = "\u{E922}";
+    pub const RESTORE: &str = "\u{E923}";
+    pub const CLOSE_WINDOW: &str = "\u{E8BB}";
+}
+
+/// Transport and tool symbols that the icon font lacks or draws too lightly.
 #[derive(Clone, Copy, PartialEq)]
-pub enum Icon {
-    Start,
+pub enum Glyph {
     Stop,
     Play,
     Record,
-    Loop,
     Metronome,
+    Pointer,
+    Magnet,
+    CountIn,
+    Font(&'static str),
 }
 
-/// A transport button. The tooltip doubles as its accessible name.
-pub fn icon_button(ui: &mut Ui, theme: &Theme, icon: Icon, on: Option<Color32>, tip: &str) -> bool {
-    let (rect, r) = ui.allocate_exact_size(vec2(38.0, 32.0), Sense::click());
-    r.widget_info(|| WidgetInfo::selected(Role::Button, true, on.is_some(), tip));
-    let fill = on.unwrap_or(if r.hovered() { *theme.control_hover } else { *theme.control });
-    let ink = if on.is_some() {
-        *theme.text_on_color
-    } else if icon == Icon::Record {
-        *theme.record
-    } else {
-        *theme.text
-    };
-    let p = ui.painter();
-    p.rect_filled(rect, theme.corner(), fill);
+pub fn draw_glyph(p: &Painter, c: Pos2, glyph: Glyph, size: f32, ink: Color32) {
+    let k = size / 14.0;
+    let at = |x: f32, y: f32| c + vec2(x, y) * k;
+    let line = Stroke::new(1.3 * k, ink);
+    match glyph {
+        Glyph::Stop => {
+            p.rect_filled(Rect::from_center_size(c, Vec2::splat(9.0 * k)), 1, ink);
+        }
+        Glyph::Play => {
+            p.add(Shape::convex_polygon(vec![at(-3.8, -5.4), at(5.6, 0.0), at(-3.8, 5.4)], ink, Stroke::NONE));
+        }
+        Glyph::Record => {
+            p.circle_filled(c, 5.0 * k, ink);
+        }
+        Glyph::Metronome => {
+            p.add(Shape::closed_line(vec![at(-2.2, -6.0), at(2.2, -6.0), at(5.0, 6.0), at(-5.0, 6.0)], line));
+            p.line_segment([at(0.0, 3.0), at(5.4, -4.6)], line);
+            p.line_segment([at(-4.2, 3.0), at(4.2, 3.0)], line);
+        }
+        Glyph::Pointer => {
+            let shaft = vec![at(-0.6, 1.6), at(1.2, 0.8), at(3.2, 5.2), at(1.4, 6.0)];
+            p.add(Shape::convex_polygon(shaft, ink, Stroke::NONE));
+            p.add(Shape::convex_polygon(vec![at(-3.6, -6.4), at(4.6, 1.4), at(-3.6, 4.6)], ink, Stroke::NONE));
+        }
+        Glyph::Magnet => {
+            let thick = Stroke::new(2.6 * k, ink);
+            let arc = (0..=12).map(|i| {
+                let a = std::f32::consts::PI * i as f32 / 12.0;
+                at(-a.cos() * 3.8, 1.0 + a.sin() * 3.8)
+            });
+            let points = std::iter::once(at(-3.8, -1.6)).chain(arc).chain([at(3.8, -1.6)]);
+            p.add(Shape::line(points.collect(), thick));
+            for x in [-3.8, 3.8] {
+                p.line_segment([at(x, -5.2), at(x, -3.0)], thick);
+            }
+        }
+        Glyph::CountIn => {
+            for (x, h) in [(-4.5, 5.0), (-1.5, 3.0), (1.5, 3.0), (4.5, 3.0)] {
+                p.line_segment([at(x, -h), at(x, h)], Stroke::new(1.6 * k, ink));
+            }
+        }
+        Glyph::Font(s) => {
+            p.text(c, Align2::CENTER_CENTER, s, icons(size), ink);
+        }
+    }
+}
+
+pub fn focus_ring(p: &Painter, r: &Response, theme: &Theme) {
     if r.has_focus() {
-        p.rect_stroke(rect, theme.corner(), Stroke::new(1.5, *theme.accent), StrokeKind::Outside);
+        p.rect_stroke(r.rect, theme.corner(), super::theme::hair(*theme.accent), StrokeKind::Inside);
     }
-    let c = rect.center();
-    let line = Stroke::new(1.8, ink);
-    match icon {
-        Icon::Start => {
-            p.rect_filled(Rect::from_center_size(c - vec2(6.0, 0.0), vec2(2.5, 12.0)), 0, ink);
-            p.add(Shape::convex_polygon(vec![c + vec2(-4.0, 0.0), c + vec2(6.0, -6.0), c + vec2(6.0, 6.0)], ink, Stroke::NONE));
-        }
-        Icon::Stop => {
-            p.rect_filled(Rect::from_center_size(c, vec2(11.0, 11.0)), 1, ink);
-        }
-        Icon::Play => {
-            p.add(Shape::convex_polygon(vec![c + vec2(-5.0, -7.0), c + vec2(7.0, 0.0), c + vec2(-5.0, 7.0)], ink, Stroke::NONE));
-        }
-        Icon::Record => {
-            p.circle_filled(c, 6.5, ink);
-        }
-        Icon::Loop => {
-            p.rect_stroke(Rect::from_center_size(c, vec2(18.0, 10.0)), 5, line, StrokeKind::Middle);
-            let tip = c + vec2(3.0, -5.0);
-            p.add(Shape::convex_polygon(vec![tip + vec2(-3.0, -4.0), tip + vec2(3.0, 0.0), tip + vec2(-3.0, 4.0)], ink, Stroke::NONE));
-        }
-        Icon::Metronome => {
-            p.line(vec![c + vec2(-3.0, -8.0), c + vec2(3.0, -8.0), c + vec2(7.0, 8.0), c + vec2(-7.0, 8.0), c + vec2(-3.0, -8.0)], line);
-            p.line_segment([c + vec2(0.0, 5.0), c + vec2(7.0, -6.0)], line);
-        }
+}
+
+/// A flat button that lights up. The tooltip doubles as its accessible name.
+pub fn tool_button(ui: &mut Ui, theme: &Theme, glyph: Glyph, on: Option<Color32>, size: Vec2, tip: &str) -> Response {
+    let (rect, r) = ui.allocate_exact_size(size, Sense::click());
+    r.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), on.is_some(), tip));
+    let p = ui.painter();
+    match on {
+        Some(c) => drop(p.rect_filled(rect, theme.corner(), c)),
+        None if r.is_pointer_button_down_on() => drop(p.rect_filled(rect, theme.corner(), *theme.control)),
+        None if r.hovered() => drop(p.rect_filled(rect, theme.corner(), *theme.control_hover)),
+        None => {}
     }
-    r.on_hover_text(tip).clicked()
+    let ink = match (on, glyph) {
+        (Some(_), _) => *theme.text_on_color,
+        (None, Glyph::Record) => *theme.record,
+        _ if !ui.is_enabled() => theme.text_dim.gamma_multiply(0.45),
+        _ => *theme.text,
+    };
+    draw_glyph(p, rect.center(), glyph, size.y.min(size.x) * 0.58, ink);
+    focus_ring(p, &r, theme);
+    r.on_hover_text(tip)
 }
 
 /// A lettered on/off button such as M, S or R.
 pub fn letter_toggle(ui: &mut Ui, theme: &Theme, letter: &str, on: &mut bool, color: Color32, tip: &str) {
-    let (rect, r) = ui.allocate_exact_size(vec2(24.0, 22.0), Sense::click());
+    let (rect, r) = ui.allocate_exact_size(vec2(18.0, 16.0), Sense::click());
     if r.clicked() {
         *on = !*on;
     }
     r.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, *on, tip));
-    let fill = if *on {
-        color
-    } else if r.hovered() {
-        *theme.control_hover
-    } else {
-        *theme.control
+    let (fill, ink) = match (*on, r.hovered()) {
+        (true, _) => (color, *theme.text_on_color),
+        (false, true) => (*theme.control_hover, *theme.text),
+        (false, false) => (*theme.control, *theme.text_dim),
     };
-    let ink = if *on { *theme.text_on_color } else { *theme.text };
-    ui.painter().rect_filled(rect, theme.corner(), fill);
-    if r.has_focus() {
-        ui.painter().rect_stroke(rect, theme.corner(), Stroke::new(1.5, *theme.accent), StrokeKind::Outside);
+    let p = ui.painter();
+    p.rect_filled(rect, 2, fill);
+    if letter.is_ascii() {
+        p.text(rect.center(), Align2::CENTER_CENTER, letter, strong(10.5), ink);
+    } else {
+        p.text(rect.center(), Align2::CENTER_CENTER, letter, icons(10.0), ink);
     }
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, letter, FontId::proportional(13.0), ink);
+    focus_ring(p, &r, theme);
     r.on_hover_text(tip);
+}
+
+/// A compact box that opens a menu.
+pub fn dropdown<R>(ui: &mut Ui, theme: &Theme, text: &str, width: f32, tip: &str, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    let (rect, r) = ui.allocate_exact_size(vec2(width, 17.0), Sense::click());
+    r.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{tip}: {text}")));
+    let p = ui.painter();
+    p.rect_filled(rect, 2, if r.hovered() { *theme.control_hover } else { *theme.control });
+    let clip = rect.shrink2(vec2(5.0, 0.0)).with_max_x(rect.right() - 13.0);
+    p.with_clip_rect(clip.intersect(ui.clip_rect())).text(clip.left_center(), Align2::LEFT_CENTER, text, FontId::proportional(10.5), *theme.text);
+    p.text(rect.right_center() - vec2(7.0, 0.0), Align2::CENTER_CENTER, icon::DOWN, icons(7.0), *theme.text_dim);
+    focus_ring(p, &r, theme);
+    let shown = Popup::menu(&r).show(|ui| {
+        ui.set_min_width(width.max(120.0));
+        ScrollArea::vertical().max_height(360.0).show(ui, add).inner
+    });
+    r.on_hover_text(tip);
+    shown.map(|s| s.inner)
+}
+
+/// A dim, spaced caption above a group of controls.
+pub fn caption(ui: &mut Ui, theme: &Theme, text: &str) {
+    ui.label(RichText::new(text.to_uppercase()).font(strong(9.5)).color(*theme.text_dim).extra_letter_spacing(0.6));
+}
+
+/// Fills with a vertical blend, which gives flat areas some depth.
+pub fn gradient(p: &Painter, rect: Rect, top: Color32, bottom: Color32) {
+    let mut m = Mesh::default();
+    for (pos, c) in [(rect.left_top(), top), (rect.right_top(), top), (rect.left_bottom(), bottom), (rect.right_bottom(), bottom)] {
+        m.colored_vertex(pos, c);
+    }
+    m.add_triangle(0, 1, 2);
+    m.add_triangle(1, 2, 3);
+    p.add(Shape::mesh(m));
+}
+
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    a.lerp_to_gamma(b, t)
+}
+
+/// Black or white, whichever reads better on a colour.
+pub fn ink_on(c: Color32) -> Color32 {
+    let [r, g, b, _] = c.to_array();
+    if r as u32 * 3 + g as u32 * 6 + b as u32 > 1250 { Color32::from_gray(18) } else { Color32::from_gray(250) }
+}
+
+/// Drag handling shared by knobs and faders. Moves relative to where the drag
+/// began, so touching a control never makes it jump. `travel` runs 0 to 1.
+fn drag(ui: &Ui, r: &Response, travel: f32, delta: f32) -> Option<f32> {
+    if !r.dragged() {
+        return None;
+    }
+    let key = r.id.with("travel");
+    let from = if r.drag_started() { travel } else { ui.data(|m| m.get_temp(key)).unwrap_or(travel) };
+    let fine = if ui.input(|i| i.modifiers.shift) { 0.15 } else { 1.0 };
+    let to = (from + delta * fine).clamp(-0.05, 1.05);
+    ui.data_mut(|m| m.insert_temp(key, to));
+    Some(to.clamp(0.0, 1.0))
+}
+
+fn arrow_steps(ui: &Ui, r: &Response) -> f32 {
+    if !r.has_focus() {
+        return 0.0;
+    }
+    ui.input(|i| {
+        let n = |k| i.num_presses(k) as f32;
+        n(Key::ArrowUp) + n(Key::ArrowRight) - n(Key::ArrowDown) - n(Key::ArrowLeft)
+    })
+}
+
+pub struct Knob<'a> {
+    pub range: (f32, f32),
+    pub default: f32,
+    pub log: bool,
+    /// The arc grows from the middle, for values around zero.
+    pub centred: bool,
+    pub size: f32,
+    pub name: &'a str,
+}
+
+impl Knob<'_> {
+    fn travel(&self, v: f32) -> f32 {
+        let (a, b) = self.range;
+        if self.log { (v / a).ln() / (b / a).ln() } else { (v - a) / (b - a) }
+    }
+    fn value(&self, t: f32) -> f32 {
+        let (a, b) = self.range;
+        if self.log { a * (b / a).powf(t) } else { a + (b - a) * t }
+    }
+
+    /// Drag up and down, scroll, or use the arrow keys. Double-click resets.
+    pub fn show(&self, ui: &mut Ui, theme: &Theme, value: &mut f32, format: impl Fn(f32) -> String) -> Response {
+        let (rect, r) = ui.allocate_exact_size(Vec2::splat(self.size), Sense::click_and_drag());
+        let t = self.travel(*value).clamp(0.0, 1.0);
+        let d = r.drag_delta();
+        if let Some(t) = drag(ui, &r, t, (d.x - d.y) / 160.0) {
+            *value = self.value(t);
+            if self.centred && (t - 0.5).abs() < 0.012 {
+                *value = self.value(0.5);
+            }
+        }
+        let steps = arrow_steps(ui, &r);
+        if steps != 0.0 {
+            *value = self.value((t + steps * 0.01).clamp(0.0, 1.0));
+        }
+        if r.double_clicked() {
+            *value = self.default;
+        }
+        r.widget_info(|| WidgetInfo::slider(true, *value as f64, self.name));
+        let t = self.travel(*value).clamp(0.0, 1.0);
+        let c = rect.center();
+        let radius = self.size / 2.0 - 1.5;
+        let width = (self.size / 13.0).clamp(1.6, 3.2);
+        let p = ui.painter();
+        let point = |t: f32, radius: f32| {
+            let a = (0.75 + t * 1.5) * std::f32::consts::PI;
+            c + vec2(a.cos(), a.sin()) * radius
+        };
+        let arc = |from: f32, to: f32, color: Color32| {
+            let n = ((to - from).abs() * 40.0).ceil().max(1.0) as usize;
+            let points = (0..=n).map(|i| point(from + (to - from) * i as f32 / n as f32, radius)).collect();
+            p.add(Shape::line(points, Stroke::new(width, color)));
+        };
+        arc(0.0, 1.0, *theme.lcd);
+        let from = if self.centred { 0.5 } else { 0.0 };
+        if (t - from).abs() > 0.002 {
+            arc(from, t, *theme.accent);
+        }
+        let hot = r.hovered() || r.dragged();
+        let body = radius - width - 0.5;
+        p.circle_filled(c + vec2(0.0, 0.8), body, Color32::from_black_alpha(70));
+        p.circle_filled(c, body, mix(*theme.control_hover, *theme.text, if hot { 0.18 } else { 0.06 }));
+        p.circle_filled(c, body - 1.0, if hot { *theme.control_hover } else { *theme.control });
+        p.line_segment([point(t, body * 0.35), point(t, body - 0.5)], Stroke::new(width * 0.8, *theme.text));
+        if r.has_focus() {
+            p.circle_stroke(c, self.size / 2.0, Stroke::new(1.0, *theme.accent));
+        }
+        let text = format!("{}: {}", self.name, format(*value));
+        if r.dragged() {
+            Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), r.id.with("value"), rect).show(|ui| ui.label(&text));
+            return r;
+        }
+        r.on_hover_text(text)
+    }
+}
+
+pub fn pan_text(v: f32) -> String {
+    match (v * 100.0).round() as i32 {
+        0 => "C".into(),
+        v if v < 0 => format!("L{}", -v),
+        v => format!("R{v}"),
+    }
+}
+
+pub fn pan(ui: &mut Ui, theme: &Theme, value: &mut f32, size: f32, name: &str) {
+    Knob { range: (-1.0, 1.0), default: 0.0, log: false, centred: true, size, name }.show(ui, theme, value, pan_text);
 }
 
 pub const MAX_DB: f32 = 6.0;
@@ -102,90 +330,81 @@ pub fn db_text(db: f32) -> String {
     if db <= MIN_DB { "-∞ dB".into() } else { trf("{} dB", &[&format!("{db:+.1}")]) }
 }
 
+/// Level without the unit, for tight places.
+pub fn db_short(db: f32) -> String {
+    if db <= MIN_DB { "-∞".into() } else { format!("{db:.1}") }
+}
+
+/// Room above and below the fader travel, shared with the meter and its scale.
+const FADER_END: f32 = 12.0;
+
 /// A volume slider. Double-click returns to 0 dB, and arrow keys move by 1 dB.
-pub fn fader(ui: &mut Ui, theme: &Theme, db: &mut f32, size: Vec2, name: &str) {
+pub fn fader(ui: &mut Ui, theme: &Theme, db: &mut f32, size: Vec2, name: &str) -> Response {
     let (rect, r) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let vertical = size.y > size.x;
-    let (length, knob) = if vertical { (rect.height() - 16.0, vec2(rect.width(), 16.0)) } else { (rect.width() - 12.0, vec2(12.0, rect.height())) };
-    if r.dragged() {
-        // Relative movement, so touching the fader never makes the level jump.
-        let d = if vertical { -r.drag_delta().y } else { r.drag_delta().x };
-        let fine = if ui.input(|i| i.modifiers.shift) { 0.2 } else { 1.0 };
-        let key = r.id.with("pos");
-        let from = if r.drag_started() { db_to_pos(*db) } else { ui.data(|m| m.get_temp(key)).unwrap_or(db_to_pos(*db)) };
-        let to = from + d / length * fine;
-        ui.data_mut(|m| m.insert_temp(key, to));
-        *db = pos_to_db(to);
-        if db.abs() < 0.3 && fine == 1.0 {
+    let end = if vertical { FADER_END } else { 4.0 };
+    let length = size.x.max(size.y) - end * 2.0;
+    let delta = if vertical { -r.drag_delta().y } else { r.drag_delta().x };
+    if let Some(t) = drag(ui, &r, db_to_pos(*db), delta / length) {
+        *db = pos_to_db(t);
+        if db.abs() < 0.25 && !ui.input(|i| i.modifiers.shift) {
             *db = 0.0;
         }
     }
     if r.double_clicked() {
         *db = 0.0;
     }
-    if r.has_focus() {
-        ui.input(|i| {
-            let step = i.num_presses(Key::ArrowUp) as f32 - i.num_presses(Key::ArrowDown) as f32;
-            *db = (*db + step).clamp(MIN_DB, MAX_DB);
-        });
+    let steps = arrow_steps(ui, &r);
+    if steps != 0.0 {
+        *db = (*db + steps).clamp(MIN_DB, MAX_DB);
     }
     r.widget_info(|| WidgetInfo::slider(true, *db as f64, name));
     let p = ui.painter();
     let pos = db_to_pos(*db);
-    let zero = db_to_pos(0.0);
-    let track = Color32::from(*theme.background);
-    let handle = if r.hovered() || r.dragged() { *theme.text } else { *theme.text_dim };
+    let hot = r.hovered() || r.dragged();
+    let c = rect.center();
     if vertical {
-        let y = |t: f32| rect.bottom() - 8.0 - t * length;
-        p.rect_filled(Rect::from_center_size(rect.center(), vec2(5.0, length + 6.0)), 2, track);
-        p.hline(rect.x_range(), y(zero), Stroke::new(1.0, *theme.outline));
-        let k = Rect::from_center_size(pos2(rect.center().x, y(pos)), knob);
-        p.rect_filled(k, theme.corner(), handle);
-        p.hline(k.x_range().shrink(3.0), k.center().y, Stroke::new(1.5, *theme.background));
+        let y = |t: f32| rect.bottom() - end - t * length;
+        p.rect_filled(Rect::from_center_size(c, vec2(3.0, length + 4.0)), 1.5, *theme.lcd);
+        let zero = y(db_to_pos(0.0));
+        p.hline(c.x - 8.0..=c.x + 8.0, zero, super::theme::hair(theme.text_dim.gamma_multiply(0.6)));
+        let k = Rect::from_center_size(pos2(c.x, y(pos)), vec2(17.0, 25.0));
+        let face = mix(*theme.text, *theme.control, if hot { 0.12 } else { 0.28 });
+        p.rect_filled(k.translate(vec2(0.0, 1.5)).expand(0.5), 3, Color32::from_black_alpha(90));
+        p.rect_filled(k, 2, mix(face, Color32::BLACK, 0.35));
+        gradient(p, k.shrink2(vec2(1.0, 1.0)).with_max_y(k.center().y), face, mix(face, Color32::BLACK, 0.22));
+        gradient(p, k.shrink2(vec2(1.0, 1.0)).with_min_y(k.center().y), mix(face, Color32::BLACK, 0.12), mix(face, Color32::BLACK, 0.3));
+        p.hline(k.x_range().shrink(1.0), k.center().y, Stroke::new(super::theme::px(2.0), *theme.lcd));
     } else {
-        let x = |t: f32| rect.left() + 6.0 + t * length;
-        p.rect_filled(Rect::from_center_size(rect.center(), vec2(length + 6.0, 4.0)), 2, track);
-        p.rect_filled(Rect::from_x_y_ranges(rect.left() + 3.0..=x(pos), rect.center().y - 2.0..=rect.center().y + 2.0), 2, theme.accent.gamma_multiply(0.7));
-        let k = Rect::from_center_size(pos2(x(pos), rect.center().y), knob);
-        p.rect_filled(k, theme.corner(), handle);
+        let x = |t: f32| rect.left() + end + t * length;
+        let bar = |a: f32, b: f32| Rect::from_x_y_ranges(a..=b, c.y - 1.5..=c.y + 1.5);
+        p.rect_filled(bar(x(0.0), x(1.0)), 1.5, *theme.lcd);
+        p.rect_filled(bar(x(0.0), x(pos)), 1.5, theme.accent.gamma_multiply(if hot { 1.0 } else { 0.8 }));
+        p.circle_filled(pos2(x(pos), c.y), 4.5, if hot { *theme.text } else { mix(*theme.text, *theme.control, 0.25) });
     }
-    r.on_hover_text(format!("{name}: {}", db_text(*db)));
+    focus_ring(p, &r, theme);
+    let text = format!("{name}: {}", db_text(*db));
+    if r.dragged() {
+        Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), r.id.with("value"), rect).show(|ui| ui.label(&text));
+        return r;
+    }
+    r.on_hover_text(text)
 }
 
-/// Left/right balance. Double-click centres it.
-pub fn pan(ui: &mut Ui, theme: &Theme, value: &mut f32, width: f32, name: &str) {
-    let (rect, r) = ui.allocate_exact_size(vec2(width, 16.0), Sense::click_and_drag());
-    if r.dragged() {
-        let key = r.id.with("pos");
-        let from = if r.drag_started() { *value } else { ui.data(|m| m.get_temp(key)).unwrap_or(*value) };
-        let to = (from + r.drag_delta().x / width * 2.0).clamp(-1.2, 1.2);
-        ui.data_mut(|m| m.insert_temp(key, to));
-        *value = if to.abs() < 0.04 { 0.0 } else { to.clamp(-1.0, 1.0) };
+/// Decibel marks that line up with a vertical fader and meter.
+pub fn db_scale(ui: &mut Ui, theme: &Theme, size: Vec2) {
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let length = rect.height() - FADER_END * 2.0;
+    let mut last = f32::MIN;
+    for db in [6i32, 0, -6, -12, -18, -24, -36, -48, -60] {
+        let y = rect.bottom() - FADER_END - db_to_pos(db as f32) * length;
+        if y - last < 10.0 {
+            continue;
+        }
+        last = y;
+        let ink = if db == 0 { *theme.text } else { *theme.text_dim };
+        ui.painter().text(pos2(rect.right() - 1.0, y), Align2::RIGHT_CENTER, format!("{}", db.abs()), digits(8.5), ink);
     }
-    if r.double_clicked() {
-        *value = 0.0;
-    }
-    if r.has_focus() {
-        ui.input(|i| {
-            let step = i.num_presses(Key::ArrowRight) as f32 - i.num_presses(Key::ArrowLeft) as f32;
-            *value = (*value + step * 0.05).clamp(-1.0, 1.0);
-        });
-    }
-    r.widget_info(|| WidgetInfo::slider(true, *value as f64, name));
-    let p = ui.painter();
-    let x = |v: f32| rect.center().x + v * (width / 2.0 - 4.0);
-    let y = rect.center().y;
-    p.rect_filled(Rect::from_center_size(rect.center(), vec2(width - 2.0, 4.0)), 2, *theme.background);
-    let (a, b) = (x(0.0).min(x(*value)), x(0.0).max(x(*value)));
-    p.rect_filled(Rect::from_x_y_ranges(a..=b, y - 2.0..=y + 2.0), 0, *theme.accent);
-    p.vline(x(0.0), y - 5.0..=y + 5.0, Stroke::new(1.0, *theme.outline));
-    p.circle_filled(pos2(x(*value), y), 5.0, if r.hovered() || r.dragged() { *theme.text } else { *theme.text_dim });
-    let text = match (*value * 100.0).round() as i32 {
-        0 => "C".into(),
-        v if v < 0 => format!("L{}", -v),
-        v => format!("R{v}"),
-    };
-    r.on_hover_text(format!("{name}: {text}"));
 }
 
 #[derive(Clone, Copy)]
@@ -220,9 +439,14 @@ impl Meters {
         self.0.values().flatten().all(|l| l.now <= MIN_DB)
     }
 
-    /// Click to clear the clip light.
-    pub fn show(&mut self, ui: &mut Ui, theme: &Theme, id: u64, size: Vec2) {
+    pub fn hold(&self, id: u64) -> f32 {
+        self.0.get(&id).map_or(MIN_DB, |l| l[0].hold.max(l[1].hold))
+    }
+
+    /// Click to clear the clip light. `inset` lines a tall meter up with a fader.
+    pub fn show(&mut self, ui: &mut Ui, theme: &Theme, id: u64, size: Vec2, inset: bool) {
         let (rect, r) = ui.allocate_exact_size(size, Sense::click());
+        let rect = if inset { rect.shrink2(vec2(0.0, FADER_END)) } else { rect };
         let Some(levels) = self.0.get_mut(&id) else { return };
         if r.clicked() {
             levels.iter_mut().for_each(|l| l.clipped = false);
@@ -246,20 +470,23 @@ impl Meters {
             }
         };
         for (c, level) in levels.iter().enumerate() {
-            p.rect_filled(place(c, 0.0, 1.0), 1, *theme.background);
+            p.rect_filled(place(c, 0.0, 1.0), 0, *theme.lcd);
             let at = db_to_pos(level.now);
             let (mid, high) = (db_to_pos(-12.0), db_to_pos(-3.0));
             for (from, to, color) in [(0.0, mid, theme.meter_low), (mid, high, theme.meter_mid), (high, 1.0, theme.meter_high)] {
+                // The unlit part of the scale stays faintly visible.
+                p.rect_filled(place(c, from, to), 0, color.gamma_multiply(0.10));
                 if at > from {
                     p.rect_filled(place(c, from, at.min(to)), 0, *color);
                 }
             }
             if level.hold > MIN_DB {
                 let h = db_to_pos(level.hold);
-                p.rect_filled(place(c, (h - 0.01).max(0.0), h), 0, *theme.text);
+                let thick = 1.2 / if vertical { rect.height() } else { rect.width() };
+                p.rect_filled(place(c, (h - thick).max(0.0), h), 0, *theme.text);
             }
             if level.clipped {
-                p.rect_filled(place(c, 0.97, 1.0), 0, *theme.meter_high);
+                p.rect_filled(place(c, 0.975, 1.0), 0, *theme.meter_high);
             }
         }
         let hold = levels[0].hold.max(levels[1].hold);
@@ -273,6 +500,75 @@ pub fn clock(t: f64) -> String {
     format!("{}:{:02}.{:03}", ms / 60000, ms / 1000 % 60, ms % 1000)
 }
 
+/// Reads `m:ss.mmm` or plain seconds.
+pub fn parse_clock(text: &str) -> Option<f64> {
+    let mut total = 0.0;
+    for part in text.trim().split(':') {
+        total = total * 60.0 + part.replace(',', ".").parse::<f64>().ok()?;
+    }
+    Some(total)
+}
+
+/// A small square of colour to choose from.
+pub fn swatch(ui: &mut Ui, color: Color32, on: bool, tip: String) -> bool {
+    let (rect, r) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::click());
+    r.widget_info(|| WidgetInfo::selected(Role::Button, true, on, &tip));
+    let p = ui.painter();
+    p.rect_filled(rect.shrink(if r.hovered() { 0.5 } else { 1.5 }), 2, color);
+    if on {
+        p.circle_filled(rect.center(), 2.5, ink_on(color));
+    }
+    r.on_hover_text(tip).clicked()
+}
+
+/// A thin line between groups of buttons.
+pub fn divider(ui: &mut Ui, theme: &Theme) {
+    let (rect, _) = ui.allocate_exact_size(vec2(11.0, 18.0), Sense::hover());
+    ui.painter().vline(rect.center().x, rect.y_range(), super::theme::hair(theme.text_dim.gamma_multiply(0.3)));
+}
+
+/// Height of the bar on windows inside the app.
+const TITLE_BAR: f32 = 24.0;
+
+/// A window with a slim title bar. It moves by dragging any empty part.
+pub fn tool_window(ctx: &Context, theme: &Theme, window: Window<'_>, id: Id, title: &str, open: &mut bool, add: impl FnOnce(&mut Ui)) {
+    let frame = Frame::window(&ctx.global_style()).inner_margin(0);
+    // The title bar of the app belongs to Windows: a window under it could not be caught again.
+    let room = ctx.content_rect();
+    let room = room.with_min_y(room.top() + super::titlebar::HEIGHT);
+    window.id(id).constrain_to(room).title_bar(false).frame(frame).show(ctx, |ui| {
+        let spacing = ui.spacing().item_spacing;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let back = ui.painter().add(Shape::Noop);
+        let text = ui.painter().layout_no_wrap(title.into(), strong(11.5), *theme.text);
+        ui.allocate_space(vec2(text.size().x + 46.0, TITLE_BAR));
+        Frame::new().inner_margin(10).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = spacing;
+            add(ui);
+        });
+        // The width is known only now.
+        let bar = ui.min_rect().with_max_y(ui.min_rect().top() + TITLE_BAR);
+        let r = theme.rounding;
+        ui.painter().set(back, Shape::rect_filled(bar, CornerRadius { nw: r, ne: r, sw: 0, se: 0 }, *theme.toolbar));
+        ui.painter().hline(bar.x_range(), bar.bottom(), super::theme::hair(*theme.outline));
+        ui.painter().galley(pos2(bar.left() + 10.0, bar.center().y - text.size().y / 2.0), text, *theme.text);
+        if close_button(ui, theme, Rect::from_min_max(pos2(bar.right() - 28.0, bar.top()), bar.max)) {
+            *open = false;
+        }
+    });
+}
+
+pub fn close_button(ui: &mut Ui, theme: &Theme, rect: Rect) -> bool {
+    let r = ui.interact(rect, ui.scope_id().with("close window"), Sense::click());
+    r.widget_info(|| WidgetInfo::labeled(Role::Button, true, crate::i18n::tr("Close")));
+    if r.hovered() {
+        ui.painter().rect_filled(rect.shrink(1.0), theme.corner(), *theme.control_hover);
+    }
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon::CLOSE, icons(9.0), *theme.text);
+    focus_ring(ui.painter(), &r, theme);
+    r.clicked()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,5 +579,7 @@ mod tests {
             assert!((pos_to_db(db_to_pos(db)) - db).abs() < 0.01);
         }
         assert_eq!(clock(61.0005), "1:01.001");
+        assert_eq!(parse_clock("1:01.5"), Some(61.5));
+        assert_eq!(parse_clock("x"), None);
     }
 }

@@ -6,6 +6,8 @@ mod audio;
 #[cfg(debug_assertions)]
 mod diag;
 mod engine;
+mod fonts;
+mod fx;
 mod i18n;
 mod media;
 mod model;
@@ -48,6 +50,7 @@ fn main() -> eframe::Result {
         centered: true,
         ..Default::default()
     };
+    ui::theme::follow_windows_text_smoothing();
     eframe::run_native("TapeRoom", options, Box::new(|cc| Ok(Box::new(ui::App::new(cc, open)))))
 }
 

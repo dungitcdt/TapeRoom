@@ -1,6 +1,8 @@
 //! Settings, the effect browser, app audio, export, and confirmations.
 
+use super::settings::Page;
 use super::theme::{self, Theme};
+use super::widgets::tool_window;
 use super::{App, Dialog, Pending};
 use crate::applink::{self, LinkState};
 use crate::asio;
@@ -10,7 +12,7 @@ use crate::session::{Chain, Depth, config_dir};
 use eframe::egui::*;
 use std::path::Path;
 
-fn open_in_windows(target: impl AsRef<std::ffi::OsStr>) {
+pub fn open_in_windows(target: impl AsRef<std::ffi::OsStr>) {
     if let Err(e) = std::process::Command::new("explorer.exe").arg(target).spawn() {
         eprintln!("cannot open explorer: {e}");
     }
@@ -23,6 +25,10 @@ impl App {
             return;
         }
         let Some(dialog) = self.dialog else { return };
+        if dialog == Dialog::Settings {
+            self.settings(ctx);
+            return;
+        }
         let mut open = true;
         let title = match dialog {
             Dialog::Settings => tr("Settings"),
@@ -31,20 +37,18 @@ impl App {
             Dialog::Export => tr("Export"),
             Dialog::Confirm(_) => tr("Unsaved changes"),
         };
-        let window = Window::new(title)
-            .id(Id::unique("dialog").with(std::mem::discriminant(&dialog)))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(matches!(dialog, Dialog::Plugins(_)))
-            .default_size(vec2(480.0, 520.0))
-            .pivot(Align2::CENTER_CENTER)
-            .default_pos(ctx.content_rect().center());
-        window.show(ctx, |ui| {
+        let theme = self.theme.clone();
+        let id = Id::unique("dialog").with(std::mem::discriminant(&dialog));
+        let window = Window::new("").resizable(matches!(dialog, Dialog::Plugins(_))).default_size(vec2(480.0, 520.0)).pivot(Align2::CENTER_CENTER).default_pos(ctx.content_rect().center());
+        tool_window(ctx, &theme, window, id, title, &mut open, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             match dialog {
-                Dialog::Settings => self.settings(ui),
+                Dialog::Settings => {}
                 Dialog::Plugins(chain) => self.plugin_browser(ui, chain),
-                Dialog::LinkApp => self.link_dialog(ui),
+                Dialog::LinkApp => {
+                    ui.set_width(460.0);
+                    self.link_page(ui);
+                },
                 Dialog::Export => self.export_dialog(ui),
                 Dialog::Confirm(next) => self.confirm(ui, next),
             }
@@ -57,13 +61,12 @@ impl App {
     pub fn open_settings(&mut self) {
         self.asio_drivers = asio::drivers().into_iter().map(|d| d.name).collect();
         self.wasapi_devices = audio::wasapi_devices();
+        self.page = Page::Overview;
         self.dialog = Some(Dialog::Settings);
     }
 
-    fn settings(&mut self, ui: &mut Ui) {
-        ui.set_min_width(460.0);
+    pub fn audio_page(&mut self, ui: &mut Ui) {
         let mut cfg = self.session.config.audio.clone();
-        ui.heading(tr("Audio device"));
         Grid::new("audio").num_columns(2).spacing(vec2(16.0, 8.0)).show(ui, |ui| {
             ui.label(tr("Driver type"));
             ui.horizontal(|ui| {
@@ -165,45 +168,9 @@ impl App {
             self.session.open_audio();
         }
 
-        ui.separator();
-        ui.heading(tr("Appearance"));
-        Grid::new("look").num_columns(2).spacing(vec2(16.0, 8.0)).show(ui, |ui| {
-            ui.label(tr("Language"));
-            let languages = i18n::languages();
-            let current = self.session.config.language.clone();
-            let shown = languages.iter().find(|(c, _)| *c == current).map_or(current.clone(), |(_, n)| n.clone());
-            ComboBox::from_id_salt("language").selected_text(shown).show_ui(ui, |ui| {
-                for (code, name) in &languages {
-                    if ui.selectable_label(*code == current, name).clicked() {
-                        self.session.config.language = code.clone();
-                        i18n::set_language(code);
-                    }
-                }
-            });
-            ui.end_row();
-            ui.label(tr("Theme"));
-            ComboBox::from_id_salt("theme").selected_text(&self.theme.name).show_ui(ui, |ui| {
-                for t in &self.themes {
-                    if ui.selectable_label(t.name == self.theme.name, &t.name).clicked() {
-                        self.theme = t.clone();
-                        self.session.config.theme = t.name.clone();
-                        t.apply(ui.ctx());
-                    }
-                }
-            });
-            ui.end_row();
-        });
-        ui.horizontal(|ui| {
-            if ui.button(tr("Make a theme from this one")).on_hover_text(tr("Saves the colours to a file you can edit.")).clicked() {
-                self.export_theme();
-            }
-            if ui.button(tr("Reload themes and languages")).clicked() {
-                self.load_custom(ui.ctx());
-            }
-        });
     }
 
-    fn export_theme(&mut self) {
+    pub fn export_theme(&mut self) {
         let dir = config_dir().join("themes");
         let mut n = 1;
         let (name, path) = loop {
@@ -303,8 +270,7 @@ impl App {
         self.dialog = Some(Dialog::LinkApp);
     }
 
-    fn link_dialog(&mut self, ui: &mut Ui) {
-        ui.set_width(460.0);
+    pub fn link_page(&mut self, ui: &mut Ui) {
         ui.label(tr("Choose a program, such as your browser. Its sound arrives on its own track, where you can hear it, mix it, add effects or record it."));
         ui.horizontal(|ui| {
             if ui.button(tr("Refresh list")).clicked() || self.apps.is_empty() {

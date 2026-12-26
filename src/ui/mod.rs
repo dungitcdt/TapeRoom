@@ -2,20 +2,25 @@
 //! everything that acts on it live in `Session`.
 
 mod dialogs;
+mod effects;
 mod mixer;
+mod settings;
+mod side;
 pub mod theme;
 mod timeline;
+mod titlebar;
 mod widgets;
 
 use crate::i18n::{tr, trf};
-use crate::model::{Input, Project};
+use crate::model::{Clip, Input, Project};
 use crate::session::*;
 use eframe::egui::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use theme::Theme;
+use theme::{Theme, digits};
+use timeline::Tool;
 use widgets::*;
 
 /// What to do after the user decided about unsaved changes.
@@ -42,8 +47,16 @@ pub struct App {
     view: timeline::View,
     meters: Meters,
     dialog: Option<Dialog>,
+    page: settings::Page,
     show_mixer: bool,
+    show_inspector: bool,
+    show_browser: bool,
     show_video: bool,
+    /// Built-in effects whose windows are open.
+    open_fx: Vec<u64>,
+    /// Copied clips with the index of their track.
+    clipboard: Vec<(usize, Clip)>,
+    find_effect: String,
     frame: Option<(TextureHandle, f64)>,
     asked_frame: Option<f64>,
     content_height: f32,
@@ -52,6 +65,8 @@ pub struct App {
     asio_drivers: Vec<String>,
     wasapi_devices: (Vec<String>, Vec<String>),
     apps: Vec<crate::applink::App>,
+    /// Fonts to choose from, read when first needed.
+    fonts: Vec<String>,
     search: String,
     focus_search: bool,
     depth: Depth,
@@ -64,16 +79,8 @@ impl App {
             Ok(RawWindowHandle::Win32(h)) => h.hwnd.get() as *mut std::ffi::c_void,
             _ => std::ptr::null_mut(),
         };
-        // Segoe UI covers Vietnamese and matches the rest of Windows.
-        if let Some(root) = std::env::var_os("SystemRoot")
-            && let Ok(data) = std::fs::read(PathBuf::from(root).join("Fonts/segoeui.ttf"))
-        {
-            let mut fonts = FontDefinitions::default();
-            fonts.font_data.insert("segoe".into(), Arc::new(FontData::from_owned(data)));
-            fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "segoe".into());
-            cc.egui_ctx.set_fonts(fonts);
-        }
         let mut app = Self::with(&cc.egui_ctx, window);
+        titlebar::install(window, &cc.egui_ctx);
         app.session.open_audio();
         if let Some(path) = open {
             app.session.open(path);
@@ -90,7 +97,13 @@ impl App {
             view: timeline::View::default(),
             meters: Meters::default(),
             dialog: None,
+            page: settings::Page::Overview,
             show_mixer: true,
+            show_inspector: true,
+            show_browser: true,
+            open_fx: vec![],
+            clipboard: vec![],
+            find_effect: String::new(),
             show_video: true,
             frame: None,
             asked_frame: None,
@@ -100,11 +113,13 @@ impl App {
             asio_drivers: vec![],
             wasapi_devices: Default::default(),
             apps: vec![],
+            fonts: vec![],
             search: String::new(),
             focus_search: false,
             depth: Depth::Int24,
             title: String::new(),
         };
+        app.install_font(ctx);
         app.load_custom(ctx);
         app
     }
@@ -140,9 +155,9 @@ impl App {
             }
             Pending::Quit => self.session.shut_down(),
         }
-        let snap = self.view.snap;
-        self.view = timeline::View::default();
-        self.view.snap = snap;
+        self.view = self.view.for_new_project();
+        self.open_fx.clear();
+        self.clipboard.clear();
         self.frame = None;
     }
 
@@ -191,6 +206,9 @@ impl App {
         if hit(ctrl, Key::I) {
             self.import();
         }
+        for (key, shown) in [(Key::F3, &mut self.show_mixer), (Key::F4, &mut self.show_inspector), (Key::F5, &mut self.show_browser)] {
+            *shown ^= hit(Modifiers::NONE, key);
+        }
         // The rest would interfere with typing.
         if ctx.egui_wants_keyboard_input() || self.dialog.is_some() {
             return;
@@ -202,7 +220,25 @@ impl App {
             self.session.undo();
         }
         if hit(ctrl, Key::D) {
-            self.view.clip.is_some().then(|| self.duplicate_clip());
+            self.duplicate_clips();
+        }
+        if hit(ctrl, Key::M) {
+            self.mute_clips();
+        }
+        if hit(ctrl, Key::A) {
+            self.view.clips = self.session.project.tracks.iter().flat_map(|t| &t.clips).map(|c| c.id).collect();
+        }
+        // Windows turns these keys into events of their own.
+        let has = |f: fn(&Event) -> bool| ctx.input(|i| i.events.iter().any(f));
+        let cut = has(|e| matches!(e, Event::Cut));
+        if cut || has(|e| matches!(e, Event::Copy)) {
+            self.copy_clips(ctx);
+        }
+        if cut {
+            self.delete_selected();
+        }
+        if has(|e| matches!(e, Event::Paste(_))) {
+            self.paste_clips();
         }
         let none = Modifiers::NONE;
         if hit(none, Key::Space) {
@@ -219,7 +255,24 @@ impl App {
             self.split();
         }
         if hit(none, Key::Delete) || hit(none, Key::Backspace) {
-            self.delete_clip();
+            self.delete_selected();
+        }
+        for (key, tool) in [(Key::Num1, Tool::Select), (Key::Num2, Tool::Split), (Key::Num3, Tool::Erase), (Key::Num4, Tool::Mute)] {
+            if hit(none, key) {
+                self.view.tool = tool;
+            }
+        }
+        if hit(none, Key::M) {
+            self.add_marker();
+        }
+        if hit(none, Key::X) {
+            self.crossfade();
+        }
+        if hit(none, Key::Comma) {
+            self.go_to_marker(false);
+        }
+        if hit(none, Key::Period) {
+            self.go_to_marker(true);
         }
         if hit(none, Key::L) {
             self.session.project.looping ^= true;
@@ -237,7 +290,8 @@ impl App {
 
     // ---- Panels ----
 
-    fn menus(&mut self, ui: &mut Ui) {
+    /// Returns where the menus end.
+    fn menus(&mut self, ui: &mut Ui) -> f32 {
         let item = |ui: &mut Ui, enabled: bool, text: &str, keys: &str| ui.add_enabled(enabled, Button::new(text).shortcut_text(keys)).clicked();
         MenuBar::new().ui(ui, |ui| {
             ui.menu_button(tr("File"), |ui| {
@@ -273,32 +327,39 @@ impl App {
                     self.session.redo();
                 }
                 ui.separator();
-                if item(ui, true, tr("Split at playhead"), "S") {
-                    self.split();
+                if self.view.clips.is_empty() {
+                    if item(ui, true, tr("Split at playhead"), "S") {
+                        self.split();
+                    }
+                } else {
+                    self.clip_menu(ui);
                 }
-                let clip = self.view.clip.is_some();
-                if item(ui, clip, tr("Duplicate"), "Ctrl+D") {
-                    self.duplicate_clip();
-                }
-                if item(ui, clip, tr("Delete clip"), "Delete") {
-                    self.delete_clip();
+                if item(ui, !self.clipboard.is_empty(), tr("Paste"), "Ctrl+V") {
+                    self.paste_clips();
                 }
             });
             ui.menu_button(tr("Track"), |ui| {
                 if item(ui, true, tr("Add track"), "") {
-                    self.session.project.add_track();
+                    self.add_track();
+                }
+                if item(ui, true, tr("Add bus"), "") {
+                    self.view.track = Some(self.session.project.add_bus().id);
                 }
                 if item(ui, true, tr("App audio..."), "") {
                     self.open_link();
                 }
-                if let Some(id) = self.view.track
-                    && item(ui, true, tr("Add effect..."), "")
-                {
-                    self.browse_plugins(Chain::Track(id));
+                if item(ui, true, tr("Add marker (M)"), "M") {
+                    self.add_marker();
+                }
+                if let Some(id) = self.view.track {
+                    ui.separator();
+                    self.track_menu(ui, id);
                 }
             });
             ui.menu_button(tr("View"), |ui| {
-                ui.checkbox(&mut self.show_mixer, tr("Mixer"));
+                ui.checkbox(&mut self.show_mixer, format!("{}  ({})", tr("Mixer"), "F3"));
+                ui.checkbox(&mut self.show_inspector, format!("{}  ({})", tr("Inspector"), "F4"));
+                ui.checkbox(&mut self.show_browser, format!("{}  ({})", tr("Effect browser"), "F5"));
                 ui.checkbox(&mut self.show_video, tr("Video preview"));
                 ui.checkbox(&mut self.view.follow, tr("Follow the playhead"));
                 ui.separator();
@@ -312,80 +373,245 @@ impl App {
                     self.view.fit(self.session.project.end());
                 }
             });
-            if ui.button(tr("Settings")).clicked() {
+            let r = ui.button(tr("Settings"));
+            if r.clicked() {
                 self.open_settings();
+            }
+            r.rect.right()
+        })
+        .inner
+    }
+
+    /// Tools on the left, transport in the middle, levels on the right.
+    fn toolbar(&mut self, ui: &mut Ui) {
+        let theme = self.theme.clone();
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+        let size = vec2(27.0, 25.0);
+        let mut left = timeline::child(ui, "tools", rect, rect);
+        left.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let tools = [
+                (Tool::Select, Glyph::Pointer, tr("Select and move (1)")),
+                (Tool::Split, Glyph::Font(icon::CUT), tr("Split (2)")),
+                (Tool::Erase, Glyph::Font(icon::ERASE), tr("Erase (3)")),
+                (Tool::Mute, Glyph::Font(icon::MUTE), tr("Mute clips (4)")),
+            ];
+            for (tool, glyph, tip) in tools {
+                let on = (self.view.tool == tool).then_some(*theme.accent);
+                if tool_button(ui, &theme, glyph, on, size, tip).clicked() {
+                    self.view.tool = tool;
+                }
+            }
+            divider(ui, &theme);
+            let on = self.view.snap.then_some(*theme.accent);
+            if tool_button(ui, &theme, Glyph::Magnet, on, size, tr("Snap to grid. Hold Alt to move freely.")).clicked() {
+                self.view.snap = !self.view.snap;
+            }
+            let name = |i: usize| match timeline::GRIDS[i].0 {
+                "Auto" => tr("Auto"),
+                "Bar" => tr("Bar"),
+                other => other,
+            };
+            dropdown(ui, &theme, name(self.view.grid), 62.0, tr("Grid"), |ui| {
+                for i in 0..timeline::GRIDS.len() {
+                    ui.selectable_value(&mut self.view.grid, i, name(i));
+                }
+            });
+            divider(ui, &theme);
+            ui.add_enabled_ui(self.session.can_undo(), |ui| {
+                if tool_button(ui, &theme, Glyph::Font(icon::UNDO), None, size, tr("Undo")).clicked() {
+                    self.session.undo();
+                }
+            });
+            ui.add_enabled_ui(self.session.can_redo(), |ui| {
+                if tool_button(ui, &theme, Glyph::Font(icon::REDO), None, size, tr("Redo")).clicked() {
+                    self.session.redo();
+                }
+            });
+        });
+        let used = left.min_rect().right() + 14.0;
+
+        // Centred on the window by its width of the last frame.
+        let key = Id::unique("transport width");
+        let width: f32 = ui.data(|d| d.get_temp(key)).unwrap_or(560.0);
+        let from = (rect.center().x - width / 2.0).max(used);
+        let area = rect.with_min_x(from);
+        let mut mid = timeline::child(ui, "transport", area, area);
+        mid.horizontal_centered(|ui| self.transport(ui, &theme));
+        let end = mid.min_rect().right();
+        ui.data_mut(|d| d.insert_temp(key, end - from));
+
+        let area = rect.with_min_x((end + 14.0).min(rect.right()));
+        let mut right = timeline::child(ui, "levels", area, area);
+        right.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let panels = [
+                (&mut self.show_browser, icon::RIGHT_PANEL, tr("Effect browser"), "F5"),
+                (&mut self.show_mixer, icon::BOTTOM_PANEL, tr("Mixer"), "F3"),
+                (&mut self.show_inspector, icon::LEFT_PANEL, tr("Inspector"), "F4"),
+            ];
+            for (shown, glyph, name, key) in panels {
+                let on = shown.then_some(mix(*theme.accent, *theme.toolbar, 0.25));
+                if tool_button(ui, &theme, Glyph::Font(glyph), on, size, &format!("{name} ({key})")).clicked() {
+                    *shown = !*shown;
+                }
+            }
+            ui.add_space(10.0);
+            let hold = self.meters.hold(mixer::MASTER);
+            let color = if hold > 0.0 { *theme.meter_high } else { *theme.text_dim };
+            ui.add_sized(vec2(30.0, 14.0), Label::new(RichText::new(db_short(hold)).font(digits(10.5)).color(color)));
+            let width = (ui.available_width() - 4.0).min(150.0);
+            if width > 50.0 {
+                self.meters.show(ui, &theme, mixer::MASTER, vec2(width, 9.0), false);
+            }
+            if self.session.importing() {
+                ui.spinner().on_hover_text(tr("Loading files"));
             }
         });
     }
 
-    fn transport(&mut self, ui: &mut Ui) {
-        let theme = self.theme.clone();
+    fn transport(&mut self, ui: &mut Ui, theme: &Theme) {
         let playing = self.session.playing();
         let recording = self.session.recording.is_some();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            if icon_button(ui, &theme, Icon::Start, None, tr("Back to start (Home)")) {
-                self.session.seek(0.0);
-                self.view.left = 0.0;
+        let size = vec2(32.0, 27.0);
+        ui.spacing_mut().item_spacing.x = 2.0;
+        if tool_button(ui, theme, Glyph::Font(icon::START), None, size, tr("Back to start (Home)")).clicked() {
+            self.session.seek(0.0);
+            self.view.left = 0.0;
+        }
+        if tool_button(ui, theme, Glyph::Stop, None, size, tr("Stop (Space)")).clicked() {
+            // A second press rewinds.
+            if playing { self.session.stop() } else { self.session.seek(0.0) }
+        }
+        if tool_button(ui, theme, Glyph::Play, playing.then_some(*theme.play), size, tr("Play (Space)")).clicked() && !playing {
+            self.session.play();
+        }
+        if tool_button(ui, theme, Glyph::Record, recording.then_some(*theme.record), size, tr("Record (R)")).clicked() {
+            self.session.toggle_record();
+        }
+        let project = &mut self.session.project;
+        let lit = |on: bool| on.then_some(*theme.accent);
+        if tool_button(ui, theme, Glyph::Font(icon::LOOP), lit(project.looping), size, tr("Loop (L)")).clicked() {
+            project.looping = !project.looping;
+        }
+        ui.add_space(6.0);
+        self.display(ui, theme);
+        ui.add_space(6.0);
+        let project = &mut self.session.project;
+        if tool_button(ui, theme, Glyph::Metronome, lit(project.metronome), size, tr("Metronome")).clicked() {
+            project.metronome = !project.metronome;
+        }
+        if tool_button(ui, theme, Glyph::CountIn, lit(project.count_in), size, tr("One bar of clicks before recording")).clicked() {
+            project.count_in = !project.count_in;
+        }
+    }
+
+    /// Position, tempo and metre in one readout.
+    fn display(&mut self, ui: &mut Ui, theme: &Theme) {
+        let t = self.session.position();
+        let project = &mut self.session.project;
+        let beats = t * project.bpm / 60.0 + 1e-6;
+        let bar = project.beats_per_bar as f64;
+        let place = format!("{:03}.{}.{:02}", (beats / bar) as i64 + 1, (beats % bar) as i64 + 1, (beats.fract() * 100.0) as i64);
+        let (rect, _) = ui.allocate_exact_size(vec2(316.0, 32.0), Sense::hover());
+        let p = ui.painter().clone();
+        p.rect_filled(rect, 3, *theme.lcd);
+        p.rect_stroke(rect, 3, theme::hair(mix(*theme.outline, *theme.lcd, 0.4)), StrokeKind::Inside);
+        let dim = theme.lcd_text.gamma_multiply(0.62);
+        let cells = [(0.0, 100.0, tr("Time")), (100.0, 96.0, tr("Bar and beat")), (196.0, 68.0, tr("Tempo")), (264.0, 52.0, tr("Metre"))];
+        for (i, (x, w, name)) in cells.into_iter().enumerate() {
+            let cell = Rect::from_min_size(rect.min + vec2(x, 0.0), vec2(w, rect.height()));
+            if i > 0 {
+                p.vline(cell.left(), rect.shrink(6.0).y_range(), theme::hair(theme.lcd_text.gamma_multiply(0.18)));
             }
-            if icon_button(ui, &theme, Icon::Stop, None, tr("Stop (Space)")) {
-                // A second press rewinds.
-                if playing { self.session.stop() } else { self.session.seek(0.0) }
-            }
-            if icon_button(ui, &theme, Icon::Play, playing.then_some(*theme.play), tr("Play (Space)")) && !playing {
-                self.session.play();
-            }
-            if icon_button(ui, &theme, Icon::Record, recording.then_some(*theme.record), tr("Record (R)")) {
-                self.session.toggle_record();
-            }
-            let looping = self.session.project.looping;
-            if icon_button(ui, &theme, Icon::Loop, looping.then_some(*theme.accent), tr("Loop (L)")) {
-                self.session.project.looping = !looping;
-            }
-            let click = self.session.project.metronome;
-            if icon_button(ui, &theme, Icon::Metronome, click.then_some(*theme.accent), tr("Metronome")) {
-                self.session.project.metronome = !click;
-            }
-            ui.add_space(10.0);
-            let t = self.session.position();
-            let project = &mut self.session.project;
-            let beats = t * project.bpm / 60.0 + 1e-6;
-            let bar = project.beats_per_bar as f64;
-            let place = format!("{}.{}", (beats / bar) as i64 + 1, (beats % bar) as i64 + 1);
-            Frame::new().fill(*theme.background).corner_radius(theme.corner()).inner_margin(Margin::symmetric(12, 4)).show(ui, |ui| {
-                ui.add_sized(vec2(104.0, 24.0), Label::new(RichText::new(clock(t)).monospace().size(19.0)));
-                ui.add_sized(vec2(52.0, 24.0), Label::new(RichText::new(place).monospace().size(15.0).color(*theme.text_dim)))
-                    .on_hover_text(tr("Bar and beat"));
-            });
-            ui.add_space(10.0);
-            ui.add(DragValue::new(&mut project.bpm).range(20.0..=300.0).speed(0.2).max_decimals(2).suffix(" BPM")).on_hover_text(tr("Tempo"));
-            ui.add(DragValue::new(&mut project.beats_per_bar).range(1..=16).speed(0.05).suffix("/4")).on_hover_text(tr("Beats per bar"));
-            ui.checkbox(&mut project.count_in, tr("Count-in")).on_hover_text(tr("One bar of clicks before recording"));
-            ui.checkbox(&mut self.view.snap, tr("Snap")).on_hover_text(tr("Edits stick to the grid. Hold Alt to move freely."));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                self.device_status(ui, &theme);
-                self.meters.show(ui, &theme, mixer::MASTER, vec2(130.0, 14.0));
-                if self.session.importing() {
-                    ui.spinner().on_hover_text(tr("Loading files"));
+            p.text(cell.center_bottom() - vec2(0.0, 2.0), Align2::CENTER_BOTTOM, name, FontId::proportional(8.5), dim);
+            let value = Rect::from_min_size(cell.min + vec2(2.0, 1.0), vec2(w - 4.0, 19.0));
+            match i {
+                0 => drop(p.text(value.center(), Align2::CENTER_CENTER, clock(t), digits(16.5), *theme.lcd_text)),
+                1 => drop(p.text(value.center(), Align2::CENTER_CENTER, &place, digits(16.5), *theme.lcd_text)),
+                _ => {
+                    let mut ui = timeline::child(ui, ("lcd", i), value, value);
+                    ui.style_mut().override_font_id = Some(digits(14.0));
+                    ui.visuals_mut().override_text_color = Some(*theme.lcd_text);
+                    ui.spacing_mut().button_padding = Vec2::ZERO;
+                    ui.spacing_mut().interact_size = value.size();
+                    let v = &mut ui.visuals_mut().widgets;
+                    for w in [&mut v.inactive, &mut v.hovered, &mut v.active] {
+                        w.weak_bg_fill = Color32::TRANSPARENT;
+                        w.bg_fill = *theme.lcd;
+                        w.fg_stroke.color = *theme.lcd_text;
+                    }
+                    v.hovered.weak_bg_fill = theme.lcd_text.gamma_multiply(0.12);
+                    let r = if i == 2 {
+                        ui.add_sized(value.size(), DragValue::new(&mut project.bpm).range(20.0..=300.0).speed(0.2).fixed_decimals(1))
+                    } else {
+                        ui.add_sized(value.size(), DragValue::new(&mut project.beats_per_bar).range(1..=16).speed(0.05).suffix("/4"))
+                    };
+                    r.on_hover_text(if i == 2 { tr("Tempo in beats per minute. Drag or click to type.") } else { tr("Beats per bar") });
                 }
+            }
+        }
+    }
+
+    fn status_bar(&mut self, ui: &mut Ui) {
+        let theme = self.theme.clone();
+        let dim = |s: String| RichText::new(s).size(10.5).color(*theme.text_dim);
+        ui.horizontal(|ui| {
+            ui.set_height(18.0);
+            self.device_status(ui, &theme);
+            if let Some(a) = &self.session.audio {
+                let ms = a.latency().iter().sum::<usize>() as f64 * 1000.0 / a.rate as f64;
+                ui.label(dim(trf("Latency {} ms", &[&format!("{ms:.1}")])));
+                let load = self.session.shared.load.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0;
+                ui.label(dim("CPU".into()));
+                let (bar, r) = ui.allocate_exact_size(vec2(44.0, 6.0), Sense::hover());
+                ui.painter().rect_filled(bar, 1, *theme.lcd);
+                let color = if load > 0.8 { *theme.meter_high } else { *theme.meter_low };
+                ui.painter().rect_filled(bar.with_max_x(bar.left() + bar.width() * load.min(1.0)), 1, color);
+                r.on_hover_text(format!("{:.0}%", load * 100.0));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                let size = vec2(20.0, 17.0);
+                if tool_button(ui, &theme, Glyph::Font(icon::FIT), None, size, tr("Show everything")).clicked() {
+                    self.view.fit(self.session.project.end());
+                }
+                if tool_button(ui, &theme, Glyph::Font(icon::ZOOM_IN), None, size, tr("Zoom in")).clicked() {
+                    self.view.zoom_by(1.4, 0.5);
+                }
+                let mut zoom = self.view.zoom.log2();
+                ui.spacing_mut().slider_width = 90.0;
+                ui.spacing_mut().slider_rail_height = 3.0;
+                if ui.add(Slider::new(&mut zoom, -1.0..=14.0).show_value(false)).on_hover_text(tr("Zoom")).changed() {
+                    self.view.zoom_by(zoom.exp2() / self.view.zoom, 0.5);
+                }
+                if tool_button(ui, &theme, Glyph::Font(icon::ZOOM_OUT), None, size, tr("Zoom out")).clicked() {
+                    self.view.zoom_by(1.0 / 1.4, 0.5);
+                }
+                ui.add_space(10.0);
+                let clips = self.view.clips.len();
+                if clips > 1 {
+                    ui.label(dim(trf("{} clips selected", &[&clips])));
+                    ui.add_space(10.0);
+                }
+                ui.label(dim(trf("Length {}", &[&clock(self.session.project.end())])));
             });
         });
     }
 
     fn device_status(&mut self, ui: &mut Ui, theme: &Theme) {
-        let r = match &self.session.audio {
+        let text = match &self.session.audio {
             Some(a) => {
-                let load = self.session.shared.load.load(std::sync::atomic::Ordering::Relaxed) / 10;
                 let kind = match self.session.config.audio.backend {
                     crate::audio::Backend::Asio => "ASIO",
                     crate::audio::Backend::Wasapi => "WASAPI",
                 };
-                let text = format!("{kind}  {} kHz  {load}%", a.rate as f64 / 1000.0);
-                ui.button(text).on_hover_text(tr("Audio device and processing load. Click for settings."))
+                RichText::new(format!("{kind}  {} kHz", a.rate as f64 / 1000.0)).color(*theme.text_dim)
             }
-            None => ui.button(RichText::new(tr("No audio device")).color(*theme.record)),
+            None => RichText::new(tr("No audio device")).color(*theme.record),
         };
-        if r.clicked() {
+        let button = Button::new(text.size(10.5)).frame_when_inactive(false).small();
+        if ui.add(button).on_hover_text(tr("Audio device. Click for settings.")).clicked() {
             self.open_settings();
         }
     }
@@ -416,13 +642,12 @@ impl App {
         }
         let mut open = self.show_video;
         let area = ctx.content_rect();
-        Window::new(tr("Video"))
-            .id(Id::unique("video window"))
-            .open(&mut open)
-            .collapsible(false)
-            .default_size(vec2(420.0, 250.0))
-            .default_pos(area.right_top() + vec2(-450.0, 130.0))
-            .show(ctx, |ui| {
+        if !open {
+            return;
+        }
+        let theme = self.theme.clone();
+        let window = Window::new("").default_size(vec2(300.0, 200.0)).default_pos(area.right_bottom() - vec2(560.0, 590.0));
+        tool_window(ctx, &theme, window, Id::unique("video window"), tr("Video"), &mut open, |ui| {
                 let space = ui.available_size().max(vec2(160.0, 90.0));
                 let (rect, _) = ui.allocate_exact_size(space, Sense::hover());
                 ui.painter().rect_filled(rect, 0, Color32::BLACK);
@@ -432,7 +657,7 @@ impl App {
                     let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
                     ui.painter().image(texture.id(), Rect::from_center_size(rect.center(), fit), uv, Color32::WHITE);
                 }
-            });
+        });
         self.show_video = open;
     }
 
@@ -450,7 +675,7 @@ impl App {
         let mut close = None;
         Area::new(Id::unique("toasts")).order(Order::Foreground).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -24.0)).show(ctx, |ui| {
             for (i, (text, _)) in self.toasts.iter().enumerate() {
-                Frame::popup(ui.style()).stroke(Stroke::new(1.0, *self.theme.accent)).inner_margin(12).show(ui, |ui| {
+                Frame::popup(ui.style()).stroke(theme::hair(*self.theme.accent)).inner_margin(12).show(ui, |ui| {
                     ui.set_max_width(560.0);
                     ui.horizontal(|ui| {
                         ui.add(Label::new(text).wrap());
@@ -482,6 +707,9 @@ impl App {
     fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.session.update();
+        if self.view.track.is_none_or(|id| self.session.project.track_mut(id).is_none()) {
+            self.view.track = self.session.project.tracks.first().map(|t| t.id);
+        }
         let dt = ctx.input(|i| i.stable_dt).min(0.1);
         let master = self.session.master.clone();
         self.meters.read(mixer::MASTER, &master, dt);
@@ -502,17 +730,37 @@ impl App {
             }
         }
 
-        let bar = Frame::new().fill(*self.theme.panel).inner_margin(Margin::symmetric(10, 6));
-        Panel::top("top").frame(bar).show(ui, |ui| {
-            self.menus(ui);
-            ui.add_space(4.0);
-            self.transport(ui);
+        let line = |ui: &Ui, theme: &Theme, y: f32| {
+            ui.painter().hline(ui.max_rect().expand(20.0).x_range(), y, theme::hair(*theme.outline));
+        };
+        if theme::set_scale(ctx.pixels_per_point()) {
+            self.theme.apply(&ctx);
+        }
+        let theme = self.theme.clone();
+        let bar = |x: i8, y: i8| Frame::new().fill(*theme.toolbar).inner_margin(Margin::symmetric(x, y));
+        Panel::top("title").show_separator_line(false).frame(bar(0, 0)).show(ui, |ui| self.title_bar(ui));
+        Panel::top("top").show_separator_line(false).frame(bar(8, 2)).show(ui, |ui| {
+            self.toolbar(ui);
+            line(ui, &theme, ui.min_rect().bottom() + 1.5);
         });
+        Panel::bottom("status").show_separator_line(false).frame(bar(6, 2)).show(ui, |ui| {
+            line(ui, &theme, ui.min_rect().top() - 1.5);
+            self.status_bar(ui);
+        });
+        let panel = Frame::new().fill(*theme.panel).inner_margin(Margin::same(9));
         if self.show_mixer {
-            Panel::bottom("mixer").resizable(true).default_size(290.0).size_range(230.0..=480.0).frame(bar).show(ui, |ui| self.mixer(ui));
+            let frame = Frame::new().fill(*theme.panel).inner_margin(Margin::symmetric(4, 4));
+            Panel::bottom("mixer").resizable(true).default_size(340.0).size_range(230.0..=600.0).frame(frame).show(ui, |ui| self.mixer(ui));
+        }
+        if self.show_inspector {
+            Panel::left("inspector").resizable(true).default_size(232.0).size_range(222.0..=340.0).frame(panel).show(ui, |ui| self.inspector(ui));
+        }
+        if self.show_browser {
+            Panel::right("browser").resizable(true).default_size(212.0).size_range(160.0..=420.0).frame(panel).show(ui, |ui| self.browser(ui));
         }
         CentralPanel::no_frame().show(ui, |ui| self.timeline(ui));
         self.video_window(&ctx);
+        self.effect_windows(&ctx);
         self.dialogs(&ctx);
         self.show_toasts(&ctx);
 
@@ -540,7 +788,6 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Clip;
     use crate::vst3_host::PluginInfo;
     use std::sync::{Mutex, MutexGuard};
 
@@ -644,6 +891,7 @@ mod tests {
             fade_in: 0.0,
             fade_out: 0.0,
             gain_db: 0.0,
+            muted: false,
         });
         s.app.session.replace_project(p, None);
         s.app.view.zoom = 60.0;
@@ -660,6 +908,12 @@ mod tests {
             crate::i18n::set_language(language);
             s.app.theme = s.app.themes[theme].clone();
             s.app.theme.apply(&s.ctx);
+            for page in settings::Page::ALL {
+                s.app.dialog = Some(Dialog::Settings);
+                s.app.page = page;
+                (0..2).for_each(|_| s.frame(vec![]));
+            }
+            s.app.page = settings::Page::Overview;
             for dialog in [Dialog::Settings, Dialog::Plugins(Chain::Master), Dialog::LinkApp, Dialog::Export, Dialog::Confirm(Pending::New)] {
                 s.app.dialog = Some(dialog);
                 (0..3).for_each(|_| s.frame(vec![]));
@@ -671,6 +925,124 @@ mod tests {
             }
         }
         crate::i18n::set_language("en");
+    }
+
+    #[test]
+    fn effects_and_buses_can_be_added_and_undone() {
+        let mut s = with_two_tracks();
+        let id = s.app.session.project.tracks[0].id;
+        for kind in crate::fx::ALL {
+            s.app.add_effect(Chain::Track(id), &mixer::Pick::Builtin(kind));
+            s.frame(vec![]);
+        }
+        (0..3).for_each(|_| s.frame(vec![]));
+        assert_eq!(s.app.open_fx.len(), crate::fx::ALL.len());
+        s.click("Add bus");
+        let bus = s.app.session.project.buses().next().unwrap().id;
+        s.app.session.project.tracks[0].sends.push(crate::model::SendTo { to: bus, db: -6.0 });
+        s.app.view.track = Some(id);
+        (0..3).for_each(|_| s.frame(vec![]));
+        assert_eq!(s.app.session.project.tracks[0].plugins.len(), crate::fx::ALL.len());
+        for _ in 0..10 {
+            s.key(Key::Z, Modifiers::COMMAND);
+        }
+        s.frame(vec![]);
+        assert!(s.app.session.project.tracks[0].plugins.is_empty() && s.app.open_fx.is_empty());
+    }
+
+    #[test]
+    fn tools_and_groups_of_clips() {
+        let mut s = with_two_tracks();
+        let at = s.find("take");
+        // Split under the pointer, then select both halves with a box.
+        s.key(Key::Num2, Modifiers::NONE);
+        s.click("take");
+        assert_eq!(s.clips(0).len(), 2);
+        s.key(Key::Num1, Modifiers::NONE);
+        let lane = s.app.view.width;
+        s.drag(at + vec2(lane * 0.5, 40.0), vec2(-lane * 0.5 - 40.0, -30.0));
+        assert_eq!(s.app.view.clips.len(), 2);
+        // Both move together and keep their distance.
+        let gap = s.clips(0)[1].start - s.clips(0)[0].start;
+        s.drag(at + vec2(60.0, 0.0), vec2(120.0, 0.0));
+        assert_eq!(s.clips(0)[0].start, 3.0);
+        assert_eq!(s.clips(0)[1].start - s.clips(0)[0].start, gap);
+        // Copy to the second track.
+        s.frame(vec![Event::Copy]);
+        s.app.view.track = Some(s.app.session.project.tracks[1].id);
+        s.app.session.seek(0.0);
+        s.frame(vec![Event::Paste("take".into())]);
+        s.frame(vec![]);
+        assert_eq!(s.clips(1).iter().map(|c| c.start).collect::<Vec<_>>(), [0.0, gap]);
+        s.key(Key::Num4, Modifiers::NONE);
+        // Otherwise the name in the inspector would be found first.
+        s.app.view.clips.clear();
+        s.frame(vec![]);
+        s.click("take");
+        assert_eq!(s.app.session.project.tracks.iter().flat_map(|t| &t.clips).filter(|c| c.muted).count(), 1);
+        s.key(Key::M, Modifiers::NONE);
+        s.key(Key::M, Modifiers::NONE);
+        assert_eq!(s.app.session.project.markers.len(), 1);
+    }
+
+    #[test]
+    fn settings_pages_open_by_clicking() {
+        let mut s = with_two_tracks();
+        s.click("Settings");
+        // The box is measured in its first frames.
+        (0..20).for_each(|_| s.frame(vec![]));
+        for (page, content) in [("Shortcuts", "Play or stop"), ("Audio device", "Driver type"), ("Language", "English"), ("Overview", "Not connected")] {
+            s.click(page);
+            s.frame(vec![]);
+            s.find(content);
+        }
+        s.key(Key::Escape, Modifiers::NONE);
+        assert!(s.app.dialog.is_none());
+    }
+
+    #[test]
+    fn title_bar_changes_looks_and_language() {
+        let mut s = with_two_tracks();
+        let first = s.app.theme.name.clone();
+        s.click(icon::SUN);
+        assert!(!s.app.theme.dark);
+        s.click(icon::MOON);
+        assert_eq!(s.app.theme.name, first);
+        s.click("EN");
+        (0..10).for_each(|_| s.frame(vec![]));
+        s.click("Tiếng Việt");
+        s.frame(vec![]);
+        s.find("Tệp");
+        s.app.set_language("en".into());
+        // Settings are saved with each frame; the next test starts from them.
+        s.frame(vec![]);
+    }
+
+    #[test]
+    fn other_fonts_can_be_used() {
+        let mut s = with_two_tracks();
+        for font in ["Arial", "Cambria", "Bahnschrift"] {
+            s.app.session.config.font = font.into();
+            s.app.install_font(&s.ctx.clone());
+            assert_eq!(s.app.session.config.font, font);
+            (0..2).for_each(|_| s.frame(vec![]));
+            s.find("File");
+        }
+        s.app.session.config.font = theme::SEGOE.into();
+        s.app.page = settings::Page::Themes;
+        s.app.dialog = Some(Dialog::Settings);
+        (0..20).for_each(|_| s.frame(vec![]));
+        s.click(theme::SEGOE);
+        (0..10).for_each(|_| s.frame(vec![]));
+        s.click("Arial");
+        assert_eq!(s.app.session.config.font, "Arial");
+        (0..10).for_each(|_| s.frame(vec![]));
+        s.click("Default font");
+        assert_eq!(s.app.session.config.font, theme::SEGOE);
+        s.app.session.config.font = "No such font".into();
+        s.app.install_font(&s.ctx.clone());
+        assert_eq!(s.app.session.config.font, theme::SEGOE);
+        s.frame(vec![]);
     }
 
     #[test]
@@ -686,7 +1058,7 @@ mod tests {
         let mut s = with_two_tracks();
         // Two seconds later and one track down, as a single undo step.
         let at = s.find("take");
-        s.drag(at, vec2(120.0, 97.0));
+        s.drag(at, vec2(120.0, 69.0));
         assert!(s.clips(0).is_empty());
         assert_eq!(s.clips(1)[0].start, 3.0);
         s.key(Key::Z, Modifiers::COMMAND);
@@ -697,7 +1069,7 @@ mod tests {
         s.app.session.seek(5.0);
         s.key(Key::S, Modifiers::NONE);
         assert_eq!(s.clips(1).iter().map(|c| (c.start, c.len)).collect::<Vec<_>>(), [(3.0, 2.0), (5.0, 2.0)]);
-        s.app.view.clip = Some(s.clips(1)[0].id);
+        s.app.view.clips = vec![s.clips(1)[0].id];
         s.key(Key::Delete, Modifiers::NONE);
         assert_eq!(s.clips(1).len(), 1);
         s.key(Key::Z, Modifiers::COMMAND);

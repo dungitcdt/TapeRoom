@@ -67,6 +67,7 @@ pub struct StripState {
 
 struct StripRt {
     gain: [f32; 2],
+    sends: [f32; MAX_SENDS],
     delay: Vec<[f32; 2]>,
     write: usize,
 }
@@ -75,8 +76,34 @@ impl StripState {
     pub fn new() -> Arc<Self> {
         Arc::new(StripState {
             peak: Peak::default(),
-            rt: Mutex::new(StripRt { gain: [0.0; 2], delay: vec![[0.0; 2]; MAX_DELAY], write: 0 }),
+            rt: Mutex::new(StripRt { gain: [0.0; 2], sends: [0.0; MAX_SENDS], delay: vec![[0.0; 2]; MAX_DELAY], write: 0 }),
         })
+    }
+}
+
+/// Where a track goes after its fader.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Out {
+    Master,
+    /// Index into `Graph::buses`.
+    Bus(usize),
+    Nowhere,
+}
+
+pub const MAX_SENDS: usize = 8;
+
+/// Collects tracks and sends. Buses always play into the master.
+pub struct GBus {
+    pub gain: f32,
+    pub pan: f32,
+    pub fx: Vec<Arc<dyn Fx>>,
+    pub state: Arc<StripState>,
+    buf: [Vec<f32>; 2],
+}
+
+impl GBus {
+    pub fn new(gain: f32, pan: f32, fx: Vec<Arc<dyn Fx>>, state: Arc<StripState>) -> Self {
+        GBus { gain, pan, fx, state, buf: [vec![0.0; MAX_BLOCK], vec![0.0; MAX_BLOCK]] }
     }
 }
 
@@ -88,10 +115,16 @@ pub struct GTrack {
     pub pan: f32,
     pub fx: Vec<Arc<dyn Fx>>,
     pub state: Arc<StripState>,
+    pub out: Out,
+    /// (bus index, gain), after the fader. At most `MAX_SENDS`.
+    pub sends: Vec<(usize, f32)>,
 }
 
 pub struct Graph {
     pub tracks: Vec<GTrack>,
+    pub buses: Vec<GBus>,
+    /// Delays what goes straight to the master while the buses work.
+    pub dry: Arc<StripState>,
     pub master_fx: Vec<Arc<dyn Fx>>,
     pub master_gain: f32,
     pub master: Arc<StripState>,
@@ -106,9 +139,13 @@ impl Graph {
         self.tracks.iter().map(|t| fx_latency(&t.fx)).max().unwrap_or(0).min(MAX_DELAY - 1)
     }
 
+    fn bus_latency(&self) -> usize {
+        self.buses.iter().map(|b| fx_latency(&b.fx)).max().unwrap_or(0).min(MAX_DELAY - 1)
+    }
+
     /// Delay between the transport position and what comes out of the master.
     pub fn latency(&self) -> usize {
-        self.track_latency() + fx_latency(&self.master_fx)
+        self.track_latency() + self.bus_latency() + fx_latency(&self.master_fx)
     }
 }
 
@@ -336,7 +373,7 @@ impl Processor {
         let (mix_l, mix_r) = (&mut self.mix_l[..n], &mut self.mix_r[..n]);
         mix_l.fill(0.0);
         mix_r.fill(0.0);
-        let Some(graph) = &self.graph else { return };
+        let Some(graph) = &mut self.graph else { return };
         let ctx = FxContext {
             playing: rolling,
             recording: rolling && self.take.is_some(),
@@ -346,6 +383,11 @@ impl Processor {
             beats_per_bar: graph.beats_per_bar,
         };
         let latency = graph.track_latency();
+        let bus_latency = graph.bus_latency();
+        let total_latency = graph.latency();
+        for bus in &mut graph.buses {
+            bus.buf.iter_mut().for_each(|b| b[..n].fill(0.0));
+        }
         for track in &graph.tracks {
             let (l, r) = (&mut self.l[..n], &mut self.r[..n]);
             l.fill(0.0);
@@ -368,13 +410,47 @@ impl Processor {
             }
             let Ok(mut rt) = track.state.rt.try_lock() else { continue };
             rt.delay(l, r, latency.saturating_sub(fx_latency(&track.fx)));
-            let angle = (track.pan.clamp(-1.0, 1.0) + 1.0) * FRAC_PI_4;
-            let gain = track.gain * SQRT_2;
-            rt.ramp(l, r, [gain * angle.cos(), gain * angle.sin()]);
+            rt.ramp(l, r, pan_gains(track.gain, track.pan));
             track.state.peak.put(0, l);
             track.state.peak.put(1, r);
-            mix_l.iter_mut().zip(&*l).for_each(|(o, i)| *o += i);
-            mix_r.iter_mut().zip(&*r).for_each(|(o, i)| *o += i);
+            for ((to, gain), now) in track.sends.iter().zip(&mut rt.sends) {
+                let Some(bus) = graph.buses.get_mut(*to) else { continue };
+                let step = (gain - *now) / n as f32;
+                for (o, i) in bus.buf.iter_mut().zip([&*l, &*r]) {
+                    let mut g = *now;
+                    for (o, i) in o.iter_mut().zip(i) {
+                        g += step;
+                        *o += i * g;
+                    }
+                }
+                *now = *gain;
+            }
+            match track.out {
+                Out::Master => add(mix_l, mix_r, l, r),
+                Out::Bus(b) => {
+                    if let Some(bus) = graph.buses.get_mut(b) {
+                        let [bl, br] = &mut bus.buf;
+                        add(&mut bl[..n], &mut br[..n], l, r);
+                    }
+                }
+                Out::Nowhere => {}
+            }
+        }
+        if let Ok(mut rt) = graph.dry.rt.try_lock() {
+            rt.delay(mix_l, mix_r, bus_latency);
+        }
+        for bus in &mut graph.buses {
+            let [l, r] = &mut bus.buf;
+            let (l, r) = (&mut l[..n], &mut r[..n]);
+            for fx in &bus.fx {
+                fx.process(l, r, &ctx);
+            }
+            let Ok(mut rt) = bus.state.rt.try_lock() else { continue };
+            rt.delay(l, r, bus_latency.saturating_sub(fx_latency(&bus.fx)));
+            rt.ramp(l, r, pan_gains(bus.gain, bus.pan));
+            bus.state.peak.put(0, l);
+            bus.state.peak.put(1, r);
+            add(mix_l, mix_r, l, r);
         }
         for fx in &graph.master_fx {
             fx.process(mix_l, mix_r, &ctx);
@@ -390,7 +466,7 @@ impl Processor {
         let click = if self.count_in > 0 {
             Some(-self.count_in)
         } else {
-            (self.playing && graph.metronome).then(|| self.pos - graph.latency() as i64)
+            (self.playing && graph.metronome).then(|| self.pos - total_latency as i64)
         };
         if let Some(from) = click {
             let beat_len = self.rate * 60.0 / graph.bpm;
@@ -405,6 +481,17 @@ impl Processor {
             *s = if s.is_finite() { s.clamp(-4.0, 4.0) } else { 0.0 };
         }
     }
+}
+
+fn add(ol: &mut [f32], or: &mut [f32], l: &[f32], r: &[f32]) {
+    ol.iter_mut().zip(l).for_each(|(o, i)| *o += i);
+    or.iter_mut().zip(r).for_each(|(o, i)| *o += i);
+}
+
+/// Constant-power panning that leaves the centre at full level.
+fn pan_gains(gain: f32, pan: f32) -> [f32; 2] {
+    let angle = (pan.clamp(-1.0, 1.0) + 1.0) * FRAC_PI_4;
+    [gain * SQRT_2 * angle.cos(), gain * SQRT_2 * angle.sin()]
 }
 
 impl StripRt {
@@ -537,12 +624,16 @@ pub mod tests {
             pan: 0.0,
             fx: vec![],
             state: StripState::new(),
+            out: Out::Master,
+            sends: vec![],
         }
     }
 
     pub fn graph(tracks: Vec<GTrack>) -> Graph {
         Graph {
             tracks,
+            buses: vec![],
+            dry: StripState::new(),
             master_fx: vec![],
             master_gain: 1.0,
             master: StripState::new(),
@@ -639,6 +730,28 @@ pub mod tests {
         let (l, _) = run(&mut p, &[], 2000);
         assert!((l[343] - 2.0).abs() < 1e-5);
         assert!(l.iter().enumerate().all(|(i, s)| i == 343 || s.abs() < 1e-6));
+    }
+
+    #[test]
+    fn buses_mix_sends_and_stay_in_time() {
+        let mut spike = vec![0.0; 3000];
+        spike[10] = 1.0;
+        let mut a = track(source(vec![spike.clone()]), 0);
+        a.sends = vec![(0, 0.5)];
+        let mut b = track(source(vec![spike.clone()]), 0);
+        b.out = Out::Bus(1);
+        let mut c = track(source(vec![spike]), 0);
+        c.out = Out::Nowhere;
+        let mut g = graph(vec![a, b, c]);
+        let slow: Arc<dyn Fx> = Arc::new(Latent(200, Mutex::new(vec![0.0; 200])));
+        g.buses = vec![GBus::new(1.0, 0.0, vec![slow], StripState::new()), GBus::new(1.0, 0.0, vec![], StripState::new())];
+        assert_eq!(g.latency(), 200);
+        let (mut p, h) = engine(g);
+        h.cmd.send(Cmd::Play { count_in: 0 }).unwrap();
+        let (l, _) = run(&mut p, &[], 2000);
+        // Direct, through the plain bus, and half through the slow one.
+        assert!((l[210] - 2.5).abs() < 1e-5, "{}", l[210]);
+        assert!(l.iter().enumerate().all(|(i, s)| i == 210 || s.abs() < 1e-6));
     }
 
     #[test]

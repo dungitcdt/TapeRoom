@@ -5,14 +5,17 @@ TapeRoom is a digital audio workstation (DAW) for Windows that covers the whole 
 ## What works now
 
 - Multitrack recording and playback through ASIO (including ASIO4ALL) or Windows audio (WASAPI)
-- Editing: move, cut, trim, fade, duplicate, clip gain, undo and redo
-- Mixer with volume, pan, mute, solo and live monitoring
+- Editing with select, split, erase and mute tools: move, trim, fade, crossfade, copy and paste, clip gain, normalize, several clips at once, undo and redo
+- Markers, a choice of grid, and tracks that can be resized, reordered and duplicated
+- Mixer with volume, pan, mute, solo, live monitoring, buses and sends
+- Built-in equalizer, compressor, gate, delay, reverb and limiter
 - VST3 effects on tracks and on the master, with latency compensation
 - Sound from another program, such as a browser, as a track input
 - Video import with a preview that follows the playhead
 - Tempo grid, metronome, count-in and looping
 - Export to WAV (16-bit, 24-bit or 32-bit float)
-- English and Vietnamese, three themes, and support for your own
+- English and Vietnamese, three themes, any installed font, and support for your own themes and languages
+- Text smoothed like the rest of Windows (ClearType), with lines drawn in real screen pixels
 
 ## Build and run
 
@@ -27,9 +30,9 @@ The program ends up in `target\release\taperoom.exe` and runs on its own.
 ## Getting started
 
 1. Open **Settings** and choose the driver type and device. For singing live, use ASIO and lower the buffer size until just before the sound starts to crackle.
-2. On a track, choose the input, then press **R** to arm it for recording. Press **I** to hear yourself.
+2. On a track, choose the input, then press **R** to arm it for recording. Press the headphones button to hear yourself.
 3. Press the record button, or R on the keyboard. Press it again to stop.
-4. In the mixer, **+ Effect** adds a VST3 effect. Click an effect to open its window, or right-click it for more.
+4. Drag an effect from the browser on the right onto a track, or press **+** beside **Effects** in the mixer. Click an effect to open its window, or right-click it for more.
 5. **File > Export** saves the mix.
 
 Recordings are saved in the `Audio` folder next to the project, or in `Music\TapeRoom\Recordings` until the project has been saved.
@@ -52,10 +55,19 @@ The sound arrives on its own track, where it can be mixed, given effects or reco
 | Home | Back to start |
 | L | Loop on or off |
 | S | Split at the playhead |
-| Delete | Delete the clip |
+| 1 / 2 / 3 / 4 | Select, split, erase and mute tools |
+| Ctrl or Shift+click | Add a clip to the selection |
+| Ctrl+drag | Copy the clips |
+| Ctrl+C / Ctrl+X / Ctrl+V | Copy, cut, paste at the playhead |
+| Ctrl+A / Ctrl+M | Select all clips, mute clips |
+| X | Crossfade overlapping clips |
+| M | Add a marker |
+| , / . | Previous or next marker |
+| Delete | Delete the selected clips |
+| F3 / F4 / F5 | Show the mixer, inspector, effect browser |
 | + / - / F | Zoom in, zoom out, show everything |
 | Ctrl+wheel | Zoom at the pointer |
-| Shift+drag on the ruler | Set the loop |
+| Drag in the strip above the bar numbers | Set the loop |
 | Alt while dragging | Ignore the grid |
 | Ctrl+Z / Ctrl+Y | Undo, redo |
 | Ctrl+D | Duplicate the clip |
@@ -77,11 +89,14 @@ The sound arrives on its own track, where it can be mixed, given effects or reco
 
 ## Roadmap
 
-- Crossfades, effect sends
-- Built-in EQ, compressor, reverb and delay
-- Mastering chain with limiter and LUFS loudness metering
+- LUFS loudness metering
+- Automation of volume and effects
 - FLAC and MP3 export
 
 ## Status
 
 Early development. Expect rough edges, and keep copies of important recordings.
+
+## Changed libraries
+
+`vendor/epaint` and `vendor/egui_glow` are copies of version 0.38.1 (MIT or Apache-2.0) with small changes for ClearType text, marked `TapeRoom` in the code. When you update egui, carry these changes over.
