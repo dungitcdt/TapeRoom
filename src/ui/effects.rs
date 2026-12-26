@@ -14,7 +14,7 @@ impl App {
     pub fn effect_windows(&mut self, ctx: &Context) {
         let theme = self.theme.clone();
         let rate = self.session.rate() as f32;
-        let mut wish = None;
+        let (mut wish, mut find) = (None, None);
         for (i, uid) in self.open_fx.clone().into_iter().enumerate() {
             let on_track = self.session.project.tracks.iter().find(|t| t.plugins.iter().any(|s| s.uid == uid));
             let place = on_track.map_or(tr("Master").to_string(), |t| t.name.clone());
@@ -48,6 +48,9 @@ impl App {
                                 wish = Some((uid, w));
                             }
                         });
+                        if kind == Kind::Tune && ui.button(tr("Find the key of the song")).clicked() {
+                            find = Some(uid);
+                        }
                         if kind.has_key() {
                             ui.add_space(6.0);
                             key_picker(ui, &theme, slot, &keys, 150.0);
@@ -60,6 +63,9 @@ impl App {
             if !open {
                 self.open_fx.retain(|u| *u != uid);
             }
+        }
+        if find.is_some() {
+            self.session.find_key(None, find);
         }
         if let Some((uid, wish)) = wish {
             self.preset_wish(uid, wish);

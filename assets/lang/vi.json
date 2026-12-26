@@ -478,5 +478,22 @@
   "Sidechain: off": "Sidechain: tắt",
   "Sidechain: {}": "Sidechain: {}",
   "What this lane moves": "Làn này điều khiển gì",
-  "Write: while the music plays, moving the control draws the lane": "Ghi: khi nhạc đang phát, vặn nút tới đâu làn vẽ tới đó"
+  "Write: while the music plays, moving the control draws the lane": "Ghi: khi nhạc đang phát, vặn nút tới đâu làn vẽ tới đó",
+  "Choose another name: this is the video of the project.": "Hãy chọn tên khác: đây chính là video của dự án.",
+  "Find key": "Dò tông",
+  "Find the key of the song": "Dò tông bài hát",
+  "Listens to the clip and tells its key": "Nghe clip và cho biết tông",
+  "No clear key was found.": "Không dò được tông rõ ràng.",
+  "Pitch": "Cao độ",
+  "Semitones up or down. The speed stays the same.": "Nâng hoặc hạ theo nửa cung. Tốc độ giữ nguyên.",
+  "Speed": "Tốc độ",
+  "Switch all effects of the track on or off": "Bật tắt mọi hiệu ứng của track",
+  "Switch an effect of the track on or off": "Bật tắt một hiệu ứng của track",
+  "The key is {}": "Tông là {}",
+  "The key is {}. Vocal Tune is set to it.": "Tông là {}. Vocal Tune đã được đặt theo.",
+  "The pictures stay as they are, the sound becomes the mix (AAC)": "Hình giữ nguyên, tiếng là bản mix (AAC)",
+  "The pitch stays the same.": "Cao độ giữ nguyên.",
+  "The project has no video": "Dự án không có video",
+  "There is no sound here to find the key of.": "Không có âm thanh nào để dò tông.",
+  "Working...": "Đang xử lý..."
 }

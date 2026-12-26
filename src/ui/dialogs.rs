@@ -320,15 +320,23 @@ impl App {
 
     fn export_dialog(&mut self, ui: &mut Ui) {
         ui.label(tr("Saves the whole mix as a stereo file."));
+        let video = self.session.project.video.is_some();
         let o = &mut self.export;
+        if !video && o.format == Format::Mp4 {
+            o.format = Format::Wav(Depth::Int24);
+        }
         let wide = |ui: &mut Ui| ui.set_min_height(24.0);
         ui.horizontal(|ui| {
             wide(ui);
             ui.label(tr("Format"));
-            for (name, format) in [("WAV", Format::Wav(Depth::Int24)), ("FLAC", Format::Flac(Depth::Int24)), ("MP3", Format::Mp3(320))] {
+            for (name, format) in [("WAV", Format::Wav(Depth::Int24)), ("FLAC", Format::Flac(Depth::Int24)), ("MP3", Format::Mp3(320)), (tr("Video"), Format::Mp4)] {
+                if format == Format::Mp4 && !video {
+                    continue;
+                }
                 let on = o.format.extension() == format.extension();
                 if ui.selectable_label(on, name).clicked() && !on {
                     o.format = format;
+                    o.stems &= format != Format::Mp4;
                 }
             }
         });
@@ -337,6 +345,9 @@ impl App {
             ui.label(tr("Quality"));
             let f = &mut o.format;
             match f {
+                Format::Mp4 => {
+                    ui.label(tr("The pictures stay as they are, the sound becomes the mix (AAC)"));
+                }
                 Format::Wav(_) => {
                     ui.selectable_value(f, Format::Wav(Depth::Int16), "16-bit");
                     ui.selectable_value(f, Format::Wav(Depth::Int24), "24-bit");
@@ -353,7 +364,7 @@ impl App {
                 }
             }
         });
-        ui.checkbox(&mut o.stems, tr("Every track in a file of its own")).on_hover_text(tr("With the effects of the track, but without those of the master"));
+        ui.add_enabled(o.format != Format::Mp4, Checkbox::new(&mut o.stems, tr("Every track in a file of its own"))).on_hover_text(tr("With the effects of the track, but without those of the master"));
         ui.add_enabled_ui(!o.stems, |ui| {
             ui.horizontal(|ui| {
                 wide(ui);

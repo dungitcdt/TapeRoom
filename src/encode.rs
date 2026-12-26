@@ -24,6 +24,8 @@ pub enum Format {
     Flac(Depth),
     /// Kilobits per second.
     Mp3(u32),
+    /// The video of the project with the mix as its sound.
+    Mp4,
 }
 
 impl Format {
@@ -32,6 +34,7 @@ impl Format {
             Format::Wav(_) => "wav",
             Format::Flac(_) => "flac",
             Format::Mp3(_) => "mp3",
+            Format::Mp4 => "mp4",
         }
     }
 }
@@ -152,15 +155,11 @@ impl Writer {
             Format::Flac(Depth::Int16) => (MFAudioFormat_FLAC, MF_MT_AUDIO_BITS_PER_SAMPLE, 16, 2),
             Format::Flac(_) => (MFAudioFormat_FLAC, MF_MT_AUDIO_BITS_PER_SAMPLE, 24, 3),
             Format::Mp3(kbps) => (MFAudioFormat_MP3, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, kbps * 125, 2),
+            Format::Mp4 => anyhow::bail!("a video needs its pictures"),
         };
         start_media_foundation()?;
         unsafe {
-            // Without this it writes no faster than the music plays.
-            let mut attrs = None;
-            MFCreateAttributes(&mut attrs, 1)?;
-            let attrs = attrs.context("no attributes")?;
-            attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
-            let writer = MFCreateSinkWriterFromURL(&HSTRING::from(path), None, &attrs).with_context(failed)?;
+            let writer = sink(path).with_context(failed)?;
             let index = writer.AddStream(&encoder_type(&kind, rate, &key, wanted)?)?;
             writer.SetInputMediaType(index, &pcm(rate, bytes)?, None)?;
             writer.BeginWriting()?;
@@ -195,6 +194,109 @@ impl Writer {
         }
         Ok(())
     }
+}
+
+fn sink(path: &Path) -> Result<IMFSinkWriter> {
+    unsafe {
+        // Without this it writes no faster than the music plays.
+        let mut attrs = None;
+        MFCreateAttributes(&mut attrs, 2)?;
+        let attrs = attrs.context("no attributes")?;
+        attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
+        attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+        Ok(MFCreateSinkWriterFromURL(&HSTRING::from(path), None, &attrs)?)
+    }
+}
+
+/// Writes a video again with the mix as its sound. The video begins `start`
+/// seconds into the mix. Its pictures are copied as they are where the MP4
+/// format allows it, otherwise encoded again. `each` is told how far it is, in
+/// seconds, and returns false to stop early.
+pub fn video(mix: &Path, source: &Path, start: f64, to: &Path, each: impl FnMut(f64) -> bool) -> Result<()> {
+    write_video(mix, source, start, to, true, each)
+}
+
+fn write_video(mix: &Path, source: &Path, start: f64, to: &Path, copy: bool, mut each: impl FnMut(f64) -> bool) -> Result<()> {
+    start_media_foundation()?;
+    let rate = match hound::WavReader::open(mix)?.spec().sample_rate {
+        r @ (44100 | 48000) => r,
+        _ => 48000,
+    };
+    let sound = media::load_audio(mix, rate)?;
+    let long = media::probe_video(source)?.duration;
+    let reader = media::open(source, true)?;
+    unsafe {
+        let native = reader.GetNativeMediaType(media::VIDEO, 0)?;
+        let kind = native.GetGUID(&MF_MT_SUBTYPE)?;
+        let copied = copy && (kind == MFVideoFormat_H264 || kind == MFVideoFormat_HEVC);
+        let writer = sink(to).with_context(|| trf("Cannot write {}", &[&to.display()]))?;
+        let pictures = if copied {
+            reader.SetCurrentMediaType(media::VIDEO, None, &native)?;
+            let index = writer.AddStream(&native)?;
+            writer.SetInputMediaType(index, &native, None)?;
+            index
+        } else {
+            let from = media::set_output(&reader, media::VIDEO, MFMediaType_Video, MFVideoFormat_NV12, None)?;
+            let size = from.GetUINT64(&MF_MT_FRAME_SIZE)?;
+            let fps = from.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(30 << 32 | 1);
+            let per_second = (fps >> 32) as f64 / (fps as u32).max(1) as f64;
+            let bits = (size >> 32) as f64 * (size as u32) as f64 * per_second * 0.12;
+            let t = MFCreateMediaType()?;
+            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+            t.SetUINT32(&MF_MT_AVG_BITRATE, bits.clamp(1e6, 6e7) as u32)?;
+            t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            t.SetUINT64(&MF_MT_FRAME_SIZE, size)?;
+            t.SetUINT64(&MF_MT_FRAME_RATE, fps)?;
+            t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, 1 << 32 | 1)?;
+            // Phones store upright pictures lying down, with a note to turn them.
+            if let Ok(turn) = native.GetUINT32(&MF_MT_VIDEO_ROTATION) {
+                t.SetUINT32(&MF_MT_VIDEO_ROTATION, turn)?;
+            }
+            let index = writer.AddStream(&t).context(tr("Windows has no encoder for this format"))?;
+            // Said on both sides, it would be done twice.
+            let _ = from.DeleteItem(&MF_MT_VIDEO_ROTATION);
+            writer.SetInputMediaType(index, &from, None)?;
+            index
+        };
+        let aac = encoder_type(&MFAudioFormat_AAC, rate, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24000)?;
+        let index = writer.AddStream(&aac)?;
+        writer.SetInputMediaType(index, &pcm(rate, 2)?, None)?;
+        writer.BeginWriting()?;
+        let mut stream = Stream::new(writer.clone(), index, rate, 2);
+        let first = (start * rate as f64).round() as usize;
+        let mut at = first;
+        let mut until = |t: f64, stream: &mut Stream| -> Result<()> {
+            let end = first + (t * rate as f64) as usize;
+            while at < end {
+                let get = |c: usize| sound.channels[c].get(at).copied().unwrap_or(0.0);
+                stream.push([get(0), get(1)])?;
+                at += 1;
+            }
+            Ok(())
+        };
+        let mut last = 0.0;
+        loop {
+            let s = media::read(&reader, media::VIDEO)?;
+            if let Some(data) = &s.data {
+                let t = s.time as f64 / TICKS;
+                last = f64::max(last, t + data.GetSampleDuration().unwrap_or(0) as f64 / TICKS);
+                // The sound stays a little ahead, so neither waits for the other.
+                until((t + 0.5).min(long), &mut stream)?;
+                writer.WriteSample(pictures, data)?;
+                if !each(t) {
+                    break;
+                }
+            }
+            if s.end {
+                break;
+            }
+        }
+        until(last, &mut stream)?;
+        stream.flush()?;
+        writer.Finalize()?;
+    }
+    Ok(())
 }
 
 /// Converts a finished mix (32-bit float stereo WAV). `each` may change every
@@ -258,6 +360,41 @@ mod tests {
                         assert!((a.channels[0][i] - sine(i as u32, 440.0)).abs() < 1e-5);
                     }
                 }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_video_gets_the_mix_as_its_sound() {
+        let dir = std::env::temp_dir().join(format!("taperoom-video-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (clip, mix, out) = (dir.join("clip.mp4"), dir.join("mix.wav"), dir.join("out.mp4"));
+        media::tests::make_mp4(&clip, 90);
+        let long = media::probe_video(&clip).unwrap().duration;
+        for (rate, copy) in [(48000, true), (96000, false)] {
+            // Silence, then a tone from one second on: half a second into the video.
+            let mut w = Writer::new(&mix, Format::Wav(Depth::Float32), rate).unwrap();
+            for i in 0..rate * 3 {
+                let s = if i < rate { 0.0 } else { (i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * 0.5 };
+                w.push([s, s]).unwrap();
+            }
+            w.finish().unwrap();
+            write_video(&mix, &clip, 0.5, &out, copy, |_| true).unwrap();
+            let info = media::probe_video(&out).unwrap();
+            assert!(info.has_audio && (info.duration - long).abs() < 0.15, "{} {long}", info.duration);
+            let f = |p: &Path| media::VideoReader::open(p).unwrap().frame_at(0.0).unwrap().unwrap();
+            let (a, b) = (f(&out), f(&clip));
+            assert_eq!((a.width, a.height), (b.width, b.height));
+            for x in [0.2, 0.8] {
+                let (a, b) = (media::tests::pixel(&a, x, 0.5), media::tests::pixel(&b, x, 0.5));
+                assert!((0..3).all(|c| a[c].abs_diff(b[c]) < 25), "{copy}: {a:?} {b:?}");
+            }
+            let sound = media::load_audio(&out, 48000).unwrap();
+            let begins = sound.channels[0].iter().position(|s| s.abs() > 0.1).map(|i| i as f64 / 48000.0);
+            println!("video {long} s, sound begins at {begins:?}");
+            if long > 0.6 {
+                assert!((begins.unwrap() - 0.5).abs() < 0.03, "{begins:?}");
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();

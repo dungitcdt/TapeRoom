@@ -9,6 +9,7 @@ use crate::engine::*;
 use crate::fx::{self, Builtin};
 use crate::i18n::{tr, trf};
 use crate::loudness::{self, History, Tap};
+use crate::stretch;
 use crate::media::{self, AudioSource, VideoInfo, VideoPlayer};
 use crate::model::*;
 use crate::plugin_window::PluginWindow;
@@ -98,6 +99,9 @@ enum Done {
     Video(PathBuf, Result<VideoInfo>),
     Scan(Vec<PluginInfo>, Vec<(PathBuf, String)>),
     Take { track: u64, path: PathBuf, result: Result<u64>, take: TakeInfo },
+    Tone((PathBuf, Tone), Arc<AudioSource>, AudioSource),
+    /// For a Vocal Tune, or just to be told.
+    Key(Option<u64>, Option<stretch::Key>),
 }
 
 /// How often unsaved work is copied to the recovery file.
@@ -214,6 +218,11 @@ pub struct Session {
     retry_audio: Option<Instant>,
 
     pub sources: HashMap<PathBuf, Source>,
+    /// Sounds in another key or at another speed.
+    toned: HashMap<(PathBuf, Tone), Source>,
+    /// A control is being moved: long work waits until it is let go.
+    pub hold: bool,
+    held_back: bool,
     jobs: Sender<Job>,
     done_tx: Sender<Done>,
     done: Receiver<Done>,
@@ -292,6 +301,9 @@ impl Session {
             window,
             retry_audio: None,
             sources: HashMap::new(),
+            toned: HashMap::new(),
+            hold: false,
+            held_back: false,
             jobs,
             done_tx,
             done,
@@ -354,6 +366,7 @@ impl Session {
         if self.rate() != old_rate {
             let position = self.shared.pos.load(Relaxed) as f64 / old_rate as f64;
             self.sources.clear();
+        self.toned.clear();
             let rate = self.rate() as f64;
             for p in self.plugins.values() {
                 if let Ok(v) = &p.live
@@ -704,6 +717,8 @@ impl Session {
                 fade_out: 0.0,
                 gain_db: 0.0,
                 muted: false,
+                pitch: 0.0,
+                speed: 1.0,
             });
         }
         t.show_takes |= rounds.len() > 1;
@@ -726,7 +741,7 @@ impl Session {
     }
 
     pub fn importing(&self) -> bool {
-        !self.imports.is_empty() || self.sources.values().any(|s| matches!(s, Source::Loading))
+        !self.imports.is_empty() || self.sources.values().chain(self.toned.values()).any(|s| matches!(s, Source::Loading))
     }
 
     fn place_imports(&mut self) {
@@ -743,7 +758,7 @@ impl Session {
             let id = self.project.new_id();
             let track = self.project.add_track();
             track.name = name.clone();
-            track.clips.push(Clip { id, name, source: path, start: at, offset: 0.0, len, fade_in: 0.0, fade_out: 0.0, gain_db: 0.0, muted: false });
+            track.clips.push(Clip { id, name, source: path, start: at, offset: 0.0, len, fade_in: 0.0, fade_out: 0.0, gain_db: 0.0, muted: false, pitch: 0.0, speed: 1.0 });
         }
     }
 
@@ -756,7 +771,64 @@ impl Session {
         &self.sources[path]
     }
 
+    /// What a clip plays, once it is there.
+    fn sound(&mut self, clip: &Clip) -> Option<Arc<AudioSource>> {
+        let Source::Ready(plain) = self.source(&clip.source) else { return None };
+        let plain = plain.clone();
+        let Some(tone) = clip.tone() else { return Some(plain) };
+        let key = (clip.source.clone(), tone);
+        match self.toned.get(&key) {
+            Some(Source::Ready(s)) => return Some(s.clone()),
+            Some(_) => return None,
+            None if self.hold => {
+                self.held_back = true;
+                return None;
+            }
+            None => {}
+        }
+        self.toned.insert(key.clone(), Source::Loading);
+        let (tx, wake) = (self.done_tx.clone(), self.repaint.clone());
+        std::thread::spawn(move || {
+            let made = stretch::change(&plain, tone.0 as f64 / 100.0, tone.1 as f64 / 10_000.0);
+            let _ = tx.send(Done::Tone(key, plain, made));
+            wake();
+        });
+        None
+    }
+
+    /// Whether the sound of a clip is still being made.
+    pub fn being_made(&self, clip: &Clip) -> bool {
+        clip.tone().is_some_and(|t| !matches!(self.toned.get(&(clip.source.clone(), t)), Some(Source::Ready(_))))
+    }
+
+    /// Listens for the key: of one clip, or of what plays along with the voice
+    /// that the effect `tune` is on, and sets that effect to it.
+    pub fn find_key(&mut self, clip: Option<u64>, tune: Option<u64>) {
+        let own = |t: &Track| t.plugins.iter().any(|s| Some(s.uid) == tune);
+        let of = |wanted: &dyn Fn(&Track) -> bool| -> Vec<Clip> {
+            self.project.tracks.iter().filter(|t| !t.mute && wanted(t)).flat_map(|t| &t.clips).filter(|c| !c.muted).cloned().collect()
+        };
+        let mut clips = match clip {
+            Some(id) => self.project.tracks.iter().flat_map(|t| &t.clips).filter(|c| c.id == id).cloned().collect(),
+            None => of(&|t| !own(t)),
+        };
+        if clips.is_empty() {
+            clips = of(&own);
+        }
+        let parts: Vec<_> = clips.iter().filter_map(|c| Some((self.sound(c)?, c.offset, c.offset + c.len))).collect();
+        if parts.is_empty() {
+            self.messages.push(tr("There is no sound here to find the key of.").into());
+            return;
+        }
+        let (tx, wake) = (self.done_tx.clone(), self.repaint.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Done::Key(tune, stretch::find_key(&parts)));
+            wake();
+        });
+    }
+
     // ---- Plugins ----
+
 
     pub fn scan_plugins(&mut self) {
         if std::mem::replace(&mut self.scanning, true) {
@@ -1018,12 +1090,12 @@ impl Session {
             }
             let mut clips = vec![];
             for c in t.clips.iter().filter(|c| !c.muted) {
-                if let Source::Ready(s) = self.source(&c.source) {
+                if let Some(source) = self.sound(c) {
                     // Both ends are rounded on their own so that the halves of
                     // a split clip meet without a gap.
                     let (start, end) = (at(c.start), at(c.end()));
                     clips.push(GClip {
-                        source: s.clone(),
+                        source,
                         start,
                         len: end - start,
                         shift: at(c.offset - c.start),
@@ -1117,18 +1189,26 @@ impl Session {
                 jobs.push((graph, path.with_file_name(name)));
             }
         } else {
+            // Everything is written beside the target, which must not be the source.
+            let video = self.project.video.as_ref().filter(|_| options.format == Format::Mp4);
+            if video.is_some_and(|v| std::path::absolute(&v.path).ok() == std::path::absolute(&path).ok()) {
+                self.messages.push(tr("Choose another name: this is the video of the project.").into());
+                self.open_audio();
+                return;
+            }
             jobs.push((self.build_graph(true), path.clone()));
         }
         let progress = Arc::new(AtomicU64::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, result) = unbounded();
         let (p, c, wake) = (progress.clone(), cancel.clone(), self.repaint.clone());
+        let video = self.project.video.clone();
         std::thread::spawn(move || {
             let count = jobs.len();
             let mut loudest = Ok(0f32);
             for (i, (graph, file)) in jobs.into_iter().enumerate() {
                 let share = |part: f64| p.store(((i as f64 + part) / count as f64).to_bits(), Relaxed);
-                let r = export_file(graph, rate, total, &file, &options, &share, &c);
+                let r = export_file(graph, rate, total, &file, &options, video.as_ref(), &share, &c);
                 if r.is_err() || c.load(Relaxed) {
                     let _ = std::fs::remove_file(&file);
                 }
@@ -1174,7 +1254,7 @@ impl Session {
             if self.project.tracks[i].kind == Kind::Audio {
                 let id = self.project.new_id();
                 let (name, source) = ("sound".into(), "sound".into());
-                let clip = Clip { id, name, source, start: 0.0, offset: 0.0, len, fade_in: 0.0, fade_out: 0.0, gain_db: 0.0, muted: false };
+                let clip = Clip { id, name, source, start: 0.0, offset: 0.0, len, fade_in: 0.0, fade_out: 0.0, gain_db: 0.0, muted: false, pitch: 0.0, speed: 1.0 };
                 self.project.tracks[i].clips = vec![clip];
             }
         }
@@ -1306,6 +1386,7 @@ impl Session {
         self.stop();
         self.imports.clear();
         self.sources.clear();
+        self.toned.clear();
         self.strips.clear();
         self.video = None;
         self.builtins.clear();
@@ -1413,6 +1494,9 @@ impl Session {
         self.loudness.parts.try_iter().for_each(|p| self.heard.add(p));
         self.write_automation();
         self.project.settle_lanes();
+        if !self.hold && std::mem::take(&mut self.held_back) {
+            self.sent = None;
+        }
 
         while let Ok(done) = self.done.try_recv() {
             match done {
@@ -1427,7 +1511,27 @@ impl Session {
                     self.sources.insert(path, state);
                     self.sent = None;
                 }
+                Done::Tone(key, from, made) => {
+                    // The original may have been read again at another rate.
+                    if matches!(self.sources.get(&key.0), Some(Source::Ready(s)) if Arc::ptr_eq(s, &from)) {
+                        self.toned.insert(key, Source::Ready(Arc::new(made)));
+                        let used: HashSet<_> = self.project.tracks.iter().flat_map(|t| &t.clips).filter_map(|c| Some((c.source.clone(), c.tone()?))).collect();
+                        self.toned.retain(|k, s| used.contains(k) || matches!(s, Source::Loading));
+                        self.sent = None;
+                    }
+                }
+                Done::Key(_, None) => self.messages.push(tr("No clear key was found.").into()),
+                Done::Key(tune, Some(key)) => {
+                    if let Some(slot) = self.project.slots_mut().find(|s| Some(s.uid) == tune) {
+                        let scale = if key.minor { 2.0 } else { 1.0 };
+                        slot.params[..2].copy_from_slice(&[key.note as f32, scale]);
+                        self.messages.push(trf("The key is {}. Vocal Tune is set to it.", &[&key.name()]));
+                    } else {
+                        self.messages.push(trf("The key is {}", &[&key.name()]));
+                    }
+                }
                 // Decoded for a sample rate that is no longer in use.
+
                 Done::Audio(..) => {}
                 Done::Video(path, Ok(info)) => {
                     self.project.video = Some(VideoClip { path: path.clone(), start: 0.0, len: info.duration });
@@ -1575,12 +1679,23 @@ pub struct ExportOptions {
 const CEILING: f32 = -1.0;
 
 /// Renders the graph and writes it in the wanted format. Returns the peak.
-fn export_file(graph: Graph, rate: u32, total: i64, path: &Path, options: &ExportOptions, progress: &dyn Fn(f64), cancel: &AtomicBool) -> Result<f32> {
+#[allow(clippy::too_many_arguments)]
+fn export_file(graph: Graph, rate: u32, total: i64, path: &Path, options: &ExportOptions, video: Option<&VideoClip>, progress: &dyn Fn(f64), cancel: &AtomicBool) -> Result<f32> {
     let mix = path.with_extension("mix.tmp");
     let write = || -> Result<f32> {
         let mut peak = render(graph, rate, total, &mix, &|p| progress(p * 0.8), cancel)?;
         if let Some(target) = options.loudness.filter(|_| !options.stems && !cancel.load(Relaxed)) {
             peak = bring_to(&mix, target)?;
+        }
+        if options.format == Format::Mp4 {
+            let v = video.context(tr("The project has no video"))?;
+            if !cancel.load(Relaxed) {
+                encode::video(&mix, &v.path, v.start, path, |t| {
+                    progress(0.8 + 0.2 * t / v.len.max(0.1));
+                    !cancel.load(Relaxed)
+                })?;
+            }
+            return Ok(peak);
         }
         let mut done = 0;
         encode::convert(&mix, path, options.format, |_| {
@@ -1854,7 +1969,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         for ((g, name), level) in s.stem_graphs().into_iter().zip([0.25, 0.025]) {
             let path = dir.join(format!("{name}.flac"));
-            let peak = export_file(g, 48000, 4800, &path, &options, &|_| (), &AtomicBool::new(false)).unwrap();
+            let peak = export_file(g, 48000, 4800, &path, &options, None, &|_| (), &AtomicBool::new(false)).unwrap();
             assert!((peak - level).abs() < 0.001, "{name}: {peak}");
             assert!(media::load_audio(&path, 48000).unwrap().duration() > 0.09);
         }
@@ -1905,5 +2020,44 @@ mod tests {
         assert!(ducked < alone * 0.3, "{ducked} {alone}");
         s.project.remove_track(voice);
         assert!(s.project.slots().all(|p| p.key.is_none()));
+    }
+
+    #[test]
+    fn a_clip_plays_in_another_key_and_speed() {
+        let mut s = Session::new(std::ptr::null_mut(), Arc::new(|| {}));
+        let tone: Vec<f32> = (0..96_000).map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48000.0).sin() * 0.3).collect();
+        s.mix_peak(tone);
+        let c = &mut s.project.tracks[0].clips[0];
+        c.pitch = 12.0;
+        c.set_speed(2.0);
+        let c = c.clone();
+        s.hold = true;
+        assert!(s.build_graph(false).tracks[0].clips.is_empty() && s.toned.is_empty());
+        s.hold = false;
+        s.build_graph(false);
+        for _ in 0..500 {
+            s.update();
+            if !s.being_made(&c) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let g = s.build_graph(true);
+        let clip = &g.tracks[0].clips[0];
+        assert_eq!((clip.len, clip.source.channels[0].len()), (48_000, 48_000));
+        let part = &clip.source.channels[0][12_000..36_000];
+        let ups = part.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+        assert!((438..=442).contains(&ups), "{ups}");
+        // Back to normal, the changed version is let go with the next one.
+        let uid = s.add_builtin(Chain::Track(s.project.tracks[0].id), fx::Kind::Tune);
+        s.find_key(Some(c.id), Some(uid));
+        for _ in 0..500 {
+            s.update();
+            if !s.messages.is_empty() && s.project.slots().next().unwrap().params[0] == 9.0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("no key: {:?}", s.messages);
     }
 }

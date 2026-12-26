@@ -345,7 +345,18 @@ impl App {
         if hit(none, Key::Delete) || hit(none, Key::Backspace) {
             self.delete_selected();
         }
-        for (key, tool) in [(Key::Num1, Tool::Select), (Key::Num2, Tool::Split), (Key::Num3, Tool::Erase), (Key::Num4, Tool::Mute)] {
+        // Switching effects while singing, without looking for the mouse.
+        let keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+        for (i, key) in keys.into_iter().enumerate() {
+            if hit(Modifiers::ALT, key) {
+                self.switch_effect(Some(i));
+            }
+        }
+        if hit(Modifiers::ALT, Key::Num0) {
+            self.switch_effect(None);
+        }
+        for (key, tool) in [(Key::Num1
+, Tool::Select), (Key::Num2, Tool::Split), (Key::Num3, Tool::Erase), (Key::Num4, Tool::Mute)] {
             if hit(none, key) {
                 self.view.tool = tool;
             }
@@ -382,7 +393,18 @@ impl App {
         }
     }
 
+    /// Switches one effect of the selected track on or off, or all of them.
+    fn switch_effect(&mut self, which: Option<usize>) {
+        let Some(track) = self.view.track.and_then(|id| self.session.project.track_mut(id)) else { return };
+        let any = track.plugins.iter().any(|s| !s.bypass);
+        let slots = track.plugins.iter_mut().enumerate();
+        for (_, slot) in slots.filter(|(i, _)| which.is_none_or(|w| w == *i)) {
+            slot.bypass = if which.is_none() { any } else { !slot.bypass };
+        }
+    }
+
     // ---- Panels ----
+
 
     /// Returns where the menus end.
     fn menus(&mut self, ui: &mut Ui) -> f32 {
@@ -832,6 +854,7 @@ impl eframe::App for App {
 impl App {
     fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        self.session.hold = ctx.input(|i| i.pointer.any_down()) || ctx.egui_wants_keyboard_input();
         self.session.update();
         if self.view.track.is_none_or(|id| self.session.project.track_mut(id).is_none()) {
             self.view.track = self.session.project.tracks.first().map(|t| t.id);
@@ -1078,6 +1101,8 @@ mod tests {
             fade_out: 0.0,
             gain_db: 0.0,
             muted: false,
+            pitch: 0.0,
+            speed: 1.0,
         });
         s.app.session.replace_project(p, None);
         s.app.view.zoom = 60.0;
@@ -1800,5 +1825,23 @@ mod tests {
         let p = &s.app.session.project;
         assert!(p.tracks.len() == 2 && p.tracks[0].clips.is_empty() && p.tracks[0].plugins[0].params[0] == 77.0);
         assert!(!s.app.start && s.app.session.path.is_none());
+    }
+
+    #[test]
+    fn keys_switch_effects() {
+        let mut s = with_two_tracks();
+        let id = s.app.session.project.tracks[0].id;
+        s.app.view.track = Some(id);
+        for kind in [crate::fx::Kind::Reverb, crate::fx::Kind::Delay] {
+            s.app.session.add_builtin(Chain::Track(id), kind);
+        }
+        let off = |s: &Screen| s.app.session.project.tracks[0].plugins.iter().map(|p| p.bypass).collect::<Vec<_>>();
+        s.key(Key::Num2, Modifiers::ALT);
+        assert_eq!(off(&s), [false, true]);
+        s.key(Key::Num0, Modifiers::ALT);
+        assert_eq!(off(&s), [true, true]);
+        s.key(Key::Num0, Modifiers::ALT);
+        assert_eq!(off(&s), [false, false]);
+        assert_eq!(s.app.view.tool, Tool::Select);
     }
 }

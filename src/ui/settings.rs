@@ -476,6 +476,8 @@ fn shortcuts(ui: &mut Ui, theme: &Theme) {
             (", .", tr("Previous or next marker")),
             ("M", tr("Add marker")),
             ("A", tr("Show or hide the automation of the track")),
+            ("Alt+1 - 9", tr("Switch an effect of the track on or off")),
+            ("Alt+0", tr("Switch all effects of the track on or off")),
         ]),
         (tr("Edit"), vec![
             ("1 2 3 4", tr("Select, split, erase and mute tools")),

@@ -49,9 +49,43 @@ pub struct Clip {
     pub gain_db: f32,
     #[serde(default)]
     pub muted: bool,
+    /// Semitones up or down.
+    #[serde(default)]
+    pub pitch: f32,
+    /// 2 is twice as fast. `offset` and `len` count time as it is played.
+    #[serde(default = "normal")]
+    pub speed: f64,
 }
 
+fn normal() -> f64 {
+    1.0
+}
+
+/// Pitch in cents and speed in ten-thousandths, to tell versions of a sound apart.
+pub type Tone = (i32, i32);
+
 impl Clip {
+    /// None for a sound that is played as it is.
+    pub fn tone(&self) -> Option<Tone> {
+        let tone = ((self.pitch * 100.0).round() as i32, (self.speed * 10_000.0).round() as i32);
+        (tone != (0, 10_000)).then_some(tone)
+    }
+
+    /// Plays the same part of the sound faster or slower.
+    pub fn set_speed(&mut self, speed: f64) {
+        let by = self.speed / speed;
+        for t in [&mut self.offset, &mut self.len, &mut self.fade_in, &mut self.fade_out] {
+            *t *= by;
+        }
+        self.speed = speed;
+    }
+
+    /// A time in the sound, for a time on the timeline.
+    pub fn source_time(&self, t: f64) -> f64 {
+        (t - self.start + self.offset) * self.speed
+    }
+
+
     pub fn end(&self) -> f64 {
         self.start + self.len
     }
@@ -564,6 +598,8 @@ mod tests {
             fade_out: 0.0,
             gain_db: 0.0,
             muted: false,
+            pitch: 0.0,
+            speed: 1.0,
         }
     }
 
@@ -655,5 +691,22 @@ mod tests {
         assert_eq!(l.points.len(), 4, "{:?}", l.points);
         assert_eq!(l.at(1.5), Some(0.7));
         assert_eq!(l.at(3.0), Some(1.0));
+    }
+
+    #[test]
+    fn a_faster_clip_keeps_its_part_of_the_sound() {
+        let mut c = clip(2.0, 6.0);
+        let (from, to) = (c.source_time(c.start), c.source_time(c.end()));
+        c.set_speed(1.5);
+        assert_eq!((c.start, c.len), (2.0, 4.0));
+        assert!((c.source_time(c.start) - from).abs() < 1e-9 && (c.source_time(c.end()) - to).abs() < 1e-9);
+        let right = c.split(3.0, 9).unwrap();
+        assert!((right.source_time(3.0) - c.source_time(3.0)).abs() < 1e-9);
+        c.set_speed(1.0);
+        assert_eq!(c.tone(), None);
+        // Projects from before know nothing of it.
+        let mut old = serde_json::to_value(&c).unwrap();
+        old.as_object_mut().unwrap().remove("speed");
+        assert_eq!(serde_json::from_value::<Clip>(old).unwrap(), c);
     }
 }

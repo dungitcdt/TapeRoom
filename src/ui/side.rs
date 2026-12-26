@@ -96,6 +96,7 @@ impl App {
         let moving = mixer::moving(ui.ctx());
         let count = self.session.chain_mut(chain).map_or(0, |c| c.len());
         let (mut rows, mut remove, mut others, mut wish) = (vec![], None, 0, None);
+        let mut find = None;
         for i in 0..count {
             let Some(slot) = self.session.chain_mut(chain).map(|c| c[i].clone()) else { return };
             let Some(kind) = fx::Kind::from_id(&slot.cid) else {
@@ -161,6 +162,9 @@ impl App {
                             let width = ui.available_width();
                             super::effects::key_picker(ui, theme, slot, &keys, width);
                         }
+                        if kind == fx::Kind::Tune && ui.button(tr("Find the key of the song")).clicked() {
+                            find = Some(slot.uid);
+                        }
                         super::effects::editor(ui, theme, kind, &mut slot.params, live.as_deref(), rate, true);
                     });
                 }
@@ -192,6 +196,9 @@ impl App {
                 mixer::insert_mark(ui.painter(), theme, [pos2(x.min, y), pos2(x.max, y)]);
             }
             self.drop_spot = Some((chain, place));
+        }
+        if find.is_some() {
+            self.session.find_key(None, find);
         }
         if let Some((uid, wish)) = wish {
             self.preset_wish(uid, wish);
@@ -322,7 +329,24 @@ impl App {
             gain.show(ui, theme, &mut c.gain_db, db_text);
             ui.add(DragValue::new(&mut c.gain_db).range(-40.0..=24.0).speed(0.1).fixed_decimals(1).suffix(" dB"));
         });
+        row(ui, theme, tr("Pitch"), |ui| {
+            ui.add(DragValue::new(&mut c.pitch).range(-12.0..=12.0).speed(0.05).max_decimals(2).custom_formatter(|v, _| format!("{v:+}")).suffix(" st"))
+                .on_hover_text(tr("Semitones up or down. The speed stays the same."));
+            for (text, by) in [("-", -1.0), ("+", 1.0)] {
+                if ui.small_button(text).clicked() {
+                    c.pitch = (c.pitch + by).clamp(-12.0, 12.0);
+                }
+            }
+        });
+        row(ui, theme, tr("Speed"), |ui| {
+            let mut percent = c.speed * 100.0;
+            let r = ui.add(DragValue::new(&mut percent).range(50.0..=200.0).speed(0.2).max_decimals(1).suffix(" %"));
+            if r.on_hover_text(tr("The pitch stays the same.")).changed() {
+                c.set_speed(percent / 100.0);
+            }
+        });
         let (len, fade_in, fade_out) = (c.len, c.fade_in, c.fade_out);
+
         let seconds = |v: &mut f64, max: f64, ui: &mut Ui| {
             ui.add(DragValue::new(v).range(0.0..=max.max(0.0)).speed(0.005).fixed_decimals(3).suffix(" s"));
         };
@@ -335,6 +359,9 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             if ui.button(tr("Normalize")).on_hover_text(tr("Set the loudest point to 0 dB")).clicked() {
                 self.normalize_clips();
+            }
+            if ui.button(tr("Find key")).on_hover_text(tr("Listens to the clip and tells its key")).clicked() {
+                self.session.find_key(Some(id), None);
             }
             if ui.button(tr("Crossfade overlaps")).clicked() {
                 self.crossfade();

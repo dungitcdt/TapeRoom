@@ -151,7 +151,7 @@ fn read_wav(path: &Path) -> Result<(Vec<f32>, usize, u32)> {
 }
 
 /// Band-limited resampling with a windowed sinc kept in a phase table.
-fn resample(input: Vec<f32>, from: u32, to: u32) -> Vec<f32> {
+pub fn resample(input: Vec<f32>, from: u32, to: u32) -> Vec<f32> {
     if from == to {
         return input;
     }
@@ -205,7 +205,7 @@ fn resample(input: Vec<f32>, from: u32, to: u32) -> Vec<f32> {
         .collect()
 }
 
-const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+pub const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
 const ALL: u32 = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
 const END: u32 = MF_SOURCE_READERF_ENDOFSTREAM.0 as u32;
@@ -220,7 +220,7 @@ pub fn start_media_foundation() -> Result<()> {
     }
 }
 
-fn open(path: &Path, video: bool) -> Result<IMFSourceReader> {
+pub fn open(path: &Path, video: bool) -> Result<IMFSourceReader> {
     unsafe {
         let mut attrs = None;
         MFCreateAttributes(&mut attrs, 2)?;
@@ -238,7 +238,7 @@ fn open(path: &Path, video: bool) -> Result<IMFSourceReader> {
     }
 }
 
-fn set_output(reader: &IMFSourceReader, stream: u32, major: GUID, sub: GUID, size: Option<u64>) -> Result<IMFMediaType> {
+pub fn set_output(reader: &IMFSourceReader, stream: u32, major: GUID, sub: GUID, size: Option<u64>) -> Result<IMFMediaType> {
     unsafe {
         let t = MFCreateMediaType()?;
         t.SetGUID(&MF_MT_MAJOR_TYPE, &major)?;
@@ -251,13 +251,13 @@ fn set_output(reader: &IMFSourceReader, stream: u32, major: GUID, sub: GUID, siz
     }
 }
 
-struct Sample {
-    time: i64,
-    data: Option<IMFSample>,
-    end: bool,
+pub struct Sample {
+    pub time: i64,
+    pub data: Option<IMFSample>,
+    pub end: bool,
 }
 
-fn read(reader: &IMFSourceReader, stream: u32) -> Result<Sample> {
+pub fn read(reader: &IMFSourceReader, stream: u32) -> Result<Sample> {
     let (mut flags, mut time, mut data) = (0u32, 0i64, None);
     unsafe {
         reader.ReadSample(stream, 0, None, Some(&mut flags), Some(&mut time), Some(&mut data))?;
@@ -489,7 +489,7 @@ impl Drop for VideoPlayer {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     fn temp(name: &str) -> PathBuf {
@@ -554,7 +554,7 @@ mod tests {
 
     /// Encodes an MP4 whose top half is red, bottom half blue, and whose green
     /// level rises with time, with a 1 kHz tone that starts at 1 second.
-    fn make_mp4(path: &Path, rotation: u32) {
+    pub fn make_mp4(path: &Path, rotation: u32) {
         const W: u32 = 640;
         const H: u32 = 360;
         start_media_foundation().unwrap();
@@ -697,7 +697,7 @@ mod tests {
         make_mp4(Path::new(&std::env::var_os("TAPEROOM_VIDEO").unwrap()), 0);
     }
 
-    fn pixel(f: &Frame, x: f64, y: f64) -> [u8; 3] {
+    pub fn pixel(f: &Frame, x: f64, y: f64) -> [u8; 3] {
         let i = ((y * f.height as f64) as usize * f.width + (x * f.width as f64) as usize) * 4;
         [f.rgba[i], f.rgba[i + 1], f.rgba[i + 2]]
     }

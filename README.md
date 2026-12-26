@@ -9,6 +9,8 @@ TapeRoom is a digital audio workstation (DAW) for Windows that covers the whole 
 - Punch in and out, and a lead-in of some bars before a recording
 - Unsaved work copied every five seconds and offered again after a crash
 - Editing with select, split, erase and mute tools: move, trim, fade, crossfade, copy and paste, clip gain, normalize, several clips at once, undo and redo
+- Key and speed of a clip changed apart from each other, for example to bring a backing track into your key
+- Finds the key of a song, and sets Vocal Tune to it
 - Markers, a choice of grid, and tracks that can be resized, reordered and duplicated
 - Mixer with volume, pan, mute, solo, live monitoring, buses and sends
 - Automation of volume, pan and every setting of an effect, drawn with the mouse or written down while you move the control
@@ -20,7 +22,7 @@ TapeRoom is a digital audio workstation (DAW) for Windows that covers the whole 
 - Sound from another program, such as a browser, as a track input
 - Video import with a preview that follows the playhead
 - Tempo grid, metronome, count-in and looping
-- Export to WAV, FLAC or MP3, as one mix or one file per track
+- Export to WAV, FLAC or MP3, as one mix or one file per track, or to a video with the mix as its sound
 - English and Vietnamese, light, dark and gradient themes, a compact layout, a wallpaper, any installed font, and support for your own themes and languages
 - Text smoothed like the rest of Windows (ClearType), with lines drawn in real screen pixels
 
@@ -62,6 +64,8 @@ The sound arrives on its own track, where it can be mixed, given effects or reco
 | Home | Back to start |
 | L | Loop on or off |
 | P | Record only inside the loop, on or off |
+| Alt+1 to Alt+9 | Switch an effect of the selected track on or off |
+| Alt+0 | Switch all effects of the selected track on or off |
 | S | Split at the playhead |
 | 1 / 2 / 3 / 4 | Select, split, erase and mute tools |
 | Ctrl or Shift+click | Add a clip to the selection |
@@ -111,7 +115,6 @@ The sound arrives on its own track, where it can be mixed, given effects or reco
 
 ## Roadmap
 
-- Key and tempo of a backing track, video export
 - Freezing tracks, tempo changes, groups of tracks
 
 ## How it works

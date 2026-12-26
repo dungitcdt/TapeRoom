@@ -1060,6 +1060,15 @@ impl App {
         if clip.gain_db != 0.0 {
             label += &format!("   {}", db_text(clip.gain_db));
         }
+        if clip.pitch != 0.0 {
+            label += &format!("   {:+} st", clip.pitch);
+        }
+        if clip.speed != 1.0 {
+            label += &format!("   {:.0}%", clip.speed * 100.0);
+        }
+        if clip.tone().is_some() && self.session.being_made(clip) {
+            label += &format!("   {}", tr("Working..."));
+        }
         let text = p.with_clip_rect(title.shrink2(vec2(3.0, 0.0)).intersect(lanes));
         let mut x = seen.left() + 5.0;
         if clip.muted {
@@ -1076,7 +1085,7 @@ impl App {
                 let rate = s.rate as f64;
                 let gain = db_to_gain(clip.gain_db) * trim;
                 let source: &AudioSource = s;
-                let at = |x: f32| ((view.time(lanes, x) - clip.start + clip.offset) * rate).max(0.0) as usize;
+                let at = |x: f32| (clip.source_time(view.time(lanes, x)) * rate).max(0.0) as usize;
                 waveform(p, body.shrink2(vec2(0.0, 1.0)), wave, gain, |a, b| source.range(at(a), at(b)));
             }
             Some(Source::Loading) => {
@@ -1207,7 +1216,7 @@ impl App {
         let was = &drag.clip;
         let moved = (at.x - drag.from.x) as f64 / self.view.zoom;
         let source_len = match self.session.sources.get(&was.source) {
-            Some(Source::Ready(s)) => s.duration(),
+            Some(Source::Ready(s)) => s.duration() / was.speed,
             _ => was.offset + was.len,
         };
         let project = &self.session.project;
@@ -1394,7 +1403,7 @@ impl App {
         let mut peak = 0f32;
         for c in track.clips.iter().filter(|c| !c.muted) {
             let Some(Source::Ready(s)) = self.session.sources.get(&c.source) else { continue };
-            let at = |t: f64| (t * s.rate as f64) as usize;
+            let at = |t: f64| (t * c.speed * s.rate as f64) as usize;
             if let Some([lo, hi]) = s.range(at(c.offset), at(c.offset + c.len)) {
                 peak = peak.max(hi.max(-lo) * db_to_gain(c.gain_db));
             }
@@ -1408,7 +1417,7 @@ impl App {
     pub fn normalize_clips(&mut self) {
         for (_, c) in self.chosen() {
             let Some(Source::Ready(s)) = self.session.sources.get(&c.source) else { continue };
-            let at = |t: f64| (t * s.rate as f64) as usize;
+            let at = |t: f64| (t * c.speed * s.rate as f64) as usize;
             let peak = s.range(at(c.offset), at(c.offset + c.len)).map_or(0.0, |[lo, hi]| hi.max(-lo));
             if peak > 0.001 && let Some(clip) = self.session.project.clip_mut(c.id) {
                 clip.gain_db = (-gain_to_db(peak)).clamp(-40.0, 24.0);
