@@ -43,7 +43,7 @@ impl App {
                             slot.params = defaults.clone();
                         }
                         let r = ui.button(tr("Presets"));
-                        Popup::menu(&r).show(|ui| {
+                        menu(&r).show(|ui| {
                             if let Some(w) = preset_menu(ui, &self.presets, slot) {
                                 wish = Some((uid, w));
                             }

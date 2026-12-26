@@ -267,6 +267,109 @@ pub fn scroll_bar(ui: &mut Ui, theme: &Theme, rect: Rect, offset: &mut f64, show
     *offset != before
 }
 
+/// Room between the text of a menu item and the edge of its highlight.
+pub const MENU_PAD: f32 = 8.0;
+
+/// The look of menus, for every menu in the app and the menus inside them.
+pub fn menu_style(style: &mut Style) {
+    containers::menu::menu_style(style);
+    style.spacing.button_padding.x = MENU_PAD;
+}
+
+/// A menu that opens with a click.
+pub fn menu(r: &Response) -> Popup<'_> {
+    Popup::menu(r).style(menu_style)
+}
+
+/// A menu that opens with the right button.
+pub fn context(r: &Response) -> Popup<'_> {
+    Popup::context_menu(r).style(menu_style)
+}
+
+/// A box to tick in a menu, in line with the text of the other items.
+pub fn check_item(ui: &mut Ui, on: &mut bool, text: impl Into<WidgetText>) -> Response {
+    ui.horizontal(|ui| {
+        ui.add_space(MENU_PAD);
+        ui.checkbox(on, text.into())
+    })
+    .inner
+}
+
+/// Where a name is being changed. The same track shows its name in several places.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Place {
+    Header,
+    Strip,
+    Group,
+}
+
+/// A name that is being changed; `id` is a track or a group.
+pub struct Rename {
+    pub place: Place,
+    pub id: u64,
+    pub text: String,
+}
+
+impl Rename {
+    pub fn new(place: Place, id: u64, name: &str) -> Self {
+        Self { place, id, text: name.into() }
+    }
+
+    pub fn is(&self, place: Place, id: u64) -> bool {
+        self.place == place && self.id == id
+    }
+}
+
+/// The field for a new name. Gives something once it is left: the name, or
+/// nothing when it was cancelled or empty.
+pub fn name_field(ui: &mut Ui, salt: Id, text: &mut String, rect: Rect, clip: Rect, size: f32) -> Option<Option<String>> {
+    let mut field = super::timeline::child(ui, ("rename", salt), rect, clip);
+    let edit = TextEdit::singleline(text).id(salt).font(strong(size)).frame(Frame::NONE).margin(Margin::ZERO).desired_width(rect.width());
+    let mut out = edit.show(&mut field);
+    let started = salt.with("started");
+    if !ui.data(|d| d.get_temp(started).unwrap_or(false)) {
+        ui.data_mut(|d| d.insert_temp(started, true));
+        out.response.request_focus();
+        out.response.scroll_to_me(None);
+        let all = text::CCursorRange::two(text::CCursor::new(0), text::CCursor::new(text.chars().count()));
+        out.state.cursor.set_char_range(Some(all));
+        out.state.store(ui.ctx(), out.response.id);
+        return None;
+    }
+    if out.response.has_focus() {
+        return None;
+    }
+    ui.data_mut(|d| d.remove::<bool>(started));
+    let name = text.trim();
+    let cancelled = ui.input(|i| i.key_pressed(Key::Escape));
+    Some((!cancelled && !name.is_empty()).then(|| name.to_string()))
+}
+
+/// A name on the timeline. It is plain text until a double-click makes it a field.
+#[allow(clippy::too_many_arguments)]
+pub fn name_label(ui: &mut Ui, theme: &Theme, name: &mut String, rename: &mut Option<Rename>, place: Place, id: u64, width: f32, size: f32) -> Response {
+    let (rect, r) = ui.allocate_exact_size(vec2(width, 16.0), Sense::click());
+    if let Some(now) = rename.as_mut().filter(|n| n.is(place, id)) {
+        ui.painter().rect_filled(rect.expand2(vec2(3.0, 1.0)), 2, *theme.lcd);
+        let clip = rect.intersect(ui.clip_rect());
+        if let Some(new) = name_field(ui, r.id.with("name"), &mut now.text, rect, clip, size) {
+            *rename = None;
+            if let Some(new) = new {
+                *name = new;
+            }
+        }
+        return r;
+    }
+    r.widget_info(|| WidgetInfo::labeled(Role::Button, true, name.as_str()));
+    let text = WidgetText::from(RichText::new(name.as_str()).font(strong(size)));
+    let text = text.into_galley(ui, Some(TextWrapMode::Truncate), width, FontId::default());
+    ui.painter().galley(pos2(rect.left(), rect.center().y - text.size().y / 2.0), text, *theme.text);
+    if r.double_clicked() {
+        *rename = Some(Rename::new(place, id, name));
+    }
+    r.on_hover_text(crate::i18n::tr("Double-click to rename"))
+}
+
 /// A compact box that opens a menu.
 pub fn dropdown<R>(ui: &mut Ui, theme: &Theme, text: &str, width: f32, tip: &str, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     let (rect, r) = ui.allocate_exact_size(vec2(width, 17.0), Sense::click());
@@ -277,7 +380,7 @@ pub fn dropdown<R>(ui: &mut Ui, theme: &Theme, text: &str, width: f32, tip: &str
     p.with_clip_rect(clip.intersect(ui.clip_rect())).text(clip.left_center(), Align2::LEFT_CENTER, text, FontId::proportional(10.5), *theme.text);
     p.text(rect.right_center() - vec2(7.0, 0.0), Align2::CENTER_CENTER, icon::DOWN, icons(7.0), *theme.text_dim);
     focus_ring(p, &r, theme);
-    let shown = Popup::menu(&r).show(|ui| {
+    let shown = menu(&r).show(|ui| {
         ui.set_min_width(width.max(120.0));
         ScrollArea::vertical().max_height(360.0).show(ui, add).inner
     });
@@ -630,9 +733,6 @@ pub fn tabs(ui: &mut Ui, theme: &Theme, names: &[&str], chosen: &mut usize) {
         let p = ui.painter();
         if on || r.hovered() {
             p.rect_filled(rect, theme.corner(), if on { *theme.control } else { theme.control.gamma_multiply(0.45) });
-        }
-        if on {
-            theme.accent_fill(p, Rect::from_min_max(pos2(rect.left() + 8.0, rect.bottom() - 2.0), pos2(rect.right() - 8.0, rect.bottom())), 1, 1.0);
         }
         p.text(rect.center(), Align2::CENTER_CENTER, name, strong(11.0), if on { *theme.text } else { *theme.text_dim });
         focus_ring(p, &r, theme);

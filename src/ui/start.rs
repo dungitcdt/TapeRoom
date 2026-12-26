@@ -137,7 +137,7 @@ impl App {
                     if r.clicked() {
                         mine = Some(path.clone());
                     }
-                    r.context_menu(|ui| {
+                    context(&r).show(|ui| {
                         if ui.button(tr("Delete template")).clicked() {
                             gone = Some(path.clone());
                         }
@@ -241,7 +241,12 @@ fn card(ui: &mut Ui, theme: &Theme, rect: Rect, glyph: &str, name: &str, about: 
     let middle = if large { 25.0 } else { rect.height() / 2.0 };
     let (inset, size, text) = if large { (24.0, 17.0, 13.0) } else { (20.0, 14.0, 12.0) };
     p.text(rect.min + vec2(inset, middle), Align2::CENTER_CENTER, glyph, icons(size), *theme.accent);
-    p.text(rect.min + vec2(inset * 1.85, middle), Align2::LEFT_CENTER, name, strong(text), *theme.text);
+    // A long name goes on in a second line, away from the edge.
+    let left = inset * 1.85;
+    let mut job = text::LayoutJob::simple(name.into(), strong(text), *theme.text, rect.width() - left - 12.0);
+    job.wrap.max_rows = if large { 1 } else { 2 };
+    let name = p.layout_job(job);
+    p.galley(rect.min + vec2(left, middle - name.size().y / 2.0), name, *theme.text);
     if large {
         let about = p.layout(about.into(), FontId::proportional(11.5), *theme.text_dim, rect.width() - 28.0);
         p.galley(rect.min + vec2(14.0, 46.0), about, *theme.text_dim);

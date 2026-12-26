@@ -254,7 +254,7 @@ impl App {
         p.text(rect.left_center() + vec2(13.0, 0.0), Align2::CENTER_CENTER, icon::GLOBE, theme::icons(12.0), *theme.text);
         p.text(rect.left_center() + vec2(23.0, 0.0), Align2::LEFT_CENTER, code, theme::strong(10.5), *theme.text);
         focus_ring(p, &r, theme);
-        Popup::menu(&r).show(|ui| {
+        menu(&r).show(|ui| {
             for (code, name) in crate::i18n::languages() {
                 if ui.radio(code == current, name).clicked() {
                     self.set_language(code);

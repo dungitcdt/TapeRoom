@@ -2,7 +2,7 @@
 //! and works on all of them at once.
 
 use super::App;
-use super::theme::{Theme, hair, icons, strong};
+use super::theme::{Theme, hair, icons};
 use super::timeline::child;
 use super::widgets::*;
 use crate::i18n::{tr, trf};
@@ -49,13 +49,13 @@ impl App {
         }
         let mut arm = members.iter().all(|t| t.armed);
         let before = arm;
+        let mut label = None;
         {
             let inner = Rect::from_min_max(pos2(arrow.right() + 7.0, head.top() + 4.0), pos2(head.right() - 6.0, head.bottom() - 4.0));
             let mut ui = child(ui, ("group", id), inner, clip);
             ui.spacing_mut().item_spacing.x = 3.0;
             ui.horizontal_centered(|ui| {
-                let edit = TextEdit::singleline(&mut group.name).font(strong(11.5)).frame(Frame::NONE).margin(Margin::ZERO).desired_width(74.0);
-                ui.add_sized(vec2(74.0, 16.0), edit).on_hover_text(tr("Group name"));
+                label = Some(name_label(ui, theme, &mut group.name, &mut self.view.rename, Place::Group, id, 74.0, 11.5));
                 fader(ui, theme, &mut group.volume_db, vec2(inner.width() - 74.0 - 3.0 * 21.0 - 5.0, 17.0), &trf("{} volume", &[&group.name]));
                 letter_toggle(ui, theme, "M", &mut group.mute, *theme.mute, tr("Mute the group"));
                 letter_toggle(ui, theme, "S", &mut group.solo, *theme.solo, tr("Solo the group"));
@@ -63,19 +63,25 @@ impl App {
             });
         }
         let mut dissolve = false;
-        r.context_menu(|ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                for i in 0..theme.tracks.len() {
-                    if swatch(ui, theme.track(i), group.color % theme.tracks.len() == i, trf("Colour {}", &[&(i + 1)])) {
-                        group.color = i;
-                        ui.close();
+        for r in [r].into_iter().chain(label) {
+            context(&r).show(|ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.add_space(MENU_PAD - 1.5);
+                    for i in 0..theme.tracks.len() {
+                        if swatch(ui, theme.track(i), group.color % theme.tracks.len() == i, trf("Colour {}", &[&(i + 1)])) {
+                            group.color = i;
+                            ui.close();
+                        }
                     }
+                });
+                ui.separator();
+                if ui.button(tr("Rename")).clicked() {
+                    self.view.rename = Some(Rename::new(Place::Group, id, &group.name));
                 }
+                dissolve |= ui.button(tr("Ungroup")).clicked();
             });
-            ui.separator();
-            dissolve = ui.button(tr("Ungroup")).clicked();
-        });
+        }
         for t in self.session.project.tracks.iter_mut().filter(|t| t.group == Some(id)) {
             if arm != before {
                 t.armed = arm;

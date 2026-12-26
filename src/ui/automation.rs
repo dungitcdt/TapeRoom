@@ -114,7 +114,7 @@ impl App {
                 }
                 if i + 1 == track.lanes.len() {
                     let r = tool_button(ui, theme, Glyph::Font(icon::ADD), None, size, tr("Add a lane"));
-                    Popup::menu(&r).show(|ui| add = self.target_menu(ui, &track).or(add.take()));
+                    menu(&r).show(|ui| add = self.target_menu(ui, &track).or(add.take()));
                 }
             });
             if new != *lane || new.write != lane.write {

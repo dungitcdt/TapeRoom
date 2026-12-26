@@ -2149,6 +2149,9 @@ mod tests {
     #[test]
     fn a_frozen_track_sounds_the_same_until_it_is_edited() {
         let mut s = Session::new(std::ptr::null_mut(), Arc::new(|| {}));
+        // Beside a project of its own, not among the recordings of whoever runs the tests.
+        let dir = std::env::temp_dir().join(format!("taperoom-freeze-{}", std::process::id()));
+        s.path = Some(dir.join("test.taperoom"));
         let id = s.project.tracks[0].id;
         s.add_builtin(Chain::Track(id), fx::Kind::Saturation);
         s.project.tracks[0].gain_db = 3.0;
@@ -2163,7 +2166,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let file = s.project.tracks[0].frozen.clone().expect("frozen").path;
+        assert!(s.project.tracks[0].frozen.is_some(), "{:?}, still at work: {}", s.messages, s.export.is_some());
         let g = s.build_graph(true);
         assert!(g.tracks[0].fx.is_empty() && g.tracks[0].clips.len() == 1);
         assert!(g.tracks[0].clips[0].len > 48_000 * 2, "room for the tail");
@@ -2178,7 +2181,7 @@ mod tests {
         s.project.tracks[0].clips[0].gain_db = -3.0;
         s.update();
         assert!(s.project.tracks[0].frozen.is_none());
-        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

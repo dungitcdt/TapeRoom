@@ -68,7 +68,7 @@ impl App {
                 }
             });
             let r = tool_button(ui, theme, Glyph::Font(icon::ADD), None, vec2(22.0, 18.0), tr("Add effect"));
-            Popup::menu(&r).show(|ui| {
+            menu(&r).show(|ui| {
                 for kind in fx::ALL {
                     if ui.button(kind.name()).clicked() {
                         add = Some(kind);
@@ -139,7 +139,7 @@ impl App {
                 if tool_button(&mut end, theme, Glyph::Font(icon::CLOSE), None, cross.size(), tr("Remove")).clicked() {
                     remove = Some(i);
                 }
-                r.context_menu(|ui| {
+                context(&r).show(|ui| {
                     ui.menu_button(tr("Presets"), |ui| {
                         if let Some(w) = super::effects::preset_menu(ui, &self.presets, slot) {
                             wish = Some((slot.uid, w));

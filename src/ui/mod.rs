@@ -410,9 +410,9 @@ impl App {
     /// Returns where the menus end.
     fn menus(&mut self, ui: &mut Ui) -> f32 {
         let item = |ui: &mut Ui, enabled: bool, text: &str, keys: &str| ui.add_enabled(enabled, Button::new(text).shortcut_text(keys)).clicked();
-        MenuBar::new().ui(ui, |ui| {
+        MenuBar::new().config(containers::menu::MenuConfig::new().style(menu_style)).ui(ui, |ui| {
             // Room between the text and the edge of its highlight.
-            ui.spacing_mut().button_padding.x = 8.0;
+            ui.spacing_mut().button_padding.x = MENU_PAD;
             ui.spacing_mut().item_spacing.x = 1.0;
             ui.menu_button(tr("File"), |ui| {
                 if item(ui, true, tr("New project"), "Ctrl+N") {
@@ -482,15 +482,15 @@ impl App {
                 }
                 if let Some(id) = self.view.track {
                     ui.separator();
-                    self.track_menu(ui, id);
+                    self.track_menu(ui, id, Place::Strip);
                 }
             });
             ui.menu_button(tr("View"), |ui| {
-                ui.checkbox(&mut self.show_mixer, format!("{}  ({})", tr("Mixer"), "F3"));
-                ui.checkbox(&mut self.show_inspector, format!("{}  ({})", tr("Inspector"), "F4"));
-                ui.checkbox(&mut self.show_browser, format!("{}  ({})", tr("Effect browser"), "F5"));
-                ui.checkbox(&mut self.show_video, tr("Video preview"));
-                ui.checkbox(&mut self.view.follow, tr("Follow the playhead"));
+                check_item(ui, &mut self.show_mixer, format!("{}  ({})", tr("Mixer"), "F3"));
+                check_item(ui, &mut self.show_inspector, format!("{}  ({})", tr("Inspector"), "F4"));
+                check_item(ui, &mut self.show_browser, format!("{}  ({})", tr("Effect browser"), "F5"));
+                check_item(ui, &mut self.show_video, tr("Video preview"));
+                check_item(ui, &mut self.view.follow, tr("Follow the playhead"));
                 ui.separator();
                 if item(ui, true, tr("Zoom in"), "+") {
                     self.view.zoom_by(1.4, 0.5);
@@ -637,7 +637,7 @@ impl App {
             project.count_in = !project.count_in;
         }
         let r = tool_button(ui, theme, Glyph::PreRoll, lit(project.pre_roll > 0), size, tr("Play some bars before the recording starts"));
-        Popup::menu(&r).show(|ui| {
+        menu(&r).show(|ui| {
             ui.selectable_value(&mut project.pre_roll, 0, tr("No lead-in"));
             ui.selectable_value(&mut project.pre_roll, 1, tr("1 bar"));
             for bars in [2, 4, 8] {
@@ -674,7 +674,7 @@ impl App {
             if !tight {
                 p.text(cell.center_bottom() - vec2(0.0, 2.0), Align2::CENTER_BOTTOM, name, FontId::proportional(8.5), dim);
             }
-            let value = Rect::from_min_size(cell.min + vec2(2.0, 1.0), vec2(w - 4.0, if tight { 21.0 } else { 18.0 }));
+            let value = Rect::from_min_size(cell.min + vec2(2.0, if tight { 1.0 } else { 3.0 }), vec2(w - 4.0, if tight { 21.0 } else { 18.0 }));
             match i {
                 0 => steady_text(&p, value.center(), &clock(t), digits(16.5), *theme.lcd_text),
                 1 => steady_text(&p, value.center(), &place, digits(16.5), *theme.lcd_text),
@@ -1404,6 +1404,33 @@ mod tests {
     }
 
     #[test]
+    fn a_track_is_renamed_only_on_a_double_click() {
+        let mut s = with_two_tracks();
+        let id = s.app.session.project.tracks[0].id;
+        s.app.session.project.tracks[0].name = "Lead one".into();
+        (0..2).for_each(|_| s.frame(vec![]));
+        // The header is the leftmost place on the timeline that shows the name.
+        let at = s.texts.iter().filter(|(t, _)| *t == "Lead one").min_by(|a, b| a.1.top().total_cmp(&b.1.top())).unwrap().1.center();
+        s.frame(vec![Event::PointerMoved(at)]);
+        s.button(at, true);
+        s.button(at, false);
+        (0..60).for_each(|_| s.frame(vec![]));
+        assert!(s.app.view.rename.is_none());
+        assert_eq!(s.app.view.track, Some(id));
+        for _ in 0..2 {
+            s.button(at, true);
+            s.button(at, false);
+        }
+        (0..2).for_each(|_| s.frame(vec![]));
+        assert!(s.app.view.rename.as_ref().unwrap().is(Place::Header, id));
+        s.frame(vec![Event::Text("Choir".into())]);
+        s.key(Key::Enter, Modifiers::NONE);
+        (0..2).for_each(|_| s.frame(vec![]));
+        assert!(s.app.view.rename.is_none());
+        assert_eq!(s.app.session.project.tracks[0].name, "Choir");
+    }
+
+    #[test]
     fn a_bus_can_be_renamed() {
         let mut s = with_two_tracks();
         s.click("Add bus");
@@ -1421,7 +1448,7 @@ mod tests {
                 s.button(at, false);
             }
             (0..2).for_each(|_| s.frame(vec![]));
-            assert_eq!(s.app.view.rename.as_ref().unwrap().0, id);
+            assert_eq!(s.app.view.rename.as_ref().unwrap().id, id);
             s.frame(vec![Event::Text("Room".into())]);
             s.key(end, Modifiers::NONE);
             (0..60).for_each(|_| s.frame(vec![]));

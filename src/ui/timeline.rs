@@ -75,7 +75,7 @@ pub struct View {
     /// The playhead, the loop or a marker is being dragged.
     scrubbing: bool,
     /// Track or bus whose name is being typed in the mixer, with the text so far.
-    pub rename: Option<(u64, String)>,
+    pub rename: Option<Rename>,
     /// Where the scroll bars are: across, down.
     pub bars: [Rect; 2],
     pub width: f32,
@@ -433,7 +433,7 @@ impl App {
         if r.clicked() {
             self.view.clips.clear();
         }
-        r.context_menu(|ui| {
+        context(&r).show(|ui| {
             if ui.button(tr("Add track")).clicked() {
                 self.add_track();
             }
@@ -527,7 +527,7 @@ impl App {
             let t = self.view.time(rect, at.x);
             ui.data_mut(|d| d.insert_temp(place, t));
         }
-        r.context_menu(|ui| {
+        context(&r).show(|ui| {
             if ui.button(tr("Change the tempo here")).clicked() {
                 let t = ui.data(|d| d.get_temp(place)).unwrap_or(0.0);
                 self.session.project.add_tempo(t);
@@ -571,7 +571,7 @@ impl App {
                 let before = project.tempos.iter().filter(|o| o.beat > c.beat).map(|o| o.beat - 1.0).fold(f64::MAX, f64::min);
                 project.tempos[i].beat = beat.min(before).max(after);
             }
-            Popup::context_menu(&r).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            context(&r).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                 ui.add(DragValue::new(&mut self.session.project.tempos[i].bpm).range(20.0..=300.0).speed(0.2).fixed_decimals(1).suffix(" bpm"));
                 if ui.button(tr("Delete tempo change")).clicked() {
                     remove = Some(c.id);
@@ -609,7 +609,7 @@ impl App {
                 let free = ui.input(|i| i.modifiers.alt);
                 self.session.project.markers[i].time = self.view.snapped(self.view.time(strip, at.x.clamp(strip.left(), strip.right())), &self.session.project, free);
             }
-            Popup::context_menu(&r).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            context(&r).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                 ui.add(TextEdit::singleline(&mut self.session.project.markers[i].name).desired_width(140.0));
                 if ui.button(tr("Delete marker")).clicked() {
                     remove = Some(m.id);
@@ -727,16 +727,18 @@ impl App {
 
         let gap = if theme.compact { 3.0 } else { 5.0 };
         let inner = Rect::from_min_max(pos2(number.right() + 7.0, rect.top() + gap), pos2(rect.right() - 17.0, rect.bottom()));
+        let mut label = None;
         {
             let mut ui = child(ui, ("head", id), inner, seen);
             ui.spacing_mut().item_spacing = vec2(3.0, gap);
             ui.spacing_mut().interact_size.y = 16.0;
             ui.horizontal(|ui| {
                 let width = inner.width() - 4.0 * 21.0;
-                let edit = TextEdit::singleline(&mut track.name).font(strong(12.0)).frame(Frame::NONE).margin(Margin::ZERO).desired_width(width);
-                if ui.add_sized(vec2(width, 16.0), edit).on_hover_text(tr("Track name")).gained_focus() {
+                let r = name_label(ui, theme, &mut track.name, &mut self.view.rename, Place::Header, id, width, 12.0);
+                if r.clicked() {
                     self.view.track = Some(id);
                 }
+                label = Some(r);
                 letter_toggle(ui, theme, "M", &mut track.mute, *theme.mute, tr("Mute"));
                 letter_toggle(ui, theme, "S", &mut track.solo, *theme.solo, tr("Solo"));
                 letter_toggle(ui, theme, "R", &mut track.armed, *theme.record, tr("Arm for recording"));
@@ -801,8 +803,8 @@ impl App {
             t.height = (at.y - rect.top()).clamp(*TRACK_HEIGHTS.start(), *TRACK_HEIGHTS.end()) / scale(theme);
         }
         self.drop_effect(ui, theme, id, seen);
-        for r in [bg, grab] {
-            r.context_menu(|ui| self.track_menu(ui, id));
+        for r in [bg, grab].into_iter().chain(label) {
+            context(&r).show(|ui| self.track_menu(ui, id, Place::Header));
         }
     }
 
@@ -949,11 +951,12 @@ impl App {
         }
     }
 
-    pub fn track_menu(&mut self, ui: &mut Ui, id: u64) {
+    pub fn track_menu(&mut self, ui: &mut Ui, id: u64, at: Place) {
         let Some(track) = self.session.project.track_mut(id) else { return };
         let theme = &self.theme;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
+            ui.add_space(MENU_PAD - 1.5);
             for i in 0..theme.tracks.len() {
                 if swatch(ui, theme.track(i), track.color % theme.tracks.len() == i, trf("Colour {}", &[&(i + 1)])) {
                     track.color = i;
@@ -965,14 +968,14 @@ impl App {
         let audio = track.kind == Kind::Audio;
         let name = track.name.clone();
         if ui.button(tr("Rename")).clicked() {
-            self.show_mixer = true;
-            self.view.rename = Some((id, name));
+            self.show_mixer |= at == Place::Strip;
+            self.view.rename = Some(Rename::new(at, id, &name));
         }
         if !track.takes.is_empty() {
-            ui.checkbox(&mut track.show_takes, tr("Show takes"));
+            check_item(ui, &mut track.show_takes, tr("Show takes"));
         }
         let mut lanes = track.show_lanes;
-        if audio && ui.checkbox(&mut lanes, tr("Show automation")).clicked() {
+        if audio && check_item(ui, &mut lanes, tr("Show automation")).clicked() {
             self.toggle_lanes(id);
         }
         ui.menu_button(tr("Add effect"), |ui| self.effect_menu(ui, crate::session::Chain::Track(id)));
@@ -1300,7 +1303,7 @@ impl App {
                 self.drag_clip(clip.id, at, free);
             }
             if grip == Grip::Body {
-                r.context_menu(|ui| self.clip_menu(ui));
+                context(&r).show(|ui| self.clip_menu(ui));
             }
         }
     }
