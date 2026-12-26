@@ -1,53 +1,100 @@
+<div align="center">
+
 # TapeRoom
 
-TapeRoom is a digital audio workstation (DAW) for Windows that covers the whole process, from recording to the final master.
+**A recording studio for Windows: record, edit, mix and master in one small program.**
 
-## What works now
+![Version](https://img.shields.io/badge/version-1.0.0-8b7cf6)
+![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078d4)
+![Rust](https://img.shields.io/badge/made%20with-Rust-b7410e)
+![Plugins](https://img.shields.io/badge/plugins-VST3-3fd2b4)
+![Languages](https://img.shields.io/badge/languages-10-f2c744)
 
-- Multitrack recording and playback through ASIO (including ASIO4ALL) or Windows audio (WASAPI)
-- Several takes of the same part, by recording again or going round a loop, and the best of each joined by dragging over it
-- Punch in and out, and a lead-in of some bars before a recording
-- Unsaved work copied every five seconds and offered again after a crash
-- Editing with select, split, erase and mute tools: move, trim, fade, crossfade, copy and paste, clip gain, normalize, several clips at once, undo and redo
-- Pauses cut out of recordings in one go, shown on the clips before you do it
-- Key and speed of a clip changed apart from each other, for example to bring a backing track into your key
-- Finds the key of a song, and sets Vocal Tune to it
-- Markers, a choice of grid, and tracks that can be resized, reordered and duplicated
-- Mixer with volume, pan, mute, solo, live monitoring, buses and sends
-- Automation of volume, pan and every setting of an effect, drawn with the mouse or written down while you move the control
-- Built-in equalizer that shows the spectrum behind its curve, compressor, gate, delay, reverb, limiter, de-esser, noise reduction, saturation and chorus, and Vocal Tune for pitch correction
-- Sidechain: the compressor and the gate can react to another track, for example to turn the music down under a voice
-- Presets for effects, saved effect chains and your own project templates
-- Loudness meter (LUFS), and export at the loudness that streaming services expect
-- VST3 effects on tracks and on the master, with latency compensation
-- Sound from another program, such as a browser, as a track input
-- Video import with a preview that follows the playhead
-- Lyrics from an LRC file or typed in, timed by tapping along, shown large while you sing, and written on the exported video if you like
-- Tempo grid with tempo changes within the song, metronome, count-in and looping
-- Freezing tracks to save computing power, and groups of tracks with their own volume, mute and solo
-- Export to WAV, FLAC or MP3, as one mix or one file per track, or to a video with the mix as its sound
-- English and Vietnamese, light, dark and gradient themes, a compact layout, a wallpaper, any installed font, and support for your own themes and languages
-- Text smoothed like the rest of Windows (ClearType), with lines drawn in real screen pixels
+[Download](../../releases/latest) · [Features](#features) · [Getting started](#getting-started) · [Shortcuts](#shortcuts) · [Build](#build-from-source)
 
-## Build and run
+<img src="docs/images/main.png" alt="TapeRoom playing a song with eight tracks, with the mixer below" width="100%">
 
-Needs Windows 10 (version 2004 or later) or Windows 11, [Rust](https://rustup.rs) and the Visual Studio C++ build tools.
+</div>
 
-```
-cargo run --release
-```
+## Why TapeRoom
 
-The program ends up in `target\release\taperoom.exe` and runs on its own.
+- **Made for voices.** Vocal Tune corrects the pitch while you sing. Afterwards you can move single notes, cut out the pauses and keep the best of several takes.
+- **Quick to set up.** Templates for vocals, rap, acoustic sessions, bands and podcasts come with their tracks, effects and buses in place.
+- **Light.** One file, written in Rust, with nothing to install.
+
+## Features
+
+### Move the notes you sang
+
+Double-click a sung clip to see its notes. Drag one to where it belongs, or press **Correct** to bring all of them to the closest note of a scale. The voice keeps its character, and phrases you leave alone stay exactly as recorded.
+
+<img src="docs/images/notes.png" alt="The note editor with a piano on the left and the notes of a verse" width="100%">
+
+### See what you hear, sing what you see
+
+<table>
+<tr>
+<td width="50%"><img src="docs/images/equalizer.png" alt="Equalizer with the live spectrum behind its curve"></td>
+<td width="50%"><img src="docs/images/lyrics.png" alt="Lyrics shown large while the song plays"></td>
+</tr>
+<tr>
+<td valign="top"><b>Equalizer with a live spectrum</b><br>One of eleven built-in effects, next to compressor, gate, delay, reverb, limiter, de-esser, noise reduction, saturation, chorus and Vocal Tune.</td>
+<td valign="top"><b>Lyrics that follow the song</b><br>Import an LRC file or tap the times along. Read them large while singing, and write them on an exported video.</td>
+</tr>
+</table>
+
+### Everything else
+
+| | |
+| --- | --- |
+| **Record** | ASIO (including ASIO4ALL) and Windows audio · takes and loop recording · punch in and out · count-in · sound of another program as a track · unsaved work offered again after a crash |
+| **Edit** | Trim, split, fade, crossfade · clip gain and normalize · key and speed apart from each other · cut silence · key detection · markers · tempo changes |
+| **Mix** | Buses and sends · track groups · automation of volume, pan and every effect setting · sidechain · presets and effect chains · freezing tracks · VST3 effects with latency compensation |
+| **Finish** | LUFS meter · export at streaming loudness · WAV, FLAC, MP3 · one file per track · video with your mix as its sound |
+| **Look** | Dark, light and gradient themes · compact layout · wallpapers · any installed font · your own themes and languages |
+
+### Start from a template, in the look you like
+
+<table>
+<tr>
+<td width="50%"><img src="docs/images/start.png" alt="Start screen with templates"></td>
+<td width="50%"><img src="docs/images/light.png" alt="The same song in a light theme"></td>
+</tr>
+<tr>
+<td align="center">Start screen</td>
+<td align="center">Light theme</td>
+</tr>
+</table>
+
+### Ten languages
+
+English · Tiếng Việt · 简体中文 · Español · Français · Deutsch · Português · 日本語 · 한국어 · Русский
+
+Change it at any time with the globe in the title bar. Languages other than English and Vietnamese were not checked by native speakers, so corrections are welcome.
+
+<details>
+<summary>TapeRoom in Japanese</summary>
+<img src="docs/images/japanese.png" alt="TapeRoom in Japanese" width="100%">
+</details>
+
+## Install
+
+1. Download the zip from the [latest release](../../releases/latest) and unpack it.
+2. Start `TapeRoom.exe`. The program is not signed, so Windows may show a SmartScreen notice the first time: choose **More info**, then **Run anyway**.
+
+It needs 64-bit Windows 11, or Windows 10 version 2004 or later. For singing with effects in real time, an ASIO driver is recommended: the one of your audio interface, or ASIO4ALL.
 
 ## Getting started
 
 1. Open **Settings** and choose the driver type and device. For singing live, use ASIO and lower the buffer size until just before the sound starts to crackle.
-2. On a track, choose the input, then press **R** to arm it for recording. Press the headphones button to hear yourself.
+2. On a track, choose the input, then press **R** on the track to arm it. Press the headphones button to hear yourself.
 3. Press the record button, or R on the keyboard. Press it again to stop.
-4. Drag an effect from the browser on the right onto a track, or press **+** beside **Effects** in the mixer. Click an effect to open its window, or right-click it for more.
+4. Drag an effect from the browser on the right onto a track, or press **+** beside **Effects** in the mixer. Click an effect to open its window.
 5. **File > Export** saves the mix.
 
 Recordings are saved in the `Audio` folder next to the project, or in `Music\TapeRoom\Recordings` until the project has been saved.
+
+## Guide
 
 ### Singing along to a browser or another program
 
@@ -58,7 +105,38 @@ ASIO takes over the sound card, so other programs go silent. TapeRoom can bring 
 
 The sound arrives on its own track, where it can be mixed, given effects or recorded.
 
-### Shortcuts
+### Recording several takes
+
+- Record over a part again: the old recording stays as a take. Or switch on the loop, record, and sing the part as often as you like.
+- Click the layers icon on the track to see the takes. Drag over the part of a take you want to hear, or double-click to use all of it.
+- With **P** on, only the part inside the loop is recorded. Beside it you choose how many bars are played first.
+
+### Lyrics
+
+1. Press **F6**. On the **Text** page, open an LRC file, or write one line of the song in each line. You can also drop an LRC or text file on the window.
+2. Without times yet: go to **Timing**, play the song and press **Enter** each time the marked line begins. Click a line to start again from there. The lines also appear on the timeline, where you can drag them.
+3. The **Sing** page shows the present line and the next one as large as the window allows.
+4. For a karaoke video, choose **Video** in **File > Export** and switch on **Write the lyrics on the pictures**. The pictures are then encoded again, which takes longer.
+
+### Cutting out silence
+
+Select the clips, right-click and choose **Cut silence**. The parts to be removed are shown dark. What is cut is only hidden: drag the edge of a clip to bring it back.
+
+### Automation
+
+- Press **A** on the track. The first lane moves the volume; press **+** on a lane to add one for pan or for a setting of an effect.
+- Click to add a point, drag to move it (hold Shift to keep its time), right-click to remove it.
+- To write a movement down, switch on **W** on the lane, play, and move the fader or knob. Switch **W** off again to hear it.
+
+### Changing notes
+
+1. Double-click a sung clip, or select it and choose **Edit notes** in the panel on the left.
+2. Drag a note up or down. It snaps to whole notes; hold **Alt** to move it freely. A frame shows where it was sung.
+3. **Correct** moves the selected notes, or all of them, to the closest note of the chosen scale. **Steady** takes the wavering out, **Split** divides a note at the playhead, and **As sung** takes changes back.
+
+This works for one voice at a time, not for a finished mix or a choir.
+
+## Shortcuts
 
 | Key | Action |
 | --- | --- |
@@ -90,55 +168,33 @@ The sound arrives on its own track, where it can be mixed, given effects or reco
 | Ctrl+I | Import audio or video |
 | Ctrl+N / Ctrl+O / Ctrl+S | New, open, save |
 
-### Recording several takes
-
-- Record over a part again: the old recording stays as a take. Or switch on the loop, record, and sing the part as often as you like.
-- Click the layers icon on the track to see the takes. Drag over the part of a take you want to hear, or double-click to use all of it.
-- With **P** on, only the part inside the loop is recorded. Beside it you choose how many bars are played first.
-
-### Lyrics
-
-1. Press **F6**. On the **Text** page, open an LRC file, or write one line of the song in each line. You can also drop an LRC or text file on the window.
-2. Without times yet: go to **Timing**, play the song and press **Enter** each time the marked line begins. Click a line to start again from there. The lines also appear on the timeline, where you can drag them.
-3. The **Sing** page shows the present line and the next one as large as the window allows.
-4. For a karaoke video, choose **Video** in **File > Export** and switch on **Write the lyrics on the pictures**. The pictures are then encoded again, which takes longer.
-
-### Cutting out silence
-
-Select the clips, right-click and choose **Cut silence**. The parts to be removed are shown dark. What is cut is only hidden: drag the edge of a clip to bring it back.
-
-### Automation
-
-- Press **A** on the track. The first lane moves the volume; press **+** on a lane to add one for pan or for a setting of an effect.
-- Click to add a point, drag to move it (hold Shift to keep its time), right-click to remove it.
-- To write a movement down, switch on **W** on the lane, play, and move the fader or knob. Switch **W** off again to hear it.
-
-## Themes and languages
-
+## Your own themes and languages
 
 **Themes:** in Settings, **Make a theme from this one** saves the current colours to a JSON file in `%APPDATA%\TapeRoom\themes`. Edit it, then choose **Reload themes and languages**.
 
-**Languages:** copy [assets/lang/vi.json](assets/lang/vi.json) to `%APPDATA%\TapeRoom\languages`, name it after the language code (`fr.json`), and translate the right-hand side.
+**Languages:** copy a file from [assets/lang](assets/lang) to `%APPDATA%\TapeRoom\languages`, name it after the language code (`it.json`), and translate the right-hand side.
 
 ## Known limits
 
+- VST2 plugins and VST3 instruments are not supported.
 - Media formats other than WAV depend on the decoders in Windows. OGG, WebM or HEVC may need an extension from the Microsoft Store.
 - On high-resolution screens some plugins look blurry or small. For a blurry one, right-click it in the mixer and choose **Original window size**. Small ones cannot be enlarged.
 - Windows audio (WASAPI) has noticeably more delay than ASIO.
-- VST2 plugins and VST3 instruments are not supported.
 
-## How it works
+## Build from source
 
+Needs [Rust](https://rustup.rs) and the Visual Studio C++ build tools.
 
+```
+cargo run --release
+```
 
-## Status
+The program ends up in `target\release\taperoom.exe` and runs on its own. `cargo test` runs the tests.
 
-Early development. Expect rough edges, and keep copies of important recordings.
+`vendor/epaint` and `vendor/egui_glow` are copies of version 0.38.1 (MIT or Apache-2.0) with small changes for ClearType text, marked `TapeRoom` in the code.
 
-## Changed libraries
-
-`vendor/epaint` and `vendor/egui_glow` are copies of version 0.38.1 (MIT or Apache-2.0) with small changes for ClearType text, marked `TapeRoom` in the code. When you update egui, carry these changes over.
+**To publish a release:** raise the version in `Cargo.toml`, describe it in `docs/releases/<version>.md` and push to `main`. GitHub builds the program and publishes it.
 
 ## Author
 
-TapeRoom is made by Le Tien Dung.
+Made by **Le Tien Dung**. Copyright © 2026 Le Tien Dung.

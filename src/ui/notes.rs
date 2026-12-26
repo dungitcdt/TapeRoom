@@ -171,9 +171,10 @@ impl App {
         let fit = rect.width() / long as f32;
         let s = &mut self.notes;
         if s.zoom == 0.0 {
-            // Few enough seconds to take hold of a note, beginning at the playhead.
+            // Few enough seconds to take hold of a note, beginning at the playhead if it is inside.
             s.zoom = fit.max(90.0);
-            s.left = clip.source_time(self.session.position()) - 0.5;
+            let at = clip.source_time(self.session.position());
+            s.left = if (begin..end).contains(&at) { at - 0.5 } else { begin };
         }
         if let Some(at) = back.hover_pos().filter(|_| ui.rect_contains_pointer(full)) {
             let (delta, zoom) = ui.input_mut(|i| (std::mem::take(&mut i.smooth_scroll_delta), i.zoom_delta()));

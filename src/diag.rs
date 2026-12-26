@@ -97,7 +97,7 @@ fn plugin_test(file: &str, filter: &str, secs: u64) {
                     let v = std::sync::Arc::new(v);
                     let mut peak = 0f32;
                     for b in 0..200 {
-                        let mut l: Vec<f32> = (0..512).map(|i| ((b * 512 + i) as f32 * 220.0 * 6.2831853 / 48000.0).sin() * 0.3).collect();
+                        let mut l: Vec<f32> = (0..512).map(|i| ((b * 512 + i) as f32 * 220.0 * std::f32::consts::TAU / 48000.0).sin() * 0.3).collect();
                         let mut r = l.clone();
                         v.process(&mut l, &mut r, &engine::FxContext { playing: true, recording: false, pos: b as i64 * 512, rate: 48000.0, beat: 0.0, bpm: 120.0, beats_per_bar: 4 });
                         if b > 50 { peak = l.iter().chain(&r).fold(peak, |m, s| m.max(s.abs())); }

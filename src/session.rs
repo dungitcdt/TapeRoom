@@ -381,8 +381,8 @@ impl Session {
         if self.rate() != old_rate {
             let position = self.shared.pos.load(Relaxed) as f64 / old_rate as f64;
             self.sources.clear();
-        self.toned.clear();
-        self.voices.clear();
+            self.toned.clear();
+            self.voices.clear();
             let rate = self.rate() as f64;
             for p in self.plugins.values() {
                 if let Ok(v) = &p.live
@@ -1386,7 +1386,9 @@ impl Session {
                 self.project.tracks[i].clips = vec![clip];
             }
         }
-        let path = std::env::temp_dir().join(format!("taperoom-mix-{}.wav", std::process::id()));
+        // Tests run side by side, each with a file of its own.
+        static NUMBER: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!("taperoom-mix-{}-{}.wav", std::process::id(), NUMBER.fetch_add(1, Relaxed)));
         let graph = self.build_graph(true);
         let peak = render(graph, 48000, (len * 48000.0) as i64, &path, &|_| (), &AtomicBool::new(false)).unwrap();
         std::fs::remove_file(&path).unwrap();
@@ -1625,7 +1627,7 @@ impl Session {
         let playing = self.playing();
         // Every time through the song is measured on its own.
         if playing && !self.was_playing {
-            self.voices.clear();
+            self.heard.clear();
         }
         self.was_playing = playing;
         self.loudness.parts.try_iter().for_each(|p| self.heard.add(p));
@@ -2203,6 +2205,12 @@ mod tests {
         let before = s.build_graph(false).tracks[0].clips[0].source.clone();
         assert_eq!(before.channels, song.channels);
         done(&mut s, &|s| !s.being_made(&s.project.tracks[0].clips[0]));
+        // Playing measures the loudness anew, and keeps the notes.
+        (0..4).for_each(|_| s.heard.add(1.0));
+        s.shared.playing.store(true, Relaxed);
+        s.update();
+        assert!(s.heard.momentary() == crate::loudness::SILENT && s.voice(&c.source).is_some());
+        s.shared.playing.store(false, Relaxed);
         let made = s.build_graph(true).tracks[0].clips[0].source.clone();
         let sung = Voice::of(&made).notes()[0].sung;
         assert!((sung - 59.0).abs() < 0.05, "{sung}");
