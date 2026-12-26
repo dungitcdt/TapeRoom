@@ -21,7 +21,8 @@ TapeRoom is a digital audio workstation (DAW) for Windows that covers the whole 
 - VST3 effects on tracks and on the master, with latency compensation
 - Sound from another program, such as a browser, as a track input
 - Video import with a preview that follows the playhead
-- Tempo grid, metronome, count-in and looping
+- Tempo grid with tempo changes within the song, metronome, count-in and looping
+- Freezing tracks to save computing power, and groups of tracks with their own volume, mute and solo
 - Export to WAV, FLAC or MP3, as one mix or one file per track, or to a video with the mix as its sound
 - English and Vietnamese, light, dark and gradient themes, a compact layout, a wallpaper, any installed font, and support for your own themes and languages
 - Text smoothed like the rest of Windows (ClearType), with lines drawn in real screen pixels
@@ -112,10 +113,6 @@ The sound arrives on its own track, where it can be mixed, given effects or reco
 - On high-resolution screens some plugins look blurry or small. For a blurry one, right-click it in the mixer and choose **Original window size**. Small ones cannot be enlarged.
 - Windows audio (WASAPI) has noticeably more delay than ASIO.
 - VST2 plugins and VST3 instruments are not supported.
-
-## Roadmap
-
-- Freezing tracks, tempo changes, groups of tracks
 
 ## How it works
 

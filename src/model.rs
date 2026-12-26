@@ -1,6 +1,7 @@
 //! The project document: everything that is saved to disk and covered by undo.
 //! Times are in seconds so a project is independent of the device sample rate.
 
+use crate::tempo::{TempoChange, TempoMap};
 use crate::i18n::{tr, trf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -274,7 +275,33 @@ pub struct Track {
     pub output: Option<u64>,
     #[serde(default = "default_height")]
     pub height: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<u64>,
+    /// Plays a finished file in place of the clips and effects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen: Option<Frozen>,
 }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Frozen {
+    pub path: PathBuf,
+    /// What the track was like, see `Project::imprint`.
+    pub imprint: u64,
+}
+
+/// Tracks that are folded away and turned up or down together.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Group {
+    pub id: u64,
+    pub name: String,
+    pub color: usize,
+    pub folded: bool,
+    pub mute: bool,
+    pub solo: bool,
+    /// Added to the volume of each track.
+    pub volume_db: f32,
+}
+
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VideoClip {
@@ -305,6 +332,10 @@ pub struct Project {
     pub pre_roll: u32,
     #[serde(default)]
     pub markers: Vec<Marker>,
+    #[serde(default)]
+    pub tempos: Vec<TempoChange>,
+    #[serde(default)]
+    pub groups: Vec<Group>,
     pub next_id: u64,
 }
 
@@ -326,6 +357,8 @@ impl Default for Project {
             punch: false,
             pre_roll: 0,
             markers: vec![],
+            tempos: vec![],
+            groups: vec![],
             next_id: 1,
         };
         p.add_track();
@@ -334,6 +367,78 @@ impl Default for Project {
 }
 
 impl Project {
+    pub fn tempo_map(&self) -> TempoMap {
+        TempoMap::new(self.bpm, &self.tempos)
+    }
+
+    /// Sets the tempo of the part of the song around a time.
+    pub fn set_tempo(&mut self, t: f64, bpm: f64) {
+        let beat = self.tempo_map().beat(t) + 1e-6;
+        let last = self.tempos.iter_mut().filter(|c| c.beat <= beat).max_by(|a, b| a.beat.total_cmp(&b.beat));
+        *last.map_or(&mut self.bpm, |c| &mut c.bpm) = bpm;
+    }
+
+    /// Starts a new tempo at the beat nearest to a time.
+    pub fn add_tempo(&mut self, t: f64) {
+        let map = self.tempo_map();
+        let beat = map.beat(t).round();
+        if beat < 1.0 || self.tempos.iter().any(|c| c.beat == beat) {
+            return;
+        }
+        let id = self.new_id();
+        self.tempos.push(TempoChange { id, beat, bpm: map.bpm(t) });
+    }
+
+    pub fn add_group(&mut self) -> u64 {
+        let id = self.new_id();
+        let n = self.groups.len();
+        self.groups.push(Group { id, name: trf("Group {}", &[&(n + 1)]), color: n + 3, folded: false, mute: false, solo: false, volume_db: 0.0 });
+        id
+    }
+
+    /// Puts a track into a group, as its last one, or takes it out.
+    pub fn set_group(&mut self, track: u64, group: Option<u64>) {
+        let Some(from) = self.tracks.iter().position(|t| t.id == track) else { return };
+        let old = self.tracks[from].group;
+        let mut t = self.tracks.remove(from);
+        t.group = group;
+        let last = |g: Option<u64>| self.tracks.iter().rposition(|t| g.is_some() && t.group == g).map(|i| i + 1);
+        let to = last(group).or(last(old)).unwrap_or(from);
+        self.tracks.insert(to, t);
+    }
+
+    /// Keeps the tracks of a group together and drops empty groups.
+    pub fn settle_groups(&mut self) {
+        let tracks = &self.tracks;
+        self.groups.retain(|g| tracks.iter().any(|t| t.group == Some(g.id)));
+        for t in &mut self.tracks {
+            t.group = t.group.filter(|g| self.groups.iter().any(|x| x.id == *g));
+        }
+        for g in self.groups.iter().map(|g| Some(g.id)) {
+            let first = self.tracks.iter().position(|t| t.group == g).unwrap();
+            let count = self.tracks.iter().filter(|t| t.group == g).count();
+            if !self.tracks[first..first + count].iter().all(|t| t.group == g) {
+                self.tracks[first..].sort_by_key(|t| t.group != g);
+            }
+        }
+    }
+
+    pub fn group_of(&self, t: &Track) -> Option<&Group> {
+        self.groups.iter().find(|g| Some(g.id) == t.group)
+    }
+
+    /// A number that changes with anything a frozen track was made from.
+    /// The state inside VST3 plugins is not known here.
+    pub fn imprint(&self, t: &Track) -> u64 {
+        let clips: Vec<Clip> = t.clips.iter().map(|c| Clip { id: 0, name: String::new(), source: c.source.file_name().unwrap_or_default().into(), ..c.clone() }).collect();
+        let slots: Vec<_> = t.plugins.iter().map(|s| (s.uid, &s.cid, s.bypass, &s.params, s.key)).collect();
+        let lanes: Vec<_> = t.lanes.iter().filter(|l| matches!(l.target, Target::Param { .. })).map(|l| (l.target, &l.points, l.on)).collect();
+        let tempos: Vec<_> = self.tempos.iter().map(|c| (c.beat, c.bpm)).collect();
+        let all = serde_json::to_string(&(clips, slots, lanes, t.gain_db, self.bpm, tempos)).unwrap_or_default();
+        // FNV-1a: the same in every version of the program.
+        all.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
+    }
+
     /// Lanes follow their effect to another track and go away with it.
     pub fn settle_lanes(&mut self) {
         let owner = |tracks: &[Track], uid: u64| tracks.iter().position(|t| t.plugins.iter().any(|s| s.uid == uid));
@@ -387,6 +492,8 @@ impl Project {
             show_takes: false,
             lanes: vec![],
             show_lanes: false,
+            group: None,
+            frozen: None,
             kind: Kind::Audio,
             sends: vec![],
             output: None,
@@ -425,6 +532,7 @@ impl Project {
         let mut copy = self.tracks[i].clone();
         copy.id = self.new_id();
         copy.armed = false;
+        copy.frozen = None;
         copy.clips.iter_mut().chain(&mut copy.takes).for_each(|c| c.id = self.new_id());
         for p in &mut copy.plugins {
             let old = std::mem::replace(&mut p.uid, self.new_id());
@@ -546,6 +654,9 @@ impl Project {
     fn map_paths(&mut self, f: impl Fn(&Path) -> PathBuf) {
         for clip in self.tracks.iter_mut().flat_map(|t| t.clips.iter_mut().chain(&mut t.takes)) {
             clip.source = f(&clip.source);
+        }
+        for frozen in self.tracks.iter_mut().filter_map(|t| t.frozen.as_mut()) {
+            frozen.path = f(&frozen.path);
         }
         if let Some(v) = &mut self.video {
             v.path = f(&v.path);
@@ -708,5 +819,42 @@ mod tests {
         let mut old = serde_json::to_value(&c).unwrap();
         old.as_object_mut().unwrap().remove("speed");
         assert_eq!(serde_json::from_value::<Clip>(old).unwrap(), c);
+    }
+
+    #[test]
+    fn groups_stay_together() {
+        let mut p = Project::default();
+        for _ in 0..4 {
+            p.add_track();
+        }
+        let ids: Vec<u64> = p.tracks.iter().map(|t| t.id).collect();
+        let g = p.add_group();
+        p.set_group(ids[0], Some(g));
+        p.set_group(ids[3], Some(g));
+        let order = |p: &Project| p.tracks.iter().map(|t| ids.iter().position(|i| *i == t.id).unwrap()).collect::<Vec<_>>();
+        assert_eq!(order(&p), [0, 3, 1, 2, 4]);
+        // A track taken out goes behind the group.
+        p.set_group(ids[0], None);
+        assert_eq!(order(&p), [3, 0, 1, 2, 4]);
+        p.tracks[4].group = Some(g);
+        p.settle_groups();
+        assert_eq!(order(&p), [3, 4, 0, 1, 2]);
+        p.tracks.iter_mut().for_each(|t| t.group = None);
+        p.settle_groups();
+        assert!(p.groups.is_empty());
+    }
+
+    #[test]
+    fn an_imprint_survives_saving() {
+        let mut p = Project::default();
+        p.tracks[0].clips.push(Clip { start: 1.0 / 3.0, offset: 0.1 + 0.2, source: "C:/x/a.wav".into(), ..clip(0.0, 2.0 / 7.0) });
+        p.add_tempo(3.1);
+        p.set_tempo(5.0, 90.1);
+        assert_eq!((p.bpm, p.tempos[0].beat, p.tempos[0].bpm), (120.0, 6.0, 90.1));
+        let print = p.imprint(&p.tracks[0]);
+        let read: Project = serde_json::from_str(&serde_json::to_string_pretty(&p).unwrap()).unwrap();
+        assert_eq!(read.imprint(&read.tracks[0]), print);
+        p.tracks[0].clips[0].gain_db = 1.0;
+        assert_ne!(p.imprint(&p.tracks[0]), print);
     }
 }

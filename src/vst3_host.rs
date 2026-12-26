@@ -847,7 +847,7 @@ impl Fx for Vst3 {
                 rt.in_changes.queues[q].point.set(Some((0, value)));
             }
         }
-        let beats = ctx.pos as f64 / ctx.rate * ctx.bpm / 60.0;
+        let beats = ctx.beat;
         let bar = ctx.beats_per_bar.max(1) as f64;
         let mut state = Flags::kTempoValid
             | Flags::kTimeSigValid

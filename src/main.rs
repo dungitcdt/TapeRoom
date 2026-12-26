@@ -19,6 +19,7 @@ mod recovery;
 mod session;
 mod spectrum;
 mod stretch;
+mod tempo;
 mod templates;
 mod tuner;
 mod ui;

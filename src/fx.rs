@@ -762,7 +762,7 @@ impl Reverb {
 mod tests {
     use super::*;
 
-    const CTX: FxContext = FxContext { playing: true, recording: false, pos: 0, rate: 48000.0, bpm: 120.0, beats_per_bar: 4 };
+    const CTX: FxContext = FxContext { playing: true, recording: false, pos: 0, rate: 48000.0, beat: 0.0, bpm: 120.0, beats_per_bar: 4 };
 
     fn sine(freq: f32, gain: f32, n: usize) -> Vec<f32> {
         (0..n).map(|i| (TAU * freq * i as f32 / 48000.0).sin() * gain).collect()

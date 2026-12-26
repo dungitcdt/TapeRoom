@@ -5,6 +5,7 @@ mod automation;
 mod backdrop;
 mod dialogs;
 mod effects;
+mod groups;
 mod mixer;
 mod settings;
 mod side;
@@ -476,6 +477,9 @@ impl App {
                 if item(ui, true, tr("Add marker (M)"), "M") {
                     self.add_marker();
                 }
+                if item(ui, true, tr("Change the tempo at the playhead"), "") {
+                    self.session.project.add_tempo(self.session.position());
+                }
                 if let Some(id) = self.view.track {
                     ui.separator();
                     self.track_menu(ui, id);
@@ -650,7 +654,8 @@ impl App {
     fn display(&mut self, ui: &mut Ui, theme: &Theme) {
         let t = self.session.position();
         let project = &mut self.session.project;
-        let beats = t * project.bpm / 60.0 + 1e-6;
+        let tempo = project.tempo_map();
+        let beats = tempo.beat(t) + 1e-6;
         let bar = project.beats_per_bar as f64;
         let place = format!("{:03}.{}.{:02}", (beats / bar) as i64 + 1, (beats % bar) as i64 + 1, (beats.fract() * 100.0) as i64);
         // The compact look leaves out the names; the values speak for themselves.
@@ -687,7 +692,12 @@ impl App {
                     }
                     v.hovered.weak_bg_fill = theme.lcd_text.gamma_multiply(0.12);
                     let r = if i == 2 {
-                        ui.add_sized(value.size(), DragValue::new(&mut project.bpm).range(20.0..=300.0).speed(0.2).fixed_decimals(1))
+                        let mut bpm = tempo.bpm(t);
+                        let r = ui.add_sized(value.size(), DragValue::new(&mut bpm).range(20.0..=300.0).speed(0.2).fixed_decimals(1));
+                        if r.changed() {
+                            project.set_tempo(t, bpm);
+                        }
+                        r
                     } else {
                         ui.add_sized(value.size(), DragValue::new(&mut project.beats_per_bar).range(1..=16).speed(0.05).suffix("/4"))
                     };
@@ -1843,5 +1853,47 @@ mod tests {
         s.key(Key::Num0, Modifiers::ALT);
         assert_eq!(off(&s), [false, false]);
         assert_eq!(s.app.view.tool, Tool::Select);
+    }
+
+    #[test]
+    fn a_group_folds_and_a_tempo_change_moves_the_grid() {
+        let mut s = with_two_tracks();
+        let ids: Vec<u64> = s.app.session.project.tracks.iter().map(|t| t.id).collect();
+        let g = s.app.session.project.add_group();
+        ids.iter().for_each(|id| s.app.session.project.set_group(*id, Some(g)));
+        (0..3).for_each(|_| s.frame(vec![]));
+        let shown = |s: &Screen| s.app.view.rows.len();
+        assert_eq!(shown(&s), 2);
+        let fold = s.find("Group 1") - vec2(37.0, 0.0);
+        s.drag(fold, Vec2::ZERO);
+        s.frame(vec![]);
+        assert_eq!(shown(&s), 0);
+        s.drag(fold, Vec2::ZERO);
+        s.frame(vec![]);
+        assert_eq!(shown(&s), 2);
+
+        // 120 to begin with, 60 from the third bar.
+        s.app.session.project.add_tempo(4.1);
+        s.app.session.project.set_tempo(4.1, 60.0);
+        (0..3).for_each(|_| s.frame(vec![]));
+        s.find("60.0");
+        s.app.view.grid = 0;
+        let p = &s.app.session.project;
+        assert_eq!(p.tempos[0].beat, 8.0);
+        let step = s.app.view.snapped(6.02, p, false);
+        assert!((step - 6.0).abs() < 1e-9, "{step}");
+        assert_eq!(s.app.view.snapped(6.02, p, true), 6.02);
+    }
+
+    #[test]
+    fn a_frozen_track_is_released_with_a_click() {
+        let mut s = with_two_tracks();
+        let p = &mut s.app.session.project;
+        let imprint = p.imprint(&p.tracks[0]);
+        p.tracks[0].frozen = Some(crate::model::Frozen { path: "frozen.wav".into(), imprint });
+        (0..3).for_each(|_| s.frame(vec![]));
+        assert!(s.app.session.project.tracks[0].frozen.is_some());
+        s.click("Frozen");
+        assert!(s.app.session.project.tracks[0].frozen.is_none());
     }
 }

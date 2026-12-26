@@ -41,8 +41,10 @@ pub const GRIDS: [(&str, Option<f64>); 9] = [
     ("1/32", Some(0.125)),
 ];
 
-struct Row {
+pub struct Row {
     track: u64,
+    /// Counted from the top, folded ones included.
+    number: usize,
     top: f32,
     bottom: f32,
     /// Below the takes, if they are shown.
@@ -81,7 +83,7 @@ pub struct View {
     /// Where a selection box began: time and height.
     marquee: Option<(f64, f32)>,
     /// Track rows as drawn last.
-    rows: Vec<Row>,
+    pub rows: Vec<Row>,
 }
 
 impl Default for View {
@@ -154,7 +156,7 @@ impl View {
 
     /// Spacing of the drawn lines in beats, wide enough to read.
     fn lines(&self, p: &Project) -> f64 {
-        let beat = 60.0 / p.bpm * self.zoom;
+        let beat = 60.0 / p.tempo_map().fastest() * self.zoom;
         let bar = p.beats_per_bar as f64;
         let steps = [0.25, 0.5, 1.0].into_iter().chain((0..14).map(|n| bar * f64::from(1 << n)));
         steps.into_iter().find(|s| s * beat >= 14.0).unwrap_or(bar * 16384.0)
@@ -169,8 +171,8 @@ impl View {
             Some(0.0) => p.beats_per_bar as f64,
             Some(b) => b,
         };
-        let step = beats * 60.0 / p.bpm;
-        ((t / step).round() * step).max(0.0)
+        let map = p.tempo_map();
+        map.time((map.beat(t) / beats).round() * beats).max(0.0)
     }
 
     pub fn clip(&self) -> Option<u64> {
@@ -219,23 +221,39 @@ impl App {
             y += VIDEO + 1.0;
         }
         self.view.rows.clear();
-        for t in self.session.project.tracks.iter().filter(|t| t.kind == Kind::Audio) {
+        let mut heads = vec![];
+        let project = &self.session.project;
+        for (i, t) in project.tracks.iter().filter(|t| t.kind == Kind::Audio).enumerate() {
+            let group = project.group_of(t);
+            if let Some(g) = group.filter(|g| heads.last().is_none_or(|(id, _)| *id != g.id)) {
+                heads.push((g.id, y));
+                y += super::groups::HEAD + 1.0;
+            }
+            if group.is_some_and(|g| g.folded) {
+                continue;
+            }
             let bottom = y + (t.height * scale(&theme)).clamp(*TRACK_HEIGHTS.start(), *TRACK_HEIGHTS.end()).round();
             let takes = if t.show_takes { t.takes.len() } else { 0 };
             let takes = bottom + takes as f32 * (TAKE * scale(&theme)).round();
             let curves = if t.show_lanes { t.lanes.len() } else { 0 };
             let end = takes + curves as f32 * LANE;
-            self.view.rows.push(Row { track: t.id, top: y, bottom, takes, end });
+            self.view.rows.push(Row { track: t.id, number: i + 1, top: y, bottom, takes, end });
             y = end + 1.0;
         }
         // The headers have no bar below them and reach the end of the panel.
         let below = outer.with_min_y(lanes.top());
+        for (id, top) in heads {
+            let row = Rect::from_x_y_ranges(full.x_range(), top..=top + super::groups::HEAD);
+            if row.intersects(below) {
+                self.group_head(ui, &theme, id, row, lanes, below);
+            }
+        }
         for i in 0..self.view.rows.len() {
-            let Row { track, top, bottom, takes, end } = self.view.rows[i];
+            let Row { track, number, top, bottom, takes, end } = self.view.rows[i];
             let row = Rect::from_x_y_ranges(full.x_range(), top..=bottom);
             if row.intersects(below) {
                 self.track_lane(ui, &theme, track, row, lanes);
-                self.track_header(ui, &theme, i, track, row.with_max_x(full.left() + HEADER - 1.0), below);
+                self.track_header(ui, &theme, number, track, row.with_max_x(full.left() + HEADER - 1.0), below);
             }
             if takes > bottom {
                 self.takes(ui, &theme, track, Rect::from_x_y_ranges(full.x_range(), bottom..=takes), lanes, below);
@@ -447,14 +465,14 @@ impl App {
                 p.rect_filled(Rect::from_min_size(pos2(x, band.top()), vec2(3.0, band.height())), 1, color);
             }
         }
-        let beat = 60.0 / project.bpm;
+        let tempo = project.tempo_map();
         let step = view.lines(project);
         let bar = project.beats_per_bar as f64;
-        let mut n = (view.left / beat / step).floor();
+        let mut n = (tempo.beat(view.left) / step).floor();
         let mut free_from = f32::MIN;
         loop {
             let b = n * step;
-            let x = view.x(rect, b * beat);
+            let x = view.x(rect, tempo.time(b));
             if x > rect.right() {
                 break;
             }
@@ -465,7 +483,7 @@ impl App {
             if text_here {
                 let text = format!("{}", (b / bar) as i64 + 1);
                 let a = p.text(pos2(x + 4.0, strip.bottom() + 1.0), Align2::LEFT_TOP, text, digits(11.5), *theme.text);
-                let b = p.text(pos2(x + 4.0, rect.bottom() - 1.0), Align2::LEFT_BOTTOM, short_clock(b * beat), digits(8.5), *theme.text_dim);
+                let b = p.text(pos2(x + 4.0, rect.bottom() - 1.0), Align2::LEFT_BOTTOM, short_clock(tempo.time(b)), digits(8.5), *theme.text_dim);
                 free_from = a.right().max(b.right()) + 14.0;
             }
             n += 1.0;
@@ -504,11 +522,71 @@ impl App {
         if !r.is_pointer_button_down_on() {
             self.loop_anchor = None;
         }
+        let place = r.id.with("menu");
+        if let Some(at) = r.interact_pointer_pos().filter(|_| r.secondary_clicked()) {
+            let t = self.view.time(rect, at.x);
+            ui.data_mut(|d| d.insert_temp(place, t));
+        }
+        r.context_menu(|ui| {
+            if ui.button(tr("Change the tempo here")).clicked() {
+                let t = ui.data(|d| d.get_temp(place)).unwrap_or(0.0);
+                self.session.project.add_tempo(t);
+            }
+        });
         r.on_hover_text(tr("Click to move the playhead. Drag in the top strip to set the loop."));
+        self.tempos(ui, theme, strip);
         self.markers(ui, theme, strip);
+
+    }
+
+    /// Tags where the tempo changes, showing the new one.
+    fn tempos(&mut self, ui: &mut Ui, theme: &Theme, strip: Rect) {
+        let tempo = self.session.project.tempo_map();
+        let mut remove = None;
+        for i in 0..self.session.project.tempos.len() {
+            let c = self.session.project.tempos[i].clone();
+            let x = self.view.x(strip, tempo.time(c.beat));
+            let p = ui.painter().with_clip_rect(strip);
+            let text = format!("{:.1}", c.bpm);
+            let galley = p.layout_no_wrap(text.clone(), digits(9.5), ink_on(*theme.mute));
+            let tag = Rect::from_min_size(pos2(x, strip.top() + 1.0), vec2(galley.size().x + 8.0, 13.0));
+            if !tag.intersects(strip) {
+                continue;
+            }
+            p.rect_filled(tag, CornerRadius { ne: 3, se: 3, ..CornerRadius::ZERO }, *theme.mute);
+            p.galley(pos2(tag.left() + 4.0, tag.center().y - galley.size().y / 2.0), galley, Color32::WHITE);
+            let r = ui.interact(tag.intersect(strip), ui.scope_id().with(("tempo", c.id)), Sense::click_and_drag());
+            r.widget_info(|| WidgetInfo::labeled(Role::Button, true, trf("Tempo {}", &[&text])));
+            if r.clicked() {
+                self.session.seek(tempo.time(c.beat));
+            }
+            self.view.scrubbing |= r.dragged();
+            if r.dragged() && let Some(at) = r.interact_pointer_pos() {
+                // Measured without this change, or its own tempo would push it away.
+                let project = &mut self.session.project;
+                let others: Vec<_> = project.tempos.iter().filter(|o| o.id != c.id && o.beat < c.beat).cloned().collect();
+                let beat = crate::tempo::TempoMap::new(project.bpm, &others).beat(self.view.time(strip, at.x)).round().max(1.0);
+                // It stays between its neighbours.
+                let after = others.iter().map(|o| o.beat + 1.0).fold(1.0, f64::max);
+                let before = project.tempos.iter().filter(|o| o.beat > c.beat).map(|o| o.beat - 1.0).fold(f64::MAX, f64::min);
+                project.tempos[i].beat = beat.min(before).max(after);
+            }
+            Popup::context_menu(&r).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                ui.add(DragValue::new(&mut self.session.project.tempos[i].bpm).range(20.0..=300.0).speed(0.2).fixed_decimals(1).suffix(" bpm"));
+                if ui.button(tr("Delete tempo change")).clicked() {
+                    remove = Some(c.id);
+                    ui.close();
+                }
+            });
+            r.on_hover_text(tr("The tempo changes here. Drag to move, right-click to edit."));
+        }
+        if let Some(id) = remove {
+            self.session.project.tempos.retain(|c| c.id != id);
+        }
     }
 
     fn markers(&mut self, ui: &mut Ui, theme: &Theme, strip: Rect) {
+
         let mut remove = None;
         for i in 0..self.session.project.markers.len() {
             let m = self.session.project.markers[i].clone();
@@ -546,11 +624,11 @@ impl App {
 
     pub fn grid(&self, p: &Painter, theme: &Theme, row: Rect, lanes: Rect) {
         let project = &self.session.project;
-        let beat = 60.0 / project.bpm;
+        let tempo = project.tempo_map();
         let step = self.view.lines(project);
-        let mut n = (self.view.left / beat / step).floor();
+        let mut n = (tempo.beat(self.view.left) / step).floor();
         loop {
-            let x = self.view.x(lanes, n * step * beat);
+            let x = self.view.x(lanes, tempo.time(n * step));
             if x > lanes.right() {
                 break;
             }
@@ -561,6 +639,9 @@ impl App {
         if project.looping {
             let x = self.view.x(lanes, project.loop_start)..=self.view.x(lanes, project.loop_end);
             p.rect_filled(Rect::from_x_y_ranges(x, row.y_range()), 0, theme.accent.gamma_multiply(0.05));
+        }
+        for c in &project.tempos {
+            p.vline(self.view.x(lanes, tempo.time(c.beat)), row.y_range(), super::theme::hair(theme.mute.gamma_multiply(0.5)));
         }
         for m in &project.markers {
             p.vline(self.view.x(lanes, m.time), row.y_range(), super::theme::hair(theme.play.gamma_multiply(0.5)));
@@ -616,7 +697,7 @@ impl App {
         });
     }
 
-    fn track_header(&mut self, ui: &mut Ui, theme: &Theme, row: usize, id: u64, rect: Rect, clip: Rect) {
+    fn track_header(&mut self, ui: &mut Ui, theme: &Theme, place: usize, id: u64, rect: Rect, clip: Rect) {
         let selected = self.view.track == Some(id);
         let seen = rect.intersect(clip);
         let bg = ui.interact(seen, ui.scope_id().with(("head", id)), Sense::click());
@@ -641,7 +722,7 @@ impl App {
         let p = ui.painter().with_clip_rect(clip);
         theme.fill(&p, rect, 0, if selected { mix(*theme.header, *theme.text, 0.09) } else { *theme.header }, true);
         p.rect_filled(number, 0, if selected { color } else { mix(color, *theme.header, 0.35) });
-        p.text(number.center_top() + vec2(0.0, 13.0), Align2::CENTER_CENTER, row + 1, digits(11.0), ink_on(color));
+        p.text(number.center_top() + vec2(0.0, 13.0), Align2::CENTER_CENTER, place, digits(11.0), ink_on(color));
         p.hline(rect.x_range(), rect.bottom() + 0.5, super::theme::hair(*theme.outline));
 
         let gap = if theme.compact { 3.0 } else { 5.0 };
@@ -731,7 +812,31 @@ impl App {
         // The whole row takes effects, not only the header.
         let row = seen.with_max_x(self.view.bars[0].right().max(seen.right()));
         let drop = super::mixer::dragged_effect_at(ui.ctx(), row);
-        if slots.is_empty() && drop.is_none() || area.height() < 15.0 {
+        let frozen = self.session.project.track_mut(id).filter(|t| t.frozen.is_some());
+        if let Some(track) = frozen
+            && drop.is_none()
+        {
+            let rect = area.with_max_y(area.top() + area.height().clamp(14.0, 21.0));
+            let r = ui.interact(rect.intersect(seen), ui.scope_id().with(("frozen", id)), Sense::click());
+            r.widget_info(|| WidgetInfo::labeled(Role::Button, true, tr("Frozen")));
+            let p = ui.painter().with_clip_rect(seen);
+            p.rect_filled(rect, theme.corner(), mix(*theme.header, *theme.accent, if r.hovered() { 0.4 } else { 0.25 }));
+            let text = p.layout_no_wrap(tr("Frozen").into(), strong(10.0), *theme.text);
+            let left = rect.center().x - (text.size().x + 16.0) / 2.0;
+            // A snowflake, which the icon font lacks.
+            for i in 0..3 {
+                let arm = Vec2::angled(std::f32::consts::PI * (i as f32 / 3.0 + 0.5)) * 5.0;
+                let middle = pos2(left + 5.0, rect.center().y);
+                p.line_segment([middle - arm, middle + arm], Stroke::new(1.3, *theme.text));
+            }
+            p.galley(pos2(left + 16.0, rect.center().y - text.size().y / 2.0), text, *theme.text);
+            if r.on_hover_text(tr("This track plays a finished file. Click to use its effects again.")).clicked() {
+                track.frozen = None;
+            }
+            return;
+        }
+        if slots
+.is_empty() && drop.is_none() || area.height() < 15.0 {
             return;
         }
         let mut ui = child(ui, ("effects", id), area, seen);
@@ -836,7 +941,10 @@ impl App {
         let tracks = &mut self.session.project.tracks;
         let place = |tracks: &[Track], id: u64| tracks.iter().position(|t| t.id == id);
         if let (Some(from), Some(to)) = (place(tracks, id), place(tracks, target)) {
-            let t = tracks.remove(from);
+            // It joins the group it is dragged into and leaves the one it is dragged out of.
+            let group = tracks[to].group;
+            let mut t = tracks.remove(from);
+            t.group = group;
             tracks.insert(to, t);
         }
     }
@@ -868,7 +976,17 @@ impl App {
             self.toggle_lanes(id);
         }
         ui.menu_button(tr("Add effect"), |ui| self.effect_menu(ui, crate::session::Chain::Track(id)));
+        if audio {
+            let frozen = self.session.project.track_mut(id).is_some_and(|t| t.frozen.is_some());
+            if frozen && ui.button(tr("Unfreeze")).clicked() {
+                self.session.project.track_mut(id).unwrap().frozen = None;
+            } else if !frozen && ui.button(tr("Freeze to save computing power")).clicked() {
+                self.session.freeze(id);
+            }
+            ui.menu_button(tr("Group"), |ui| self.group_menu(ui, id));
+        }
         if audio && ui.button(tr("Duplicate track")).clicked() {
+
             self.view.track = self.session.duplicate_track(id);
         }
         if ui.button(if audio { tr("Delete track") } else { tr("Delete bus") }).clicked() {
@@ -906,7 +1024,7 @@ impl App {
             let x = self.view.x(lanes, clip.start)..=self.view.x(lanes, clip.end());
             let rect = Rect::from_x_y_ranges(x, lane.top() + 1.0..=lane.bottom() - 1.0);
             if rect.intersects(lanes) {
-                self.draw_clip(&p, theme, clip, rect, lanes, color, track.mute || clip.muted, db_to_gain(track.gain_db));
+                self.draw_clip(&p, theme, clip, rect, lanes, color, track.mute || clip.muted || self.session.project.group_of(&track).is_some_and(|g| g.mute), db_to_gain(track.gain_db));
                 self.edit_clip(ui, theme, clip, &track, rect, lanes);
             }
         }

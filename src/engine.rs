@@ -5,6 +5,7 @@
 
 use crate::loudness::Tap;
 use crate::media::AudioSource;
+use crate::tempo::TempoMap;
 use crate::model::Input;
 use crossbeam_channel::{Receiver, Sender, bounded};
 use std::f32::consts::{FRAC_PI_4, SQRT_2, TAU};
@@ -21,6 +22,8 @@ pub struct FxContext {
     pub recording: bool,
     pub pos: i64,
     pub rate: f64,
+    /// Position counted in beats.
+    pub beat: f64,
     pub bpm: f64,
     pub beats_per_bar: u32,
 }
@@ -75,17 +78,24 @@ impl Insert {
 }
 
 /// Volume and pan as they change through the song.
-#[derive(Default)]
 pub struct Moves {
     pub volume: Option<Curve>,
     pub pan: Option<Curve>,
+    /// Goes on top of the volume, for groups.
+    pub scale: f32,
+}
+
+impl Default for Moves {
+    fn default() -> Self {
+        Moves { volume: None, pan: None, scale: 1.0 }
+    }
 }
 
 impl Moves {
     /// Gains for the end of a block. A silent track stays silent.
     fn gains(&self, gain: f32, pan: f32, pos: i64) -> [f32; 2] {
         let gain = match &self.volume {
-            Some(c) => crate::model::db_to_gain(crate::model::volume_at(c.at(pos))),
+            Some(c) => crate::model::db_to_gain(crate::model::volume_at(c.at(pos))) * self.scale,
             None => gain,
         };
         pan_gains(gain, self.pan.as_ref().map_or(pan, |c| c.at(pos) * 2.0 - 1.0))
@@ -214,7 +224,7 @@ pub struct Graph {
     pub master_gain: f32,
     pub master: Arc<StripState>,
     pub metronome: bool,
-    pub bpm: f64,
+    pub tempo: TempoMap,
     pub beats_per_bar: u32,
     pub loop_range: Option<(i64, i64)>,
 }
@@ -233,7 +243,7 @@ impl Graph {
             master_gain: 1.0,
             master: StripState::new(),
             metronome: false,
-            bpm: 120.0,
+            tempo: TempoMap::new(120.0, &[]),
             beats_per_bar: 4,
             loop_range: None,
         }
@@ -495,7 +505,8 @@ impl Processor {
             recording: rolling && self.take.is_some(),
             pos: self.pos,
             rate: self.rate,
-            bpm: graph.bpm,
+            beat: graph.tempo.beat(self.pos as f64 / self.rate),
+            bpm: graph.tempo.bpm(self.pos as f64 / self.rate),
             beats_per_bar: graph.beats_per_bar,
         };
         let latency = graph.track_latency();
@@ -611,9 +622,10 @@ impl Processor {
             (self.playing && graph.metronome).then(|| self.pos - total_latency as i64)
         };
         if let Some(from) = click {
-            let beat_len = self.rate * 60.0 / graph.bpm;
+            // The count-in runs at the tempo of the place where it leads to.
+            let steady = (self.count_in > 0).then(|| TempoMap::new(ctx.bpm, &[]));
             for i in 0..n {
-                let s = click_sample(from + i as i64, beat_len, graph.beats_per_bar, self.rate);
+                let s = click_sample((from + i as i64) as f64 / self.rate, steady.as_ref().unwrap_or(&graph.tempo), graph.beats_per_bar);
                 mix_l[i] += s;
                 mix_r[i] += s;
             }
@@ -727,9 +739,9 @@ fn mix_clip(clip: &GClip, pos: i64, l: &mut [f32], r: &mut [f32]) {
     }
 }
 
-fn click_sample(t: i64, beat_len: f64, beats_per_bar: u32, rate: f64) -> f32 {
-    let beat = (t as f64 / beat_len).floor();
-    let phase = ((t as f64 - beat * beat_len) / rate) as f32;
+fn click_sample(t: f64, tempo: &TempoMap, beats_per_bar: u32) -> f32 {
+    let beat = (tempo.beat(t) + 1e-7).floor();
+    let phase = (t - tempo.time(beat)).max(0.0) as f32;
     if phase > 0.04 {
         return 0.0;
     }
@@ -1044,5 +1056,23 @@ pub mod tests {
         let (mut p, h) = engine(g);
         h.cmd.send(Cmd::Play { count_in: 0 }).unwrap();
         close(&run(&mut p, &[], 2000).0, &ramp(2000));
+    }
+
+    #[test]
+    fn the_click_follows_the_tempo() {
+        let change = crate::tempo::TempoChange { id: 0, beat: 4.0, bpm: 240.0 };
+        let mut g = graph(vec![]);
+        (g.metronome, g.tempo) = (true, TempoMap::new(120.0, &[change]));
+        let (mut p, h) = engine(g);
+        h.cmd.send(Cmd::Play { count_in: 0 }).unwrap();
+        let mut out = vec![];
+        for _ in 0..300 {
+            out.extend(run(&mut p, &[], 480).0);
+        }
+        // The first sample of each click is a zero crossing.
+        let starts: Vec<usize> = (1..out.len()).filter(|i| out[*i] != 0.0 && out[i.saturating_sub(100)..*i].iter().all(|s| *s == 0.0)).map(|i| i - 1).collect();
+        let want = [0, 24_000, 48_000, 72_000, 96_000, 108_000, 120_000, 132_000];
+        assert_eq!(starts.len(), want.len(), "{starts:?}");
+        assert!(starts.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 1), "{starts:?}");
     }
 }

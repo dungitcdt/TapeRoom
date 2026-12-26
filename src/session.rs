@@ -182,6 +182,8 @@ pub struct Export {
     cancel: Arc<AtomicBool>,
     result: Receiver<Result<f32>>,
     path: PathBuf,
+    /// The track that this file replaces, and its imprint.
+    freeze: Option<(u64, u64)>,
 }
 
 impl Export {
@@ -502,7 +504,7 @@ impl Session {
         let rate = audio.rate;
         let at = |t: f64| (t * rate as f64).round() as i64;
         let p = &self.project;
-        let bar = 60.0 / p.bpm * p.beats_per_bar as f64;
+        let tempo = p.tempo_map();
         let cursor = self.shared.pos.load(Relaxed);
         let rolling = self.playing();
         let valid = p.loop_end - p.loop_start > 0.05;
@@ -517,7 +519,9 @@ impl Session {
         } else if rolling {
             region.0 = 0;
         }
-        from = (from - at(p.pre_roll as f64 * bar)).max(0);
+        let lead = (p.pre_roll * p.beats_per_bar) as f64;
+        from = at(tempo.time(tempo.beat(from as f64 / rate as f64) - lead)).min(from).max(0);
+        let bar = 60.0 / tempo.bpm(from as f64 / rate as f64) * p.beats_per_bar as f64;
         let looped = (p.looping && valid).then(|| (at(p.loop_start), at(p.loop_end)));
         let dir = self.recordings_dir();
         std::fs::create_dir_all
@@ -981,6 +985,11 @@ impl Session {
 
     pub fn open_editor(&mut self, uid: u64) {
         let Some((name, cid)) = self.project.slots().find(|s| s.uid == uid).map(|s| (s.name.clone(), s.cid.clone())) else { return };
+        // Its settings change without the project knowing, so they must be heard.
+        for t in self.project.tracks.iter_mut().filter(|t| t.frozen.is_some() && t.plugins.iter().any(|s| s.uid == uid)) {
+            t.frozen = None;
+            self.messages.push(trf("{} is no longer frozen, so that its plugins can be heard.", &[&t.name]));
+        }
         let original_size = self.config.original_size.contains(&cid);
         let Some(p) = self.plugins.get_mut(&uid) else { return };
         if let Some(w) = &p.window {
@@ -1053,7 +1062,7 @@ impl Session {
     fn moves(&self, t: &Track, silent: bool) -> Moves {
         let find = |target| t.lanes.iter().find(|l| l.on && !l.write && !l.points.is_empty() && l.target == target);
         let rate = self.rate() as f64;
-        Moves { volume: find(Target::Volume).filter(|_| !silent).map(|l| curve(l, rate)), pan: find(Target::Pan).map(|l| curve(l, rate)) }
+        Moves { volume: find(Target::Volume).filter(|_| !silent).map(|l| curve(l, rate)), pan: find(Target::Pan).map(|l| curve(l, rate)), scale: 1.0 }
     }
 
 
@@ -1064,7 +1073,8 @@ impl Session {
         // Soloing a bus silences what goes past it, soloing a track silences
         // the other tracks; either way sends keep feeding their buses.
         let solo = |kind: Kind| project.tracks.iter().any(|t| t.kind == kind && t.solo);
-        let (track_solo, bus_solo) = (solo(Kind::Audio), solo(Kind::Bus));
+        let in_group = |t: &Track, f: fn(&Group) -> bool| project.group_of(t).is_some_and(f);
+        let (track_solo, bus_solo) = (solo(Kind::Audio) || project.groups.iter().any(|g| g.solo), solo(Kind::Bus));
         let bus_ids: Vec<u64> = project.buses().map(|b| b.id).collect();
         // Tracks that steer effects elsewhere.
         let mut keys: Vec<u64> = project.slots().filter_map(|s| s.key).filter(|k| project.tracks.iter().any(|t| t.id == *k && t.kind == Kind::Audio)).collect();
@@ -1089,7 +1099,14 @@ impl Session {
                 self.source(&c.source);
             }
             let mut clips = vec![];
-            for c in t.clips.iter().filter(|c| !c.muted) {
+            // A live input still needs the effects.
+            let frozen = t.frozen.as_ref().filter(|_| !t.monitor).map(|f| self.source(&f.path)).filter(|s| !matches!(s, Source::Failed));
+            let frozen = frozen.map(|s| if let Source::Ready(s) = s { Some(s.clone()) } else { None });
+            if let Some(Some(source)) = &frozen {
+                let len = source.channels.first().map_or(0, |c| c.len()) as i64;
+                clips.push(GClip { source: source.clone(), start: 0, len, shift: 0, fade_in: 0, fade_out: 0, gain: 1.0 });
+            }
+            for c in t.clips.iter().filter(|c| !c.muted && frozen.is_none()) {
                 if let Some(source) = self.sound(c) {
                     // Both ends are rounded on their own so that the halves of
                     // a split clip meet without a gap.
@@ -1105,24 +1122,28 @@ impl Session {
                     });
                 }
             }
-            let silent = t.mute || track_solo && !t.solo;
+            let soloed = t.solo || in_group(t, |g| g.solo);
+            let silent = t.mute || in_group(t, |g| g.mute) || track_solo && !soloed;
+            let level = project.group_of(t).map_or(1.0, |g| db_to_gain(g.volume_db));
+            let mut moves = self.moves(t, silent);
+            moves.scale = level;
             tracks.push(GTrack {
                 id: t.id,
-                moves: self.moves(t, silent),
+                moves,
                 key: keys.iter().position(|k| *k == t.id),
                 clips,
                 armed: t.armed,
                 input: t.input,
                 monitor: t.monitor && !export,
-                trim: db_to_gain(t.gain_db),
-                gain: if silent { 0.0 } else { db_to_gain(t.volume_db) },
+                trim: if frozen.is_some() { 1.0 } else { db_to_gain(t.gain_db) },
+                gain: if silent { 0.0 } else { db_to_gain(t.volume_db) * level },
                 pan: t.pan,
-                fx: self.live_fx(&t.plugins, &t.lanes, &keys, export),
+                fx: if frozen.is_some() { vec![] } else { self.live_fx(&t.plugins, &t.lanes, &keys, export) },
                 // Exporting must not disturb the state used for playback.
                 state: if export { StripState::new() } else { self.strip(t.id) },
                 out: match t.output.and_then(bus_index) {
                     Some(b) => Out::Bus(b),
-                    None if bus_solo && !t.solo => Out::Nowhere,
+                    None if bus_solo && !soloed => Out::Nowhere,
                     None => Out::Master,
                 },
                 sends: t.sends.iter().filter_map(|s| Some((bus_index(s.to)?, db_to_gain(s.db)))).take(MAX_SENDS).collect(),
@@ -1148,7 +1169,7 @@ impl Session {
             master_gain: db_to_gain(project.master_db),
             master: if export { StripState::new() } else { self.master.clone() },
             metronome: project.metronome && !export,
-            bpm: project.bpm,
+            tempo: project.tempo_map(),
             beats_per_bar: project.beats_per_bar,
             loop_range: looping.then(|| (at(project.loop_start), at(project.loop_end))),
         }
@@ -1158,29 +1179,7 @@ impl Session {
 
     /// Writes the mix, or each track to a file of its own next to `path`.
     pub fn start_export(&mut self, path: PathBuf, options: ExportOptions) {
-
-        self.stop();
-        let has_plugins = self.project.slots().next().is_some();
-        // Leave room for reverb and delay tails.
-        let seconds = self.project.end() + if has_plugins { 2.0 } else { 0.0 };
-        let rate = self.rate();
-        let total = (seconds * rate as f64).round() as i64;
-        if self.project.end() <= 0.0 || total <= 0 {
-            self.messages.push(tr("The project is empty.").into());
-            return;
-        }
-        if self.importing() {
-            self.messages.push(tr("Files are still loading. Try again in a moment.").into());
-            return;
-        }
-        // Plugins cannot serve the speakers and the export at once.
-        self.audio = None;
-        // `rate()` has no device to ask now, so set the plugins up explicitly.
-        for p in self.plugins.values() {
-            if let Ok(v) = &p.live {
-                let _ = v.activate(rate as f64, true);
-            }
-        }
+        let Some((rate, total)) = self.prepare_render(2.0) else { return };
         let mut jobs = vec![];
         if options.stems {
             for (i, (graph, name)) in self.stem_graphs().into_iter().enumerate() {
@@ -1198,6 +1197,38 @@ impl Session {
             }
             jobs.push((self.build_graph(true), path.clone()));
         }
+        let shown = if options.stems { path.parent().unwrap_or(&path).to_path_buf() } else { path };
+        self.run_render(jobs, rate, total, options, shown, None);
+    }
+
+    /// Frees the plugins from the speakers. Returns the sample rate and length.
+    fn prepare_render(&mut self, tail: f64) -> Option<(u32, i64)> {
+        self.stop();
+        let has_plugins = self.project.slots().next().is_some();
+        // Leave room for reverb and delay tails.
+        let seconds = self.project.end() + if has_plugins { tail } else { 0.0 };
+        let rate = self.rate();
+        let total = (seconds * rate as f64).round() as i64;
+        if self.project.end() <= 0.0 || total <= 0 {
+            self.messages.push(tr("The project is empty.").into());
+            return None;
+        }
+        if self.importing() {
+            self.messages.push(tr("Files are still loading. Try again in a moment.").into());
+            return None;
+        }
+        // Plugins cannot serve the speakers and the export at once.
+        self.audio = None;
+        // `rate()` has no device to ask now, so set the plugins up explicitly.
+        for p in self.plugins.values() {
+            if let Ok(v) = &p.live {
+                let _ = v.activate(rate as f64, true);
+            }
+        }
+        Some((rate, total))
+    }
+
+    fn run_render(&mut self, jobs: Vec<(Graph, PathBuf)>, rate: u32, total: i64, options: ExportOptions, path: PathBuf, freeze: Option<(u64, u64)>) {
         let progress = Arc::new(AtomicU64::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, result) = unbounded();
@@ -1220,9 +1251,48 @@ impl Session {
             let _ = tx.send(loudest);
             wake();
         });
-        let path = if options.stems { path.parent().unwrap_or(&path).to_path_buf() } else { path };
-        self.export = Some(Export { progress, cancel, result, path });
+        self.export = Some(Export { progress, cancel, result, path, freeze });
+    }
 
+    /// Writes what a track sounds like after its effects to a file and plays
+    /// that instead, which costs hardly any computing power.
+    pub fn freeze(&mut self, id: u64) {
+        let Some(t) = self.project.tracks.iter().find(|t| t.id == id) else { return };
+        if t.clips.is_empty() {
+            self.messages.push(tr("There is nothing on this track to freeze.").into());
+            return;
+        }
+        let imprint = self.project.imprint(t);
+        let name = safe_name(&t.name);
+        let dir = self.recordings_dir().join("Frozen");
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.messages.push(format!("{}: {e}", dir.display()));
+            return;
+        }
+        let Some((rate, total)) = self.prepare_render(5.0) else { return };
+        let mut g = self.build_graph(true);
+        only(&mut g, id);
+        for t in g.tracks.iter_mut().filter(|t| t.id == id) {
+            // Volume, pan and sends stay in the hands of the mixer.
+            (t.gain, t.pan, t.moves, t.out, t.sends) = (1.0, 0.0, Moves::default(), Out::Master, vec![]);
+        }
+        let path = free_path(&dir, &name);
+        let options = ExportOptions { format: Format::Wav(Depth::Float32), stems: false, loudness: None };
+        self.run_render(vec![(g, path.clone())], rate, total, options, path, Some((id, imprint)));
+    }
+
+    /// A frozen track that was edited plays its clips and effects again.
+    fn thaw_changed(&mut self) {
+        if self.sent.as_ref() == Some(&self.project) || self.export.is_some() {
+            return;
+        }
+        let stale = |t: &&Track| t.frozen.as_ref().is_some_and(|f| f.imprint != self.project.imprint(t));
+        for id in self.project.tracks.iter().filter(stale).map(|t| t.id).collect::<Vec<_>>() {
+            let t = self.project.track_mut(id).unwrap();
+            t.frozen = None;
+            let text = trf("{} was changed, so it is no longer frozen.", &[&t.name]);
+            self.messages.push(text);
+        }
     }
 
     /// For every audio track, a graph with only its sound in it: with its own
@@ -1232,14 +1302,7 @@ impl Session {
         let mut graphs = vec![];
         for (id, name) in tracks {
             let mut g = self.build_graph(true);
-            for t in g.tracks.iter_mut().filter(|t| t.id != id) {
-                (t.out, t.sends) = (Out::Nowhere, vec![]);
-                // Those that steer effects have to be there, though unheard.
-                if t.key.is_none() {
-                    (t.clips, t.fx) = (vec![], vec![]);
-                }
-            }
-            (g.master_fx, g.master_gain) = (vec![], 1.0);
+            only(&mut g, id);
             graphs.push((g, name));
         }
         graphs
@@ -1269,7 +1332,15 @@ impl Session {
         let Some(export) = &self.export else { return };
         let Ok(result) = export.result.try_recv() else { return };
         let export = self.export.take().unwrap();
+        let frozen = export.freeze.filter(|_| result.is_ok() && !export.cancel.load(Relaxed));
+        if let Some((id, imprint)) = frozen
+            && let Some(t) = self.project.track_mut(id)
+        {
+            t.frozen = Some(Frozen { path: export.path.clone(), imprint });
+        }
         self.messages.push(match result {
+            Ok(_) if frozen.is_some() => tr("The track is frozen. Editing it takes that back.").into(),
+
             Err(e) => format!("{}: {e:#}", tr("Export failed")),
             Ok(_) if export.cancel.load(Relaxed) => tr("Export cancelled.").into(),
             Ok(peak) if peak > 1.0 => trf(
@@ -1494,6 +1565,8 @@ impl Session {
         self.loudness.parts.try_iter().for_each(|p| self.heard.add(p));
         self.write_automation();
         self.project.settle_lanes();
+        self.project.settle_groups();
+        self.thaw_changed();
         if !self.hold && std::mem::take(&mut self.held_back) {
             self.sent = None;
         }
@@ -1712,6 +1785,18 @@ fn export_file(graph: Graph, rate: u32, total: i64, path: &Path, options: &Expor
     result
 }
 
+/// Leaves one track in a graph, past the master.
+fn only(g: &mut Graph, id: u64) {
+    for t in g.tracks.iter_mut().filter(|t| t.id != id) {
+        (t.out, t.sends) = (Out::Nowhere, vec![]);
+        // Those that steer effects have to be there, though unheard.
+        if t.key.is_none() {
+            (t.clips, t.fx) = (vec![], vec![]);
+        }
+    }
+    (g.master_fx, g.master_gain) = (vec![], 1.0);
+}
+
 /// Raises or lowers a rendered mix to a loudness. Peaks that would get too
 /// high are held down by a limiter. Returns the new peak.
 fn bring_to(mix: &Path, target: f32) -> Result<f32> {
@@ -1755,7 +1840,7 @@ fn limited(mix: &Path, after: &Path, gain: f32) -> Result<(f32, f32)> {
     let (mut meter, mut heard) = (loudness::Meter::new(rate), History::default());
     let mut writer = hound::WavWriter::create(after, spec)?;
     let mut samples = reader.samples::<f32>();
-    let ctx = FxContext { playing: true, recording: false, pos: 0, rate, bpm: 120.0, beats_per_bar: 4 };
+    let ctx = FxContext { playing: true, recording: false, pos: 0, rate, beat: 0.0, bpm: 120.0, beats_per_bar: 4 };
     let (mut peak, mut skip, mut ended) = (0f32, limiter.latency(), false);
     while !ended {
         let (mut l, mut r) = (vec![0.0; 4096], vec![0.0; 4096]);
@@ -2059,5 +2144,56 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("no key: {:?}", s.messages);
+    }
+
+    #[test]
+    fn a_frozen_track_sounds_the_same_until_it_is_edited() {
+        let mut s = Session::new(std::ptr::null_mut(), Arc::new(|| {}));
+        let id = s.project.tracks[0].id;
+        s.add_builtin(Chain::Track(id), fx::Kind::Saturation);
+        s.project.tracks[0].gain_db = 3.0;
+        (s.project.tracks[0].volume_db, s.project.tracks[0].pan) = (-6.0, 0.4);
+        let sound: Vec<f32> = (0..48_000).map(|i| (i as f32 * 0.03).sin() * 0.4 * (1.0 - i as f32 / 48_000.0)).collect();
+        let live = s.mix_peak(sound);
+        s.freeze(id);
+        for _ in 0..1000 {
+            s.update();
+            if s.export.is_none() && !s.importing() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let file = s.project.tracks[0].frozen.clone().expect("frozen").path;
+        let g = s.build_graph(true);
+        assert!(g.tracks[0].fx.is_empty() && g.tracks[0].clips.len() == 1);
+        assert!(g.tracks[0].clips[0].len > 48_000 * 2, "room for the tail");
+        let path = std::env::temp_dir().join(format!("taperoom-frozen-{}.wav", std::process::id()));
+        let frozen = render(g, 48000, 48_000, &path, &|_| (), &AtomicBool::new(false)).unwrap();
+        assert!((live - frozen).abs() < 1e-3, "{live} {frozen}");
+        std::fs::remove_file(&path).unwrap();
+        // The mixer may be used, the clips not.
+        s.project.tracks[0].volume_db = 0.0;
+        s.update();
+        assert!(s.project.tracks[0].frozen.is_some());
+        s.project.tracks[0].clips[0].gain_db = -3.0;
+        s.update();
+        assert!(s.project.tracks[0].frozen.is_none());
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn a_group_turns_its_tracks_up_and_down() {
+        let mut s = Session::new(std::ptr::null_mut(), Arc::new(|| {}));
+        s.project.add_track();
+        let ids: Vec<u64> = s.project.tracks.iter().map(|t| t.id).collect();
+        let g = s.project.add_group();
+        s.project.set_group(ids[0], Some(g));
+        let gains = |s: &mut Session| s.build_graph(true).tracks.iter().map(|t| (t.gain * 100.0).round() as i32).collect::<Vec<_>>();
+        s.project.groups[0].volume_db = -20.0;
+        assert_eq!(gains(&mut s), [10, 100]);
+        s.project.groups[0].solo = true;
+        assert_eq!(gains(&mut s), [10, 0]);
+        s.project.groups[0].mute = true;
+        assert_eq!(gains(&mut s), [0, 0]);
     }
 }
