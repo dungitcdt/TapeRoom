@@ -3,12 +3,15 @@
 
 use crate::applink::AppLink;
 use crate::audio::{AudioConfig, AudioIo};
+pub use crate::encode::{Depth, Format};
+use crate::encode;
 use crate::engine::*;
 use crate::fx::{self, Builtin};
 use crate::i18n::{tr, trf};
 use crate::media::{self, AudioSource, VideoInfo, VideoPlayer};
 use crate::model::*;
 use crate::plugin_window::PluginWindow;
+use crate::recovery::{self, Leftover, Recovery, Unfinished};
 use crate::vst3_host::{self, PluginInfo, Vst3};
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -96,6 +99,9 @@ enum Done {
     Take { track: u64, path: PathBuf, result: Result<u64>, take: TakeInfo },
 }
 
+/// How often unsaved work is copied to the recovery file.
+const BACKUP: Duration = Duration::from_secs(5);
+
 /// Takes with a lower peak than this get a hint.
 const QUIET_DB: f32 = -18.0;
 
@@ -107,7 +113,37 @@ struct TakeInfo {
     latency: usize,
     /// The loudest sample, known at the end.
     peak: f32,
+    region: (i64, i64),
+    looped: Option<(i64, i64)>,
 }
+
+/// One time through the music within a recording, in samples.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Pass {
+    pub start: i64,
+    /// Where it is in the file.
+    pub offset: i64,
+    pub len: i64,
+}
+
+/// Cuts a recording of `frames` samples into its rounds through the loop, and
+/// keeps what falls into the region that was to be recorded.
+fn passes(start: i64, frames: i64, latency: i64, looped: Option<(i64, i64)>, region: (i64, i64)) -> Vec<Pass> {
+    let (mut at, mut done, total) = (start, 0, frames - latency);
+    let mut found = vec![];
+    while done < total {
+        let end = looped.filter(|l| at < l.1).map_or(i64::MAX, |l| l.1);
+        let len = (total - done).min(end - at);
+        let (from, to) = (at.max(region.0), (at + len).min(region.1));
+        if to > from {
+            found.push(Pass { start: from, offset: latency + done + from - at, len: to - from });
+        }
+        done += len;
+        at = looped.map_or(0, |l| l.0);
+    }
+    found
+}
+
 
 type LivePeaks = Arc<Mutex<Vec<[f32; 2]>>>;
 
@@ -115,20 +151,24 @@ pub struct Recording {
     info: TakeInfo,
     /// (track id, waveform so far)
     pub tracks: Vec<(u64, LivePeaks)>,
+    files: Vec<PathBuf>,
 }
 
 impl Recording {
-    /// Timeline position in seconds, once recording has really begun.
-    pub fn start(&self) -> Option<f64> {
-        let s = self.info.start.load(Relaxed);
-        (s != i64::MIN).then(|| s as f64 / self.info.rate as f64)
+    /// What is being recorded now, given the number of peaks so far.
+    pub fn now(&self, peaks: usize) -> Option<Pass> {
+        let i = &self.info;
+        let start = i.start.load(Relaxed);
+        if start == i64::MIN {
+            return None;
+        }
+        passes(start, (peaks * media::PEAK_SIZES[0]) as i64, i.latency as i64, i.looped, i.region).pop()
+    }
+    pub fn rate(&self) -> f64 {
+        self.info.rate as f64
     }
     pub fn seconds_per_peak(&self) -> f64 {
         media::PEAK_SIZES[0] as f64 / self.info.rate as f64
-    }
-    /// How much of the beginning is latency and will be cut.
-    pub fn latency(&self) -> f64 {
-        self.info.latency as f64 / self.info.rate as f64
     }
 }
 
@@ -146,13 +186,6 @@ impl Export {
     pub fn cancel(&self) {
         self.cancel.store(true, Relaxed);
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Depth {
-    Int16,
-    Int24,
-    Float32,
 }
 
 /// What a plugin chain belongs to.
@@ -201,6 +234,12 @@ pub struct Session {
     pub video: Option<VideoPlayer>,
     pub link: Option<AppLink>,
     pub export: Option<Export>,
+    recovery: Recovery,
+    /// What the recovery file holds, and when it was last looked at.
+    backed_up: Option<Project>,
+    backup_due: Instant,
+    /// Brought back after a crash and not saved since.
+    restored: bool,
     pub messages: Vec<String>,
     pub repaint: Arc<dyn Fn() + Send + Sync>,
 }
@@ -265,6 +304,10 @@ impl Session {
             video: None,
             link: None,
             export: None,
+            recovery: Recovery::new(),
+            backed_up: None,
+            backup_due: Instant::now() + BACKUP,
+            restored: false,
             messages: vec![],
             repaint,
         }
@@ -433,18 +476,40 @@ impl Session {
             };
             anyhow::ensure!(last < inputs, "{}", trf("Choose an input for track \"{}\" first.", &[&t.name]));
         }
-        let dir = self.recordings_dir();
-        std::fs::create_dir_all(&dir).with_context(|| trf("Cannot write {}", &[&dir.display()]))?;
         let rate = audio.rate;
+        let at = |t: f64| (t * rate as f64).round() as i64;
+        let p = &self.project;
+        let bar = 60.0 / p.bpm * p.beats_per_bar as f64;
+        let cursor = self.shared.pos.load(Relaxed);
+        let rolling = self.playing();
+        let valid = p.loop_end - p.loop_start > 0.05;
+        let mut region = (cursor, i64::MAX);
+        let mut from = cursor;
+        if p.punch && valid {
+            region = (at(p.loop_start), at(p.loop_end));
+            anyhow::ensure!(!rolling || p.looping || cursor < region.1, "{}", tr("The playhead is already past the part to record."));
+            if p.pre_roll > 0 || cursor >= region.0 {
+                from = region.0;
+            }
+        } else if rolling {
+            region.0 = 0;
+        }
+        from = (from - at(p.pre_roll as f64 * bar)).max(0);
+        let looped = (p.looping && valid).then(|| (at(p.loop_start), at(p.loop_end)));
+        let dir = self.recordings_dir();
+        std::fs::create_dir_all
+(&dir).with_context(|| trf("Cannot write {}", &[&dir.display()]))?;
         let info = TakeInfo {
             start: Arc::new(AtomicI64::new(i64::MIN)),
             overflow: Arc::default(),
             rate,
             latency: audio.latency().iter().sum::<usize>() + self.graph_latency,
             peak: 0.0,
+            region,
+            looped,
         };
         let stamp = timestamp();
-        let (mut sinks, mut writers, mut shown) = (vec![], vec![], vec![]);
+        let (mut sinks, mut writers, mut shown, mut files) = (vec![], vec![], vec![], vec![]);
         for t in armed {
             let path = free_path(&dir, &format!("{} {stamp}", file_safe(&t.name)));
             let channels = if t.input.is_stereo() { 2 } else { 1 };
@@ -460,6 +525,7 @@ impl Session {
             let peaks = LivePeaks::default();
             sinks.push(RecTrack { input: t.input, out });
             shown.push((t.id, peaks.clone()));
+            files.push(path.clone());
             let mut take = info.clone();
             if t.input == Input::App {
                 // The performer hears this sound and answers it, so it is the
@@ -470,23 +536,41 @@ impl Session {
         }
         let (tx, wake) = (self.done_tx.clone(), self.repaint.clone());
         std::thread::spawn(move || write_take(writers, tx, wake));
+        if !rolling && from != cursor {
+            self.seek(from as f64 / rate as f64);
+        }
         self.send(Cmd::Record(Box::new(RecTake {
             tracks: sinks,
             start: info.start.clone(),
             overflow: info.overflow.clone(),
+            region,
+            looped,
         })));
-        if !self.playing() {
-            let bar = 60.0 / self.project.bpm * self.project.beats_per_bar as f64;
+        if !rolling {
             let count_in = if self.project.count_in { (bar * rate as f64) as i64 } else { 0 };
             self.send(Cmd::Play { count_in });
         }
-        self.recording = Some(Recording { info, tracks: shown });
+        self.recording = Some(Recording { info, tracks: shown, files });
         Ok(())
     }
 
-    fn finish_take(&mut self, track: u64, path: PathBuf, result: Result<u64>, take: TakeInfo) {
+    /// Ends a recording once its part is complete. The music plays on.
+    fn punch_out(&mut self) {
+        let Some(rec) = &self.recording else { return };
+        let i = &rec.info;
+        if i.looped.is_none() && i.region.1 != i64::MAX {
+            // The last notes are still on their way through the device.
+            let end = i.region.1 + i.latency as i64 + i.rate as i64 / 20;
+            if self.shared.pos.load(Relaxed) > end {
+                self.toggle_record();
+            }
+        }
+    }
+
+    fn finish_take(&mut self,
+ track: u64, path: PathBuf, result: Result<u64>, take: TakeInfo) {
         let frames = match result {
-            Ok(f) => f as i64 - take.latency as i64,
+            Ok(f) => f as i64,
             Err(e) => {
                 self.messages.push(format!("{}: {e:#}", tr("Recording failed")));
                 return;
@@ -495,11 +579,12 @@ impl Session {
         if take.overflow.load(Relaxed) {
             self.messages.push(tr("The disk was too slow and part of the recording was lost.").into());
         }
-        // Stopped during the count-in, or before any sound could arrive.
-        if frames <= 0 {
+        let found = passes(take.start.load(Relaxed), frames, take.latency as i64, take.looped, take.region);
+        // Stopped during the count-in, before the part to record, or before any sound could arrive.
+        let Some(longest) = found.iter().map(|p| p.len).max() else {
             let _ = std::fs::remove_file(&path);
             return;
-        }
+        };
         // Too quiet to be heard next to other tracks, and too quiet for many effects.
         let trim = self.project.track_mut(track).map_or(0.0, |t| t.gain_db);
         let peak = gain_to_db(take.peak) + trim;
@@ -511,24 +596,42 @@ impl Session {
             });
         }
         let rate = take.rate as f64;
-        let start = take.start.load(Relaxed) as f64 / rate;
-        let len = frames as f64 / rate;
-        self.project.erase_range(track, start, start + len);
-        let id = self.project.new_id();
-        if let Some(t) = self.project.track_mut(track) {
-            t.clips.push(Clip {
-                id,
-                name: t.name.clone(),
-                source: path,
-                start,
-                offset: take.latency as f64 / rate,
-                len,
+        let rounds: Vec<Pass> = found.into_iter().filter(|p| p.len == longest || p.len as f64 > rate * 0.3).collect();
+        // The last one that was sung to the end is played. The others can be chosen from.
+        let best = rounds.iter().rposition(|p| p.len * 2 >= longest).unwrap_or(0);
+        let mut next = self.project.next_id;
+        let Some(t) = self.project.track_mut(track) else { return };
+        let mut id = || {
+            next += 1;
+            next
+        };
+        let (from, to) = (rounds[best].start as f64 / rate, (rounds[best].start + rounds[best].len) as f64 / rate);
+        // What is about to be replaced stays available, wherever it came from.
+        for c in t.clips.iter().filter(|c| c.start < to && c.end() > from) {
+            if !t.takes.iter().any(|k| k.source == c.source) {
+                t.takes.push(Clip { id: id(), fade_in: 0.0, fade_out: 0.0, muted: false, ..c.clone() });
+            }
+        }
+        let first = t.takes.len();
+        for p in &rounds {
+            let name = trf("Take {}", &[&(t.takes.len() + 1)]);
+            t.takes.push(Clip {
+                id: id(),
+                name,
+                source: path.clone(),
+                start: p.start as f64 / rate,
+                offset: p.offset as f64 / rate,
+                len: p.len as f64 / rate,
                 fade_in: 0.0,
                 fade_out: 0.0,
                 gain_db: 0.0,
                 muted: false,
             });
         }
+        t.show_takes |= rounds.len() > 1;
+        let chosen = t.takes[first + best].clone();
+        self.project.next_id = next;
+        self.project.use_take(track, &chosen, from, to);
     }
 
     // ---- Import ----
@@ -765,6 +868,10 @@ impl Session {
         let bus_index = |id: u64| bus_ids.iter().position(|b| *b == id);
         let mut tracks = vec![];
         for t in project.tracks.iter().filter(|t| t.kind == Kind::Audio) {
+            // Their waveforms are drawn, though they are not played.
+            for c in t.takes.iter().filter(|_| t.show_takes && !export) {
+                self.source(&c.source);
+            }
             let mut clips = vec![];
             for c in t.clips.iter().filter(|c| !c.muted) {
                 if let Source::Ready(s) = self.source(&c.source) {
@@ -785,6 +892,7 @@ impl Session {
             let silent = t.mute || track_solo && !t.solo;
             tracks.push(GTrack {
                 clips,
+                armed: t.armed,
                 input: t.input,
                 monitor: t.monitor && !export,
                 trim: db_to_gain(t.gain_db),
@@ -818,7 +926,9 @@ impl Session {
 
     // ---- Export ----
 
-    pub fn start_export(&mut self, path: PathBuf, depth: Depth) {
+    /// Writes the mix, or each track to a file of its own next to `path`.
+    pub fn start_export(&mut self, path: PathBuf, options: ExportOptions) {
+
         self.stop();
         let has_plugins = self.project.slots().next().is_some();
         // Leave room for reverb and delay tails.
@@ -841,23 +951,59 @@ impl Session {
                 let _ = v.activate(rate as f64, true);
             }
         }
-        let graph = self.build_graph_at(rate);
+        let mut jobs = vec![];
+        if options.stems {
+            for (i, (graph, name)) in self.stem_graphs().into_iter().enumerate() {
+                let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+                let name = format!("{stem} - {:02} {}.{}", i + 1, file_safe(&name), options.format.extension());
+                jobs.push((graph, path.with_file_name(name)));
+            }
+        } else {
+            jobs.push((self.build_graph(true), path.clone()));
+        }
         let progress = Arc::new(AtomicU64::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, result) = unbounded();
-        let (p, c, file, wake) = (progress.clone(), cancel.clone(), path.clone(), self.repaint.clone());
+        let (p, c, wake) = (progress.clone(), cancel.clone(), self.repaint.clone());
         std::thread::spawn(move || {
-            let r = render(graph, rate, total, &file, depth, &p, &c);
-            if r.is_err() || c.load(Relaxed) {
-                let _ = std::fs::remove_file(&file);
+            let count = jobs.len();
+            let mut loudest = Ok(0f32);
+            for (i, (graph, file)) in jobs.into_iter().enumerate() {
+                let share = |part: f64| p.store(((i as f64 + part) / count as f64).to_bits(), Relaxed);
+                let r = export_file(graph, rate, total, &file, &options, &share, &c);
+                if r.is_err() || c.load(Relaxed) {
+                    let _ = std::fs::remove_file(&file);
+                }
+                loudest = r.and_then(|r| loudest.map(|l| r.max(l)));
+                if loudest.is_err() || c.load(Relaxed) {
+                    break;
+                }
             }
-            let _ = tx.send(r);
+            let _ = tx.send(loudest);
             wake();
         });
+        let path = if options.stems { path.parent().unwrap_or(&path).to_path_buf() } else { path };
         self.export = Some(Export { progress, cancel, result, path });
+
     }
 
-    /// Builds the export graph while no device is open.
+    /// For every audio track, a graph with only its sound in it: with its own
+    /// effects and sends, but without those of the master.
+    fn stem_graphs(&mut self) -> Vec<(Graph, String)> {
+        let tracks: Vec<(usize, String)> =
+            self.project.tracks.iter().filter(|t| t.kind == Kind::Audio).enumerate().filter(|(_, t)| !t.mute && !t.clips.is_empty()).map(|(i, t)| (i, t.name.clone())).collect();
+        let mut graphs = vec![];
+        for (i, name) in tracks {
+            let mut g = self.build_graph(true);
+            for (_, t) in g.tracks.iter_mut().enumerate().filter(|(n, _)| *n != i) {
+                (t.out, t.sends, t.clips) = (Out::Nowhere, vec![], vec![]);
+            }
+            (g.master_fx, g.master_gain) = (vec![], 1.0);
+            graphs.push((g, name));
+        }
+        graphs
+    }
+
     /// Peak of the mix with the same sound on every track.
     #[cfg(test)]
     pub fn mix_peak(&mut self, sound: Vec<f32>) -> f32 {
@@ -872,28 +1018,10 @@ impl Session {
             }
         }
         let path = std::env::temp_dir().join(format!("taperoom-mix-{}.wav", std::process::id()));
-        let graph = self.build_graph_at(48000);
-        let peak = render(graph, 48000, (len * 48000.0) as i64, &path, Depth::Float32, &AtomicU64::new(0), &AtomicBool::new(false)).unwrap();
+        let graph = self.build_graph(true);
+        let peak = render(graph, 48000, (len * 48000.0) as i64, &path, &|_| (), &AtomicBool::new(false)).unwrap();
         std::fs::remove_file(&path).unwrap();
         peak
-    }
-
-    fn build_graph_at(&mut self, rate: u32) -> Graph {
-        let mut g = self.build_graph(true);
-        let factor = rate as f64 / self.rate() as f64;
-        if factor != 1.0 {
-            let at = |t: f64| (t * rate as f64).round() as i64;
-            for (t, model) in g.tracks.iter_mut().zip(self.project.tracks.iter().filter(|t| t.kind == Kind::Audio)) {
-                for (c, m) in t.clips.iter_mut().zip(model.clips.iter().filter(|c| !c.muted && matches!(self.sources.get(&c.source), Some(Source::Ready(_))))) {
-                    c.start = at(m.start);
-                    c.len = at(m.end()) - c.start;
-                    c.shift = at(m.offset - m.start);
-                    c.fade_in = at(m.fade_in);
-                    c.fade_out = at(m.fade_out);
-                }
-            }
-        }
-        g
     }
 
     fn poll_export(&mut self) {
@@ -956,19 +1084,28 @@ impl Session {
     }
 
     pub fn unsaved(&self) -> bool {
-        self.project != self.saved || self.recording.is_some() || vst3_host::EDITED.load(Relaxed)
+        self.project != self.saved || self.restored || self.recording.is_some() || vst3_host::EDITED.load(Relaxed)
     }
 
-    pub fn save(&mut self, path: PathBuf) -> bool {
-        let mut copy = self.project.clone();
-        for slot in copy.slots_mut() {
+    /// Puts the present settings of the plugins into a copy of the project.
+    fn collect_states(&self, project: &mut Project) {
+        for slot in project.slots_mut() {
             if let Some(Plugin { live: Ok(v), .. }) = self.plugins.get(&slot.uid) {
                 (slot.component_state, slot.controller_state) = v.state();
             }
         }
+    }
+
+    pub fn save(&mut self, path: PathBuf) -> bool {
+
+        let mut copy = self.project.clone();
+        self.collect_states(&mut copy);
         match copy.save(&path) {
             Ok(()) => {
                 self.saved = self.project.clone();
+                self.restored = false;
+                self.recovery.clear();
+                self.backed_up = None;
                 self.remember(&path);
                 self.path = Some(path);
                 vst3_host::EDITED.store(false, Relaxed);
@@ -1020,6 +1157,9 @@ impl Session {
         }
         self.undo.clear();
         self.redo.clear();
+        self.recovery.clear();
+        self.backed_up = None;
+        self.restored = false;
         self.committed = project.clone();
         self.saved = project.clone();
         self.project = project;
@@ -1029,10 +1169,61 @@ impl Session {
         self.seek(0.0);
     }
 
+    // ---- Recovery ----
+
+    /// Copies unsaved work to the recovery file from time to time.
+    fn back_up(&mut self) {
+        if Instant::now() < self.backup_due {
+            return;
+        }
+        self.backup_due = Instant::now() + BACKUP;
+        if !self.unsaved() {
+            if self.backed_up.take().is_some() {
+                self.recovery.clear();
+            }
+        } else if self.backed_up.as_ref() != Some(&self.project) || self.recording.is_some() || vst3_host::EDITED.load(Relaxed) {
+            self.write_backup();
+        }
+    }
+
+    fn write_backup(&mut self) -> std::thread::JoinHandle<()> {
+        let mut project = self.project.clone();
+        // Asking a plugin for its state can take a moment, which a singer would hear.
+        if !self.playing() {
+            self.collect_states(&mut project);
+        }
+        let mut takes = vec![];
+        if let Some(rec) = &self.recording {
+            let i = &rec.info;
+            let start = i.start.load(Relaxed);
+            for ((track, _), path) in rec.tracks.iter().zip(&rec.files).filter(|_| start != i64::MIN) {
+                takes.push(Unfinished { track: *track, path: path.clone(), rate: i.rate, start, latency: i.latency, region: i.region, looped: i.looped });
+            }
+        }
+        self.backed_up = Some(self.project.clone());
+        self.recovery.write(recovery::Copy { path: self.path.clone(), project, takes })
+    }
+
+    /// Opens work that was left behind, with what had been recorded until then.
+    pub fn restore(&mut self, left: &Leftover) {
+        let recovery::Copy { path, project, takes } = left.copy.clone();
+        self.replace_project(project, path);
+        for t in takes {
+            let Ok(frames) = hound::WavReader::open(&t.path).map(|r| r.duration() as u64) else { continue };
+            let info = TakeInfo { start: Arc::new(AtomicI64::new(t.start)), overflow: Arc::default(), rate: t.rate, latency: t.latency, peak: 1.0, region: t.region, looped: t.looped };
+            self.finish_take(t.track, t.path, Ok(frames), info);
+        }
+        self.restored = true;
+        // The new copy has to be there before the old one goes.
+        let _ = self.write_backup().join();
+        left.remove();
+    }
+
     /// Releases the device and ends the process. Plugins get no chance to run
     /// their exit code, which is where several of them crash.
     pub fn shut_down(&mut self) -> ! {
         self.save_config();
+        self.recovery.clear();
         self.audio = None;
         for p in self.plugins.values_mut() {
             p.window = None;
@@ -1051,6 +1242,8 @@ impl Session {
 
     pub fn update(&mut self) {
         self.poll_export();
+        self.back_up();
+        self.punch_out();
         while let Ok(done) = self.done.try_recv() {
             match done {
                 Done::Audio(path, rate, result) if rate == self.rate() || self.export.is_some() => {
@@ -1199,59 +1392,74 @@ fn write_take(mut writers: Vec<TrackWriter>, tx: Sender<Done>, wake: Arc<dyn Fn(
     wake();
 }
 
-/// Renders the graph to a file as fast as possible. Returns the highest peak.
-fn render(
-    graph: Graph,
-    rate: u32,
-    total: i64,
-    path: &Path,
-    depth: Depth,
-    progress: &AtomicU64,
-    cancel: &AtomicBool,
-) -> Result<f32> {
-    let (bits, format) = match depth {
-        Depth::Int16 => (16, hound::SampleFormat::Int),
-        Depth::Int24 => (24, hound::SampleFormat::Int),
-        Depth::Float32 => (32, hound::SampleFormat::Float),
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ExportOptions {
+    pub format: Format,
+    /// Every track in a file of its own.
+    pub stems: bool,
+}
+
+/// Renders the graph and writes it in the wanted format. Returns the peak.
+fn export_file(graph: Graph, rate: u32, total: i64, path: &Path, options: &ExportOptions, progress: &dyn Fn(f64), cancel: &AtomicBool) -> Result<f32> {
+    let mix = path.with_extension("mix.tmp");
+    let write = || -> Result<f32> {
+        let peak = render(graph, rate, total, &mix, &|p| progress(p * 0.8), cancel)?;
+        let mut done = 0;
+        encode::convert(&mix, path, options.format, |_| {
+            done += 1;
+            if done % 65536 == 0 {
+                progress(0.8 + 0.2 * done as f64 / total as f64);
+            }
+            !cancel.load(Relaxed)
+        })?;
+        Ok(peak)
     };
-    let spec = hound::WavSpec { channels: 2, sample_rate: rate, bits_per_sample: bits, sample_format: format };
+    let result = write();
+    let _ = std::fs::remove_file(&mix);
+    result
+}
+
+/// Renders the graph to a 32-bit float WAV file as fast as possible. Returns
+/// the highest peak.
+fn render(graph: Graph, rate: u32, total: i64, path: &Path, progress: &dyn Fn(f64), cancel: &AtomicBool) -> Result<f32> {
+    let spec = hound::WavSpec { channels: 2, sample_rate: rate, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
     let mut file = hound::WavWriter::create(path, spec).with_context(|| trf("Cannot write {}", &[&path.display()]))?;
     // Plugin latency would shift the whole mix, so that much is discarded.
     let mut skip = graph.latency();
     let (mut processor, engine) = Processor::new(rate as f64, Arc::default());
     let (mut l, mut r) = (vec![0.0; MAX_BLOCK], vec![0.0; MAX_BLOCK]);
     let _ = engine.cmd.send(Cmd::Graph(Box::new(graph)));
-    // A stopped block first, so faders are in place when the music starts.
-    processor.process(&[], MAX_BLOCK, &mut l, &mut r);
+    // A second of silence first: faders are in place when the music starts, and
+    // plugins that rendered another track before have faded away.
+    for _ in 0..rate as usize / MAX_BLOCK {
+        processor.process(&[], MAX_BLOCK, &mut l, &mut r);
+    }
     let _ = engine.cmd.send(Cmd::Play { count_in: 0 });
-    let scale = (1i64 << (bits - 1)) as f64 - 1.0;
     let (mut written, mut peak) = (0, 0f32);
     while written < total && !cancel.load(Relaxed) {
         processor.process(&[], MAX_BLOCK, &mut l, &mut r);
         for (l, r) in l.iter().zip(&r).skip(skip).take((total - written) as usize) {
             for s in [*l, *r] {
                 peak = peak.max(s.abs());
-                match depth {
-                    Depth::Float32 => file.write_sample(s)?,
-                    _ => file.write_sample((s.clamp(-1.0, 1.0) as f64 * scale).round() as i32)?,
-                }
+                file.write_sample(s)?;
             }
             written += 1;
         }
         skip = skip.saturating_sub(MAX_BLOCK);
-        progress.store((written as f64 / total as f64).to_bits(), Relaxed);
+        progress(written as f64 / total as f64);
     }
     file.finalize()?;
     Ok(peak)
 }
 
-fn timestamp() -> String {
+fn timestamp
+() -> String {
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
     format!("{:04}-{:02}-{:02} {:02}.{:02}.{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
 }
 
 fn file_safe(name: &str) -> String {
-    let s: String = name.chars().map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c }).take(80).collect();
+    let s: String = name.chars().map(|c| if c.is_control() || r#"<>:"/|?*"#.contains(c) { '_' } else { c }).take(80).collect();
     let s = s.trim().trim_end_matches('.');
     if s.is_empty() { "Track".into() } else { s.into() }
 }
@@ -1271,7 +1479,7 @@ mod tests {
         let data: Vec<f32> = (0..5000).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
         let path = std::env::temp_dir().join(format!("taperoom-export-{}.wav", std::process::id()));
         let g = graph(vec![track(source(vec![data.clone()]), 100)]);
-        let peak = render(g, 48000, 6000, &path, Depth::Float32, &AtomicU64::new(0), &AtomicBool::new(false)).unwrap();
+        let peak = render(g, 48000, 6000, &path, &|_| (), &AtomicBool::new(false)).unwrap();
         let a = media::load_audio(&path, 48000).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert!((peak - 0.5).abs() < 0.01);
@@ -1289,7 +1497,7 @@ mod tests {
         let path = dir.join("a.wav");
         let spec = hound::WavSpec { channels: 1, sample_rate: 48000, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
         let (mut out, input) = rtrb::RingBuffer::new(48000);
-        let take = TakeInfo { start: Arc::default(), overflow: Arc::default(), rate: 48000, latency: 0, peak: 0.0 };
+        let take = TakeInfo { start: Arc::default(), overflow: Arc::default(), rate: 48000, latency: 0, peak: 0.0, region: (0, i64::MAX), looped: None };
         let w = TrackWriter { track: 7, take, path: path.clone(), file: Some(hound::WavWriter::create(&path, spec).unwrap()), input, channels: 1, peaks: LivePeaks::default(), pending: vec![], frames: 0, error: None };
         let peaks = w.peaks.clone();
         let (tx, rx) = unbounded();
@@ -1311,5 +1519,92 @@ mod tests {
     fn file_names_are_safe() {
         assert_eq!(file_safe("Giọng: chính/phụ?"), "Giọng_ chính_phụ_");
         assert_eq!(file_safe(" .. "), "Track");
+    }
+
+    #[test]
+    fn recordings_are_cut_into_rounds() {
+        let all = (0, i64::MAX);
+        let p = |start, offset, len| Pass { start, offset, len };
+        assert_eq!(passes(100, 1000, 40, None, all), [p(100, 40, 960)]);
+        assert_eq!(passes(100, 30, 40, None, all), []);
+        // Lead-in before the part, sound after it.
+        assert_eq!(passes(100, 1000, 40, None, (300, 500)), [p(300, 240, 200)]);
+        assert_eq!(passes(100, 140, 40, None, (300, 500)), []);
+        // Three rounds, the last one unfinished.
+        let round = Some((200, 500));
+        assert_eq!(passes(100, 940, 40, round, (200, 500)), [p(200, 140, 300), p(200, 440, 300), p(200, 740, 200)]);
+        // Started behind the loop, which is then never reached.
+        assert_eq!(passes(600, 1000, 0, round, all), [p(600, 0, 1000)]);
+    }
+
+    #[test]
+    fn work_survives_a_crash_even_while_recording() {
+        let dir = std::env::temp_dir().join(format!("taperoom-crash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("voice.wav");
+        let spec = hound::WavSpec { channels: 1, sample_rate: 48000, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+        let mut w = hound::WavWriter::create(&file, spec).unwrap();
+        (0..96000).for_each(|_| w.write_sample(0.5f32).unwrap());
+        w.finalize().unwrap();
+
+        let mut s = Session::new(std::ptr::null_mut(), Arc::new(|| {}));
+        s.project.bpm = 77.0;
+        let track = s.project.tracks[0].id;
+        let start = Arc::new(AtomicI64::new(48000));
+        let info = TakeInfo { start, overflow: Arc::default(), rate: 48000, latency: 480, peak: 0.0, region: (0, i64::MAX), looped: None };
+        s.recording = Some(Recording { info, tracks: vec![(track, LivePeaks::default())], files: vec![file.clone()] });
+        s.write_backup().join().unwrap();
+        // The program is gone, and with it the hold on its file.
+        s.recovery = Recovery::new();
+
+        let left = recovery::leftovers().into_iter().find(|l| l.copy.project.bpm == 77.0).unwrap();
+        let mut s = Session::new(std::ptr::null_mut(), Arc::new(|| {}));
+        s.restore(&left);
+        assert!(s.unsaved() && !left.file.exists());
+        let clip = &s.project.tracks[0].clips[0];
+        assert_eq!((clip.source.clone(), clip.start), (file, 1.0));
+        assert!((clip.len - 1.99).abs() < 1e-6 && (clip.offset - 0.01).abs() < 1e-6);
+        s.recovery.clear();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_second_take_keeps_the_first() {
+        let mut s = Session::new(std::ptr::null_mut(), Arc::new(|| {}));
+        let track = s.project.tracks[0].id;
+        let mut record = |name: &str, start: i64, frames: u64, looped| {
+            let info = TakeInfo { start: Arc::new(AtomicI64::new(start)), overflow: Arc::default(), rate: 1000, latency: 0, peak: 1.0, region: (0, i64::MAX), looped };
+            s.finish_take(track, name.into(), Ok(frames), info);
+            s.project.tracks[0].clone()
+        };
+        let t = record("a", 0, 4000, None);
+        assert_eq!((t.takes.len(), t.clips.len(), t.show_takes), (1, 1, false));
+        // Goes round twice and is stopped soon after: the second round plays.
+        let t = record("b", 1000, 4100, Some((1000, 3000)));
+        assert_eq!((t.takes.len(), t.show_takes), (3, true));
+        let playing: Vec<_> = t.clips.iter().map(|c| c.source.to_str().unwrap()).collect();
+        assert_eq!(playing.iter().filter(|s| **s == "b").count(), 1);
+        let b = t.clips.iter().find(|c| c.source.to_str() == Some("b")).unwrap();
+        assert!((b.offset - b.start - 1.0).abs() < 1e-6, "{b:?}");
+    }
+
+    #[test]
+    fn stems_hold_one_track_each() {
+        let mut s = Session::new(std::ptr::null_mut(), Arc::new(|| {}));
+        s.project.add_track();
+        s.mix_peak(vec![0.25; 4800]);
+        s.project.tracks[1].volume_db = -20.0;
+        s.project.master_db = -40.0;
+        let options = ExportOptions { format: Format::Flac(Depth::Int24), stems: true };
+        let dir = std::env::temp_dir().join(format!("taperoom-stems-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for ((g, name), level) in s.stem_graphs().into_iter().zip([0.25, 0.025]) {
+            let path = dir.join(format!("{name}.flac"));
+            let peak = export_file(g, 48000, 4800, &path, &options, &|_| (), &AtomicBool::new(false)).unwrap();
+            assert!((peak - level).abs() < 0.001, "{name}: {peak}");
+            assert!(media::load_audio(&path, 48000).unwrap().duration() > 0.09);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

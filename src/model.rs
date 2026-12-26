@@ -155,6 +155,11 @@ pub struct Track {
     pub input: Input,
     pub clips: Vec<Clip>,
     pub plugins: Vec<PluginSlot>,
+    /// Everything ever recorded here, to choose the best parts from. `clips` is what plays.
+    #[serde(default)]
+    pub takes: Vec<Clip>,
+    #[serde(default)]
+    pub show_takes: bool,
     #[serde(default)]
     pub kind: Kind,
     #[serde(default)]
@@ -187,6 +192,12 @@ pub struct Project {
     pub looping: bool,
     pub loop_start: f64,
     pub loop_end: f64,
+    /// Recording keeps only what falls between the ends of the loop.
+    #[serde(default)]
+    pub punch: bool,
+    /// Bars played before a recording begins.
+    #[serde(default)]
+    pub pre_roll: u32,
     #[serde(default)]
     pub markers: Vec<Marker>,
     pub next_id: u64,
@@ -207,6 +218,8 @@ impl Default for Project {
             looping: false,
             loop_start: 0.0,
             loop_end: 8.0,
+            punch: false,
+            pre_roll: 0,
             markers: vec![],
             next_id: 1,
         };
@@ -238,6 +251,8 @@ impl Project {
             input: Input::Mono(0),
             clips: vec![],
             plugins: vec![],
+            takes: vec![],
+            show_takes: false,
             kind: Kind::Audio,
             sends: vec![],
             output: None,
@@ -273,7 +288,7 @@ impl Project {
         let mut copy = self.tracks[i].clone();
         copy.id = self.new_id();
         copy.armed = false;
-        copy.clips.iter_mut().for_each(|c| c.id = self.new_id());
+        copy.clips.iter_mut().chain(&mut copy.takes).for_each(|c| c.id = self.new_id());
         copy.plugins.iter_mut().for_each(|p| p.uid = self.new_id());
         let id = copy.id;
         self.tracks.insert(i + 1, copy);
@@ -331,7 +346,35 @@ impl Project {
         self.next_id = next;
     }
 
-    pub fn save(&self, path: &Path) -> Result<()> {
+    /// Puts part of a take into what the track plays. Joins get a short
+    /// crossfade so that they cannot be heard.
+    pub fn use_take(&mut self, track_id: u64, take: &Clip, from: f64, to: f64) {
+        let (mut from, mut to) = (from.max(take.start), to.min(take.end()));
+        if to - from < 2.0 * JOIN {
+            return;
+        }
+        self.erase_range(track_id, from, to);
+        let id = self.new_id();
+        let Some(track) = self.track_mut(track_id) else { return };
+        track.clips.retain(|c| c.len > 2.0 * JOIN);
+        let (mut fade_in, mut fade_out) = (0.0, 0.0);
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        if let Some(left) = track.clips.iter_mut().find(|c| near(c.end(), from)) {
+            left.fade_out = left.fade_out.max(JOIN);
+            fade_in = JOIN.min(from - take.start);
+            from -= fade_in;
+        }
+        if let Some(right) = track.clips.iter_mut().find(|c| near(c.start, to)) {
+            right.fade_in = right.fade_in.max(JOIN);
+            fade_out = JOIN.min(take.end() - to);
+            to += fade_out;
+        }
+        let name = track.name.clone();
+        track.clips.push(Clip { id, name, start: from, offset: take.offset + from - take.start, len: to - from, fade_in, fade_out, ..take.clone() });
+    }
+
+    pub fn save(&self, path: &Path)
+ -> Result<()> {
         let mut copy = self.clone();
         let dir = path.parent().unwrap_or(Path::new(""));
         copy.map_paths(|p| p.strip_prefix(dir).map(Path::to_path_buf).unwrap_or(p.to_path_buf()));
@@ -353,7 +396,7 @@ impl Project {
 
     /// Applies to media only; plugin paths belong to the machine.
     fn map_paths(&mut self, f: impl Fn(&Path) -> PathBuf) {
-        for clip in self.tracks.iter_mut().flat_map(|t| &mut t.clips) {
+        for clip in self.tracks.iter_mut().flat_map(|t| t.clips.iter_mut().chain(&mut t.takes)) {
             clip.source = f(&clip.source);
         }
         if let Some(v) = &mut self.video {
@@ -361,6 +404,9 @@ impl Project {
         }
     }
 }
+
+/// Length of the crossfade where two takes meet, in seconds.
+pub const JOIN: f64 = 0.005;
 
 pub fn db_to_gain(db: f32) -> f32 {
     if db <= MIN_DB { 0.0 } else { 10f32.powf(db / 20.0) }
@@ -459,5 +505,25 @@ mod tests {
     fn hex_round_trip() {
         assert_eq!(from_hex(&to_hex(&[0, 255, 16])).unwrap(), [0, 255, 16]);
         assert!(from_hex("abc").is_none());
+    }
+
+    #[test]
+    fn a_take_is_joined_into_the_track() {
+        let mut p = Project::default();
+        let id = p.tracks[0].id;
+        p.tracks[0].clips = vec![clip(0.0, 10.0)];
+        let take = Clip { source: "b.wav".into(), offset: 0.5, ..clip(2.0, 6.0) };
+        p.use_take(id, &take, 3.0, 5.0);
+        let mut c = p.tracks[0].clips.clone();
+        c.sort_by(|a, b| a.start.total_cmp(&b.start));
+        assert_eq!(c.len(), 3);
+        assert_eq!((c[0].end(), c[0].fade_out), (3.0, JOIN));
+        assert_eq!((c[2].start, c[2].fade_in), (5.0, JOIN));
+        // It reaches a little over its neighbours, and its sound stays in time.
+        assert!((c[1].start - 2.995).abs() < 1e-9 && (c[1].end() - 5.005).abs() < 1e-9);
+        assert!((c[1].start - c[1].offset - 1.5).abs() < 1e-9);
+        // Beyond the take there is nothing to use.
+        p.use_take(id, &take, 9.0, 12.0);
+        assert_eq!(p.tracks[0].clips.len(), 3);
     }
 }

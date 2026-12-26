@@ -34,7 +34,7 @@ fn glyph(t: Template) -> &'static str {
     }
 }
 
-fn age_text(age: Duration) -> String {
+pub fn age_text(age: Duration) -> String {
     let minutes = age.as_secs() / 60;
     match minutes {
         0 => tr("Just now").into(),

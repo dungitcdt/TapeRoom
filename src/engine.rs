@@ -112,6 +112,8 @@ impl GBus {
 
 pub struct GTrack {
     pub clips: Vec<GClip>,
+    /// Its clips are silent where a recording replaces them.
+    pub armed: bool,
     pub input: Input,
     pub monitor: bool,
     /// Gain in front of the effects, for clips and live input alike.
@@ -123,6 +125,13 @@ pub struct GTrack {
     pub out: Out,
     /// (bus index, gain), after the fader. At most `MAX_SENDS`.
     pub sends: Vec<(usize, f32)>,
+}
+
+impl GTrack {
+    /// An empty track.
+    pub fn new(input: Input, state: Arc<StripState>) -> Self {
+        GTrack { clips: vec![], armed: false, input, monitor: false, trim: 1.0, gain: 1.0, pan: 0.0, fx: vec![], state, out: Out::Master, sends: vec![] }
+    }
 }
 
 pub struct Graph {
@@ -140,6 +149,23 @@ pub struct Graph {
 }
 
 impl Graph {
+    /// Just these tracks, with nothing on the master.
+    #[cfg(any(test, debug_assertions))]
+    pub fn of(tracks: Vec<GTrack>) -> Self {
+        Graph {
+            tracks,
+            buses: vec![],
+            dry: StripState::new(),
+            master_fx: vec![],
+            master_gain: 1.0,
+            master: StripState::new(),
+            metronome: false,
+            bpm: 120.0,
+            beats_per_bar: 4,
+            loop_range: None,
+        }
+    }
+
     fn track_latency(&self) -> usize {
         self.tracks.iter().map(|t| fx_latency(&t.fx)).max().unwrap_or(0).min(MAX_DELAY - 1)
     }
@@ -211,6 +237,10 @@ pub struct RecTake {
     pub tracks: Vec<RecTrack>,
     pub start: Arc<AtomicI64>,
     pub overflow: Arc<AtomicBool>,
+    /// The part of the timeline that is being replaced.
+    pub region: (i64, i64),
+    /// Goes round here, making a new take each time.
+    pub looped: Option<(i64, i64)>,
 }
 
 pub enum Cmd {
@@ -333,7 +363,10 @@ impl Processor {
         let mut done = 0;
         while done < frames {
             let mut n = MAX_BLOCK.min(frames - done);
-            let loop_range = self.graph.as_ref().and_then(|g| g.loop_range).filter(|_| self.take.is_none());
+            let loop_range = match &self.take {
+                Some(t) => t.looped,
+                None => self.graph.as_ref().and_then(|g| g.loop_range),
+            };
             if self.count_in > 0 {
                 n = n.min(self.count_in as usize);
             } else if let (true, Some((_, end))) = (self.playing, loop_range)
@@ -400,6 +433,12 @@ impl Processor {
             if rolling {
                 for clip in &track.clips {
                     mix_clip(clip, self.pos, l, r);
+                }
+                if let Some(take) = self.take.as_ref().filter(|_| track.armed) {
+                    let at = |t: i64| t.saturating_sub(self.pos).clamp(0, n as i64) as usize;
+                    let replaced = at(take.region.0)..at(take.region.1);
+                    l[replaced.clone()].fill(0.0);
+                    r[replaced].fill(0.0);
                 }
             }
             if track.monitor {
@@ -630,33 +669,11 @@ pub mod tests {
 
     pub fn track(source: Arc<AudioSource>, start: i64) -> GTrack {
         let len = source.channels[0].len() as i64;
-        GTrack {
-            clips: vec![GClip { source, start, len, shift: -start, fade_in: 0, fade_out: 0, gain: 1.0 }],
-            input: Input::None,
-            monitor: false,
-            trim: 1.0,
-            gain: 1.0,
-            pan: 0.0,
-            fx: vec![],
-            state: StripState::new(),
-            out: Out::Master,
-            sends: vec![],
-        }
+        GTrack { clips: vec![GClip { source, start, len, shift: -start, fade_in: 0, fade_out: 0, gain: 1.0 }], ..GTrack::new(Input::None, StripState::new()) }
     }
 
     pub fn graph(tracks: Vec<GTrack>) -> Graph {
-        Graph {
-            tracks,
-            buses: vec![],
-            dry: StripState::new(),
-            master_fx: vec![],
-            master_gain: 1.0,
-            master: StripState::new(),
-            metronome: false,
-            bpm: 120.0,
-            beats_per_bar: 4,
-            loop_range: None,
-        }
+        Graph::of(tracks)
     }
 
     fn engine(g: Graph) -> (Processor, EngineHandle) {
@@ -801,6 +818,8 @@ pub mod tests {
                 tracks: vec![RecTrack { input: Input::Stereo(1), out }],
                 start: start.clone(),
                 overflow: Arc::default(),
+                region: (0, i64::MAX),
+                looped: None,
             })))
             .unwrap();
         h.cmd.send(Cmd::Play { count_in: 500 }).unwrap();
@@ -854,5 +873,30 @@ pub mod tests {
         let (mut p, _h) = engine(g);
         let (l, _) = run(&mut p, &[], 100);
         assert!(l.iter().all(|s| *s == 0.0));
+    }
+
+    #[test]
+    fn recording_replaces_only_its_part_and_goes_round() {
+        let mut t = track(source(vec![vec![0.5; 5000]]), 0);
+        t.armed = true;
+        let (mut p, h) = engine(graph(vec![t]));
+        let (out, mut input) = rtrb::RingBuffer::new(20000);
+        let take = RecTake {
+            tracks: vec![RecTrack { input: Input::Mono(0), out }],
+            start: Arc::new(AtomicI64::new(i64::MIN)),
+            overflow: Arc::default(),
+            region: (1000, 2000),
+            looped: Some((1000, 2500)),
+        };
+        h.cmd.send(Cmd::Record(Box::new(take))).unwrap();
+        h.cmd.send(Cmd::Play { count_in: 0 }).unwrap();
+        let (l, _) = run(&mut p, &[ramp(6000)], 6000);
+        for (i, s) in l.iter().enumerate() {
+            let at = if i < 2500 { i } else { 1000 + (i - 2500) % 1500 };
+            assert_eq!(*s == 0.0, (1000..2000).contains(&at), "sample {i}");
+        }
+        // The file has everything, one round after the other.
+        assert_eq!(input.slots(), 6000);
+        assert_eq!(input.pop(), Ok(1.0 / 10000.0));
     }
 }

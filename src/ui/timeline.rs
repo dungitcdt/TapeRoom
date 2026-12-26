@@ -45,7 +45,11 @@ struct Row {
     track: u64,
     top: f32,
     bottom: f32,
+    /// Below the takes, if they are shown.
+    end: f32,
 }
+
+const TAKE: f32 = 34.0;
 
 pub struct View {
     /// Pixels per second.
@@ -183,7 +187,7 @@ impl View {
 
     /// The row at a height, or the nearest one.
     fn row_at(&self, y: f32) -> usize {
-        self.rows.iter().position(|r| y < r.bottom).unwrap_or(self.rows.len().saturating_sub(1))
+        self.rows.iter().position(|r| y < r.end).unwrap_or(self.rows.len().saturating_sub(1))
     }
 }
 
@@ -214,17 +218,22 @@ impl App {
         self.view.rows.clear();
         for t in self.session.project.tracks.iter().filter(|t| t.kind == Kind::Audio) {
             let bottom = y + (t.height * scale(&theme)).clamp(*TRACK_HEIGHTS.start(), *TRACK_HEIGHTS.end()).round();
-            self.view.rows.push(Row { track: t.id, top: y, bottom });
-            y = bottom + 1.0;
+            let takes = if t.show_takes { t.takes.len() } else { 0 };
+            let end = bottom + takes as f32 * (TAKE * scale(&theme)).round();
+            self.view.rows.push(Row { track: t.id, top: y, bottom, end });
+            y = end + 1.0;
         }
         // The headers have no bar below them and reach the end of the panel.
         let below = outer.with_min_y(lanes.top());
         for i in 0..self.view.rows.len() {
-            let Row { track, top, bottom } = self.view.rows[i];
+            let Row { track, top, bottom, end } = self.view.rows[i];
             let row = Rect::from_x_y_ranges(full.x_range(), top..=bottom);
             if row.intersects(below) {
                 self.track_lane(ui, &theme, track, row, lanes);
                 self.track_header(ui, &theme, i, track, row.with_max_x(full.left() + HEADER - 1.0), below);
+            }
+            if end > bottom {
+                self.takes(ui, &theme, track, Rect::from_x_y_ranges(full.x_range(), bottom..=end), lanes, below);
             }
         }
         self.empty_area(ui, &theme, lanes.with_min_y(y.max(lanes.top())));
@@ -649,7 +658,26 @@ impl App {
                 fader(ui, theme, &mut track.volume_db, vec2(inner.width() - 91.0, 17.0), &trf("{} volume", &[&name]));
             });
         }
-        self.effect_chips(ui, theme, id, Rect::from_min_max(pos2(inner.left(), rect.top() + 37.0 + 2.0 * gap), pos2(inner.right(), rect.bottom() - 4.0)), seen);
+        if !track.takes.is_empty() {
+            let place = Rect::from_center_size(number.center_bottom() - vec2(0.0, 11.0), vec2(16.0, 15.0));
+            let ui = child(ui, ("show takes", id), place, seen);
+            let on = track.show_takes.then_some(*theme.text);
+            let ink = if track.show_takes { color } else { ink_on(color) };
+            let r = ui.interact(place, ui.scope_id().with("button"), Sense::click());
+            let name = trf("Takes ({})", &[&track.takes.len()]);
+            r.widget_info(|| WidgetInfo::selected(Role::Button, true, track.show_takes, &name));
+            if let Some(fill) = on {
+                ui.painter().rect_filled(place, 2, fill);
+            } else if r.hovered() {
+                ui.painter().rect_filled(place, 2, ink.gamma_multiply(0.25));
+            }
+            ui.painter().text(place.center(), Align2::CENTER_CENTER, icon::LAYERS, theme::icons(10.0), ink);
+            if r.on_hover_text(name).clicked() {
+                track.show_takes = !track.show_takes;
+            }
+        }
+        self.effect_chips(ui, theme, id, Rect
+::from_min_max(pos2(inner.left(), rect.top() + 37.0 + 2.0 * gap), pos2(inner.right(), rect.bottom() - 4.0)), seen);
         let meter = Rect::from_min_max(pos2(rect.right() - 11.0, rect.top() + 5.0), pos2(rect.right() - 4.0, rect.bottom() - 5.0));
         let mut m = child(ui, ("meter", id), meter, seen);
         self.meters.show(&mut m, theme, id, meter.size(), false);
@@ -804,6 +832,9 @@ impl App {
             self.show_mixer = true;
             self.view.rename = Some((id, name));
         }
+        if !track.takes.is_empty() {
+            ui.checkbox(&mut track.show_takes, tr("Show takes"));
+        }
         ui.menu_button(tr("Add effect"), |ui| self.effect_menu(ui, crate::session::Chain::Track(id)));
         if audio && ui.button(tr("Duplicate track")).clicked() {
             self.view.track = self.session.duplicate_track(id);
@@ -849,16 +880,18 @@ impl App {
         }
         if let Some(rec) = &self.session.recording
             && let Some((_, peaks)) = rec.tracks.iter().find(|(t, _)| *t == id)
-            && let Some(start) = rec.start()
+            && let peaks = peaks.lock().unwrap()
+            && let Some(pass) = rec.now(peaks.len())
         {
-            let peaks = peaks.lock().unwrap();
-            let start = start - rec.latency();
-            let end = start + peaks.len() as f64 * rec.seconds_per_peak();
+            // Where the file would begin on the timeline.
+            let start = (pass.start - pass.offset) as f64 / rec.rate();
+            let from = pass.start as f64 / rec.rate();
             let rect = Rect::from_x_y_ranges(
-                self.view.x(lanes, start + rec.latency())..=self.view.x(lanes, end),
+                self.view.x(lanes, from)..=self.view.x(lanes, from + pass.len as f64 / rec.rate()),
                 lane.top() + 1.0..=lane.bottom() - 1.0,
             );
             p.rect_filled(rect, theme.corner(), mix(*theme.lane, *theme.record, 0.3));
+
             let view = &self.view;
             waveform(&p, rect.intersect(lanes), mix(*theme.record, Color32::WHITE, 0.35), db_to_gain(track.gain_db), |a, b| {
                 let at = |x: f32| ((view.time(lanes, x) - start) / rec.seconds_per_peak()).max(0.0) as usize;
@@ -869,7 +902,102 @@ impl App {
         self.drop_effect(ui, theme, id, lane.intersect(lanes));
     }
 
+    /// Everything recorded on a track, one lane for each take. Dragging over a
+    /// part of a take puts that part into the track.
+    fn takes(&mut self, ui: &mut Ui, theme: &Theme, id: u64, area: Rect, lanes: Rect, below: Rect) {
+        let Some(track) = self.session.project.track_mut(id).cloned() else { return };
+        let color = theme.track(track.color);
+        let height = area.height() / track.takes.len() as f32;
+        let (mut chosen, mut remove) = (None, None);
+        for (i, take) in track.takes.iter().enumerate() {
+            let row = Rect::from_min_size(area.min + vec2(0.0, i as f32 * height), vec2(area.width(), height));
+            if !row.intersects(below) {
+                continue;
+            }
+            let p = ui.painter().with_clip_rect(lanes);
+            let lane = row.with_min_x(lanes.left());
+            theme.fill(&p, lane, 0, mix(*theme.lane, *theme.background, 0.5), false);
+            let x = |t: f64| self.view.x(lanes, t);
+            let rect = Rect::from_x_y_ranges(x(take.start)..=x(take.end()), lane.top() + 2.0..=lane.bottom() - 1.0);
+            p.rect_filled(rect, theme.corner(), mix(*theme.lane, color, 0.1));
+            // The parts that play stand out.
+            let used: Vec<Rect> = track.clips.iter().filter(|c| c.source == take.source && ((c.start - c.offset) - (take.start - take.offset)).abs() < 1e-3)
+                .map(|c| Rect::from_x_y_ranges(x(c.start.max(take.start))..=x(c.end().min(take.end())), rect.y_range())).filter(|r| r.is_positive()).collect();
+            for r in &used {
+                p.rect_filled(*r, theme.corner(), mix(*theme.lane, color, 0.42));
+            }
+            let dim = mix(*theme.lane, color, 0.45);
+            let bright = if theme.dark { mix(color, Color32::WHITE, 0.45) } else { mix(color, Color32::BLACK, 0.4) };
+            if let Some(Source::Ready(s)) = self.session.sources.get(&take.source) {
+                let at = |x: f32| ((self.view.time(lanes, x) - take.start + take.offset) * s.rate as f64).max(0.0) as usize;
+                let gain = db_to_gain(track.gain_db);
+                waveform(&p, rect.intersect(lanes).shrink2(vec2(0.0, 2.0)), dim, gain, |a, b| s.range(at(a), at(b)));
+                for r in &used {
+                    waveform(&p, r.intersect(lanes).shrink2(vec2(0.0, 2.0)), bright, gain, |a, b| s.range(at(a), at(b)));
+                }
+            }
+
+            let seen = rect.intersect(lanes);
+            if seen.is_positive() {
+                let r = ui.interact(seen, ui.scope_id().with(("take", take.id)), Sense::click_and_drag());
+                r.widget_info(|| WidgetInfo::labeled(Role::Button, true, &take.name));
+                if r.hovered() {
+                    ui.set_cursor_icon(CursorIcon::Text);
+                }
+                let free = ui.input(|i| i.modifiers.alt);
+                let time = |x: f32| self.view.snapped(self.view.time(lanes, x), &self.session.project, free);
+                if r.dragged() || r.drag_stopped() {
+                    let ends = ui.input(|i| i.pointer.press_origin()).zip(r.interact_pointer_pos());
+                    let key = r.id.with("swipe");
+                    if let Some((a, b)) = ends {
+                        let (a, b) = (time(a.x), time(b.x));
+                        let part = (a.min(b).max(take.start), a.max(b).min(take.end()));
+                        ui.data_mut(|d| d.insert_temp(key, part));
+                        p.rect_filled(Rect::from_x_y_ranges(x(part.0)..=x(part.1), rect.y_range()).intersect(lanes), 0, theme.accent.gamma_multiply(0.35));
+                    }
+                    if r.drag_stopped() {
+                        chosen = ui.data(|d| d.get_temp::<(f64, f64)>(key)).map(|(a, b)| (i, a, b));
+                    }
+                }
+                if r.double_clicked() {
+                    chosen = Some((i, take.start, take.end()));
+                }
+                r.on_hover_text(tr("Drag over the part you want to keep. Double-click to use the whole take."));
+            }
+
+            let head = row.with_max_x(lanes.left() - 1.0);
+            let clip = head.intersect(below);
+            let p = ui.painter().with_clip_rect(clip);
+            theme.fill(&p, head, 0, mix(*theme.header, *theme.background, 0.35), true);
+            p.rect_filled(head.with_max_x(head.left() + 4.0), 0, color);
+            p.hline(head.x_range(), head.bottom() - 0.5, super::theme::hair(theme.outline.gamma_multiply(0.6)));
+            let ink = if used.is_empty() { *theme.text_dim } else { *theme.text };
+            let text = p.with_clip_rect(head.with_max_x(head.right() - 54.0).intersect(clip));
+            text.text(head.left_center() + vec2(26.0, 0.0), Align2::LEFT_CENTER, &take.name, FontId::proportional(11.0), ink);
+            let tools = head.with_min_x(head.right() - 50.0);
+            let mut ui = child(ui, ("take tools", take.id), tools, clip);
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if tool_button(ui, theme, Glyph::Font(icon::CHECK), None, vec2(20.0, 18.0), tr("Use the whole take")).clicked() {
+                    chosen = Some((i, take.start, take.end()));
+                }
+                if tool_button(ui, theme, Glyph::Font(icon::CLOSE), None, vec2(20.0, 18.0), tr("Remove this take")).clicked() {
+                    remove = Some(i);
+                }
+            });
+        }
+        if let Some((i, from, to)) = chosen {
+            self.view.clips.clear();
+            self.view.track = Some(id);
+            self.session.project.use_take(id, &track.takes[i], from, to);
+        }
+        if let (Some(i), Some(t)) = (remove, self.session.project.track_mut(id)) {
+            t.takes.remove(i);
+        }
+    }
+
     /// Selects every clip that touches a box.
+
     fn select_box(&mut self, time: (f64, f64), height: (f32, f32)) {
         let (from, to) = (time.0.min(time.1), time.0.max(time.1));
         let (top, bottom) = (height.0.min(height.1), height.0.max(height.1));

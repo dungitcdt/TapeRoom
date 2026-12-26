@@ -211,9 +211,9 @@ const ALL: u32 = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
 const END: u32 = MF_SOURCE_READERF_ENDOFSTREAM.0 as u32;
 
 /// Media Foundation counts time in units of 100 ns.
-const TICKS: f64 = 1e7;
+pub const TICKS: f64 = 1e7;
 
-fn start_media_foundation() -> Result<()> {
+pub fn start_media_foundation() -> Result<()> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         MFStartup(MF_VERSION, MFSTARTUP_LITE).context(tr("Windows media support is not available"))

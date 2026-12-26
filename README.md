@@ -5,16 +5,19 @@ TapeRoom is a digital audio workstation (DAW) for Windows that covers the whole 
 ## What works now
 
 - Multitrack recording and playback through ASIO (including ASIO4ALL) or Windows audio (WASAPI)
+- Several takes of the same part, by recording again or going round a loop, and the best of each joined by dragging over it
+- Punch in and out, and a lead-in of some bars before a recording
+- Unsaved work copied every five seconds and offered again after a crash
 - Editing with select, split, erase and mute tools: move, trim, fade, crossfade, copy and paste, clip gain, normalize, several clips at once, undo and redo
 - Markers, a choice of grid, and tracks that can be resized, reordered and duplicated
 - Mixer with volume, pan, mute, solo, live monitoring, buses and sends
-- Built-in equalizer, compressor, gate, delay, reverb and limiter
+- Built-in equalizer, compressor, gate, delay, reverb and limiter, and Vocal Tune for pitch correction
 - VST3 effects on tracks and on the master, with latency compensation
 - Sound from another program, such as a browser, as a track input
 - Video import with a preview that follows the playhead
 - Tempo grid, metronome, count-in and looping
-- Export to WAV (16-bit, 24-bit or 32-bit float)
-- English and Vietnamese, three themes, any installed font, and support for your own themes and languages
+- Export to WAV, FLAC or MP3, as one mix or one file per track
+- English and Vietnamese, light, dark and gradient themes, a compact layout, a wallpaper, any installed font, and support for your own themes and languages
 - Text smoothed like the rest of Windows (ClearType), with lines drawn in real screen pixels
 
 ## Build and run
@@ -54,6 +57,7 @@ The sound arrives on its own track, where it can be mixed, given effects or reco
 | R | Record |
 | Home | Back to start |
 | L | Loop on or off |
+| P | Record only inside the loop, on or off |
 | S | Split at the playhead |
 | 1 / 2 / 3 / 4 | Select, split, erase and mute tools |
 | Ctrl or Shift+click | Add a clip to the selection |
@@ -74,7 +78,14 @@ The sound arrives on its own track, where it can be mixed, given effects or reco
 | Ctrl+I | Import audio or video |
 | Ctrl+N / Ctrl+O / Ctrl+S | New, open, save |
 
+### Recording several takes
+
+- Record over a part again: the old recording stays as a take. Or switch on the loop, record, and sing the part as often as you like.
+- Click the layers icon on the track to see the takes. Drag over the part of a take you want to hear, or double-click to use all of it.
+- With **P** on, only the part inside the loop is recorded. Beside it you choose how many bars are played first.
+
 ## Themes and languages
+
 
 **Themes:** in Settings, **Make a theme from this one** saves the current colours to a JSON file in `%APPDATA%\TapeRoom\themes`. Edit it, then choose **Reload themes and languages**.
 
@@ -91,7 +102,10 @@ The sound arrives on its own track, where it can be mixed, given effects or reco
 
 - LUFS loudness metering
 - Automation of volume and effects
-- FLAC and MP3 export
+
+## How it works
+
+
 
 ## Status
 

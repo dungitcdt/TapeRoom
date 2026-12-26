@@ -67,8 +67,8 @@ fn monitor_test(name: &str) {
     for input in 0..io.input_names.len().min(2) {
         for level in [0.0, 0.1, 0.0, 0.1, 0.0, 0.1] {
             let probe = std::sync::Arc::new(Tone(level, Default::default()));
-            let t = engine::GTrack { clips: vec![], input: model::Input::Mono(input), monitor: true, trim: 1.0, gain: 1.0, pan: 0.0, fx: vec![probe.clone()], out: engine::Out::Master, sends: vec![], state: engine::StripState::new() };
-            let g = engine::Graph { tracks: vec![t], buses: vec![], dry: engine::StripState::new(), master_fx: vec![], master_gain: 1.0, master: engine::StripState::new(), metronome: false, bpm: 120.0, beats_per_bar: 4, loop_range: None };
+            let t = engine::GTrack { monitor: true, fx: vec![probe.clone()], ..engine::GTrack::new(model::Input::Mono(input), engine::StripState::new()) };
+            let g = engine::Graph::of(vec![t]);
             io.engine.cmd.send(engine::Cmd::Graph(Box::new(g))).unwrap();
             std::thread::sleep(Duration::from_millis(500));
             *probe.1.lock().unwrap() = Default::default();
@@ -162,9 +162,8 @@ fn link_test(args: &[String]) {
         [exe, ..] => {
             let (link, input) = applink::AppLink::new(exe, 48000);
             let (mut p, h) = engine::Processor::new(48000.0, Default::default());
-            let mut t = engine::GTrack { clips: vec![], input: model::Input::App, monitor: true, trim: 1.0, gain: 1.0, pan: 0.0, fx: vec![], out: engine::Out::Master, sends: vec![], state: engine::StripState::new() };
-            t.gain = 1.0;
-            let g = engine::Graph { tracks: vec![t], buses: vec![], dry: engine::StripState::new(), master_fx: vec![], master_gain: 1.0, master: engine::StripState::new(), metronome: false, bpm: 120.0, beats_per_bar: 4, loop_range: None };
+            let t = engine::GTrack { monitor: true, ..engine::GTrack::new(model::Input::App, engine::StripState::new()) };
+            let g = engine::Graph::of(vec![t]);
             h.cmd.send(engine::Cmd::Graph(Box::new(g))).unwrap();
             h.cmd.send(engine::Cmd::Link(Some(input))).unwrap();
             let (mut l, mut r) = (vec![0.0; 480], vec![0.0; 480]);

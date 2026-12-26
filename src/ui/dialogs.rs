@@ -8,7 +8,7 @@ use crate::applink::{self, LinkState};
 use crate::asio;
 use crate::audio::{self, Backend};
 use crate::i18n::{self, tr, trf};
-use crate::session::{Chain, Depth, config_dir};
+use crate::session::{Chain, Depth, Format, config_dir};
 use eframe::egui::*;
 use std::path::Path;
 
@@ -35,6 +35,7 @@ impl App {
             Dialog::Plugins(_) => tr("Add effect"),
             Dialog::LinkApp => tr("App audio"),
             Dialog::Export => tr("Export"),
+            Dialog::Recover => tr("Unsaved work was found"),
             Dialog::Confirm(_) => tr("Unsaved changes"),
         };
         let theme = self.theme.clone();
@@ -50,6 +51,7 @@ impl App {
                     self.link_page(ui);
                 },
                 Dialog::Export => self.export_dialog(ui),
+                Dialog::Recover => self.recover_dialog(ui),
                 Dialog::Confirm(next) => self.confirm(ui, next),
             }
         });
@@ -313,25 +315,92 @@ impl App {
     }
 
     fn export_dialog(&mut self, ui: &mut Ui) {
-        ui.label(tr("Saves the whole mix as a stereo WAV file."));
+        ui.label(tr("Saves the whole mix as a stereo file."));
+        let o = &mut self.export;
+        let wide = |ui: &mut Ui| ui.set_min_height(24.0);
         ui.horizontal(|ui| {
-            ui.label(tr("Quality"));
-            ui.selectable_value(&mut self.depth, Depth::Int16, "16-bit");
-            ui.selectable_value(&mut self.depth, Depth::Int24, "24-bit");
-            ui.selectable_value(&mut self.depth, Depth::Float32, "32-bit float");
+            wide(ui);
+            ui.label(tr("Format"));
+            for (name, format) in [("WAV", Format::Wav(Depth::Int24)), ("FLAC", Format::Flac(Depth::Int24)), ("MP3", Format::Mp3(320))] {
+                let on = o.format.extension() == format.extension();
+                if ui.selectable_label(on, name).clicked() && !on {
+                    o.format = format;
+                }
+            }
         });
+        ui.horizontal(|ui| {
+            wide(ui);
+            ui.label(tr("Quality"));
+            let f = &mut o.format;
+            match f {
+                Format::Wav(_) => {
+                    ui.selectable_value(f, Format::Wav(Depth::Int16), "16-bit");
+                    ui.selectable_value(f, Format::Wav(Depth::Int24), "24-bit");
+                    ui.selectable_value(f, Format::Wav(Depth::Float32), "32-bit float");
+                }
+                Format::Flac(_) => {
+                    ui.selectable_value(f, Format::Flac(Depth::Int16), "16-bit");
+                    ui.selectable_value(f, Format::Flac(Depth::Int24), "24-bit");
+                }
+                Format::Mp3(_) => {
+                    for kbps in [128, 192, 256, 320] {
+                        ui.selectable_value(f, Format::Mp3(kbps), format!("{kbps} kbps"));
+                    }
+                }
+            }
+        });
+        ui.checkbox(&mut o.stems, tr("Every track in a file of its own")).on_hover_text(tr("With the effects of the track, but without those of the master"));
         ui.label(trf("Sample rate: {} Hz", &[&self.session.rate()]));
         if ui.button(tr("Choose file and export...")).clicked() {
-            let name = self.project_name();
-            let file = rfd::FileDialog::new().add_filter("WAV", &["wav"]).set_file_name(format!("{name}.wav")).save_file();
+            let (end, name) = (o.format.extension(), self.project_name());
+            let file = rfd::FileDialog::new().add_filter(end.to_uppercase(), &[end]).set_file_name(format!("{name}.{end}")).save_file();
             if let Some(path) = file {
                 self.dialog = None;
-                self.session.start_export(path, self.depth);
+                self.session.start_export(path, self.export);
             }
         }
     }
 
-    fn export_progress(&self, ctx: &Context) {
+    fn recover_dialog(&mut self, ui: &mut Ui) {
+        ui.set_width(460.0);
+        ui.label(tr("TapeRoom did not end properly last time. This work was not saved:"));
+        let (mut open, mut discard) = (None, None);
+        for (i, left) in self.leftovers.iter().enumerate() {
+            let name = left.copy.path.as_deref().and_then(Path::file_stem).map_or(tr("Untitled").into(), |n| n.to_string_lossy().into_owned());
+            ui.horizontal(|ui| {
+                ui.set_min_height(28.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.strong(name);
+                    let age = left.when.elapsed().unwrap_or_default();
+                    ui.weak(format!("{}, {}", super::start::age_text(age), trf("{} tracks", &[&left.copy.project.tracks.len()])));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button(tr("Discard")).clicked() {
+                        discard = Some(i);
+                    }
+                    if ui.button(RichText::new(tr("Recover")).strong()).clicked() {
+                        open = Some(i);
+                    }
+                });
+            });
+        }
+        if let Some(i) = discard {
+            self.leftovers.remove(i).remove();
+            if self.leftovers.is_empty() {
+                self.dialog = None;
+            }
+        }
+        if let Some(i) = open {
+            let left = self.leftovers.remove(i);
+            self.session.restore(&left);
+            self.project_changed();
+            self.dialog = None;
+        }
+    }
+
+    fn export_progress
+(&self, ctx: &Context) {
         Modal::new(Id::unique("exporting")).show(ctx, |ui| {
             ui.set_width(320.0);
             ui.heading(tr("Exporting..."));

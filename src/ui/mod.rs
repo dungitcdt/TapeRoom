@@ -42,6 +42,8 @@ enum Dialog {
     Plugins(Chain),
     LinkApp,
     Export,
+    /// Work was left behind by a crash.
+    Recover,
     Confirm(Pending),
 }
 
@@ -76,7 +78,8 @@ pub struct App {
     fonts: Vec<String>,
     search: String,
     focus_search: bool,
-    depth: Depth,
+    export: ExportOptions,
+    leftovers: Vec<crate::recovery::Leftover>,
     /// The start screen is shown in place of the project.
     start: bool,
     recent: Vec<start::Recent>,
@@ -102,6 +105,7 @@ impl App {
         if !open.is_some_and(|path| app.open_path(path)) {
             app.show_start();
         }
+        app.offer_recovery();
         app
     }
 
@@ -134,7 +138,8 @@ impl App {
             fonts: vec![],
             search: String::new(),
             focus_search: false,
-            depth: Depth::Int24,
+            export: ExportOptions { format: Format::Wav(Depth::Int24), stems: false },
+            leftovers: vec![],
             title: String::new(),
             start: false,
             recent: vec![],
@@ -158,7 +163,16 @@ impl App {
         list
     }
 
+    /// Shows what a crashed session left behind, if anything.
+    fn offer_recovery(&mut self) {
+        self.leftovers = crate::recovery::leftovers();
+        if !self.leftovers.is_empty() {
+            self.dialog = Some(Dialog::Recover);
+        }
+    }
+
     // ---- Commands ----
+
 
     fn request(&mut self, next: Pending) {
         if self.session.unsaved() {
@@ -333,6 +347,9 @@ impl App {
         }
         if hit(none, Key::L) {
             self.session.project.looping ^= true;
+        }
+        if hit(none, Key::P) {
+            self.session.project.punch ^= true;
         }
         if hit(none, Key::Plus) || hit(none, Key::Equals) {
             self.view.zoom_by(1.4, 0.5);
@@ -570,6 +587,18 @@ impl App {
         if tool_button(ui, theme, Glyph::CountIn, lit(project.count_in), size, tr("One bar of clicks before recording")).clicked() {
             project.count_in = !project.count_in;
         }
+        let r = tool_button(ui, theme, Glyph::PreRoll, lit(project.pre_roll > 0), size, tr("Play some bars before the recording starts"));
+        Popup::menu(&r).show(|ui| {
+            ui.selectable_value(&mut project.pre_roll, 0, tr("No lead-in"));
+            ui.selectable_value(&mut project.pre_roll, 1, tr("1 bar"));
+            for bars in [2, 4, 8] {
+                ui.selectable_value(&mut project.pre_roll, bars, trf("{} bars", &[&bars]));
+            }
+        });
+        if tool_button(ui, theme, Glyph::Punch, project.punch.then_some(*theme.record), size, tr("Record only between the ends of the loop (P)")).clicked() {
+            project.punch = !project.punch;
+        }
+
     }
 
     /// Position, tempo and metre in one readout.
@@ -1048,7 +1077,7 @@ mod tests {
                 (0..2).for_each(|_| s.frame(vec![]));
             }
             s.app.page = settings::Page::Overview;
-            for dialog in [Dialog::Settings, Dialog::Plugins(Chain::Master), Dialog::LinkApp, Dialog::Export, Dialog::Confirm(Pending::New)] {
+            for dialog in [Dialog::Settings, Dialog::Plugins(Chain::Master), Dialog::LinkApp, Dialog::Export, Dialog::Recover, Dialog::Confirm(Pending::New)] {
                 s.app.dialog = Some(dialog);
                 (0..3).for_each(|_| s.frame(vec![]));
                 match dialog {
@@ -1617,5 +1646,41 @@ mod tests {
         s.frame(vec![]);
         s.click("Cancel");
         assert_eq!(s.app.session.project.tracks.len(), 3);
+    }
+
+    #[test]
+    fn parts_of_takes_are_chosen_by_dragging() {
+        let mut s = with_two_tracks();
+        let t = &mut s.app.session.project.tracks[0];
+        let first = t.clips[0].clone();
+        t.takes = vec![Clip { id: 901, name: "Take 1".into(), ..first.clone() }, Clip { id: 902, name: "Take 2".into(), source: "other.wav".into(), ..first }];
+        (0..2).for_each(|_| s.frame(vec![]));
+        s.click(icon::LAYERS);
+        assert!(s.app.session.project.tracks[0].show_takes);
+        let y = s.find("Take 2").y;
+        let left = s.app.view.bars[0].left();
+        // Seconds 2 to 3 at 60 pixels each.
+        s.drag(pos2(left + 120.0, y), vec2(60.0, 0.0));
+        let mut c = s.clips(0).to_vec();
+        c.sort_by(|a, b| a.start.total_cmp(&b.start));
+        assert_eq!(c.len(), 3, "{c:?}");
+        assert_eq!(c[1].source.to_str(), Some("other.wav"));
+        assert!((c[1].start - 2.0).abs() < 0.01 && (c[1].end() - 3.0).abs() < 0.01);
+        s.key(Key::Z, Modifiers::COMMAND);
+        assert_eq!(s.clips(0).len(), 1);
+    }
+
+    #[test]
+    fn work_left_behind_is_offered() {
+        let mut s = with_two_tracks();
+        let mut project = Project::default();
+        project.bpm = 63.0;
+        let copy = crate::recovery::Copy { path: None, project, takes: vec![] };
+        s.app.leftovers = vec![crate::recovery::Leftover { file: "gone.json".into(), when: std::time::SystemTime::now(), copy }];
+        s.app.dialog = Some(Dialog::Recover);
+        (0..10).for_each(|_| s.frame(vec![]));
+        s.click("Recover");
+        assert_eq!(s.app.session.project.bpm, 63.0);
+        assert!(s.app.session.unsaved() && s.app.dialog.is_none());
     }
 }

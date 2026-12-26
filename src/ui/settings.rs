@@ -472,6 +472,7 @@ fn shortcuts(ui: &mut Ui, theme: &Theme) {
             ("R", tr("Record")),
             ("Home", tr("Back to start")),
             ("L", tr("Loop on or off")),
+            ("P", tr("Record only inside the loop, on or off")),
             (", .", tr("Previous or next marker")),
             ("M", tr("Add marker")),
         ]),

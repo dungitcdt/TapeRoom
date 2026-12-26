@@ -5,6 +5,7 @@ mod asio;
 mod audio;
 #[cfg(debug_assertions)]
 mod diag;
+mod encode;
 mod engine;
 mod fonts;
 mod fx;
@@ -12,6 +13,7 @@ mod i18n;
 mod media;
 mod model;
 mod plugin_window;
+mod recovery;
 mod session;
 mod templates;
 mod tuner;

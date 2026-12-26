@@ -32,6 +32,8 @@ pub mod icon {
     pub const HOME: &str = "\u{E80F}";
     pub const NEXT: &str = "\u{E76C}";
     pub const ADD: &str = "\u{E710}";
+    pub const CHECK: &str = "\u{E73E}";
+    pub const LAYERS: &str = "\u{E81E}";
     pub const CLOSE: &str = "\u{E711}";
     pub const DOWN: &str = "\u{E70D}";
     pub const FOLDER: &str = "\u{E8B7}";
@@ -66,6 +68,8 @@ pub enum Glyph {
     Pointer,
     Magnet,
     CountIn,
+    Punch,
+    PreRoll,
     Font(&'static str),
 }
 
@@ -110,7 +114,19 @@ pub fn draw_glyph(p: &Painter, c: Pos2, glyph: Glyph, size: f32, ink: Color32) {
                 p.line_segment([at(x, -h), at(x, h)], Stroke::new(1.6 * k, ink));
             }
         }
+        Glyph::Punch => {
+            for side in [-1.0, 1.0] {
+                p.add(Shape::line(vec![at(side * 4.0, -5.0), at(side * 6.2, -5.0), at(side * 6.2, 5.0), at(side * 4.0, 5.0)], line));
+            }
+            p.circle_filled(c, 2.9 * k, ink);
+        }
+        Glyph::PreRoll => {
+            p.line_segment([at(-6.0, 0.0), at(0.5, 0.0)], line);
+            p.add(Shape::line(vec![at(-2.2, -2.8), at(0.6, 0.0), at(-2.2, 2.8)], line));
+            p.circle_filled(at(4.2, 0.0), 2.6 * k, ink);
+        }
         Glyph::Font(s) => {
+
             p.text(c, Align2::CENTER_CENTER, s, icons(size), ink);
         }
     }
