@@ -1,6 +1,7 @@
 //! The fast Fourier transform, and noise reduction built on it.
 
 use std::f32::consts::TAU;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 /// Transforms blocks whose length is a power of two.
 pub struct Fft {
@@ -49,6 +50,52 @@ impl Fft {
 /// the blocks add up to 2.
 pub fn sqrt_hann(size: usize) -> Vec<f32> {
     (0..size).map(|i| (0.5 - 0.5 * (TAU * i as f32 / size as f32).cos()).sqrt()).collect()
+}
+
+/// Keeps the last moments of a sound for whoever wants to look at them. The
+/// audio thread writes without ever waiting; a reader may catch a few samples
+/// of the next block, which does not show in a picture.
+pub struct Scope {
+    ring: Vec<AtomicU32>,
+    at: AtomicUsize,
+}
+
+impl Scope {
+    /// Samples looked at together. Enough to tell low notes apart.
+    pub const SIZE: usize = 4096;
+
+    pub fn new() -> Self {
+        Scope { ring: (0..Self::SIZE).map(|_| AtomicU32::new(0)).collect(), at: AtomicUsize::new(0) }
+    }
+
+    pub fn write(&self, l: &[f32], r: &[f32]) {
+        let mut at = self.at.load(Relaxed);
+        for (l, r) in l.iter().zip(r) {
+            self.ring[at % Self::SIZE].store(((l + r) * 0.5).to_bits(), Relaxed);
+            at = at.wrapping_add(1);
+        }
+        self.at.store(at, Relaxed);
+    }
+
+    /// Counts the samples written so far, to notice when the sound stops.
+    pub fn count(&self) -> usize {
+        self.at.load(Relaxed)
+    }
+
+    /// Level in dB for each of `Scope::SIZE / 2` frequencies. A full sine reads 0.
+    pub fn levels(&self) -> Vec<f32> {
+        thread_local!(static FFT: Fft = Fft::new(Scope::SIZE));
+        let at = self.at.load(Relaxed);
+        let mut x: Vec<[f32; 2]> = (0..Self::SIZE)
+            .map(|i| {
+                let hann = 0.5 - 0.5 * (TAU * i as f32 / Self::SIZE as f32).cos();
+                [f32::from_bits(self.ring[at.wrapping_add(i) % Self::SIZE].load(Relaxed)) * hann, 0.0]
+            })
+            .collect();
+        FFT.with(|f| f.run(&mut x, false));
+        let full = (Self::SIZE as f32 / 4.0).powi(2);
+        x[..Self::SIZE / 2].iter().map(|[a, b]| 10.0 * ((a * a + b * b) / full).max(1e-12).log10()).collect()
+    }
 }
 
 pub const SIZE: usize = 1024;

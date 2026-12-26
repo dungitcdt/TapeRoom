@@ -493,9 +493,10 @@ pub const SEGOE: &str = "Segoe UI";
 
 /// Uses the fonts of Windows, with `family` for the words; false if that one is missing.
 /// Each family falls back to the ones egui brings.
-pub fn install_fonts(ctx: &egui::Context, family: &str) -> bool {
+pub fn install_fonts(ctx: &egui::Context, family: &str, language: &str) -> bool {
     use egui::{FontData, FontDefinitions, FontFamily};
     use egui::epaint::text::{HintingTarget, SmoothHinting, VariationCoords};
+    static READ: std::sync::Mutex<std::collections::BTreeMap<String, std::sync::Arc<FontData>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
     let dir = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:/Windows".into())).join("Fonts");
     let mut fonts = FontDefinitions::default();
     let base = fonts.families[&FontFamily::Proportional].clone();
@@ -516,19 +517,29 @@ pub fn install_fonts(ctx: &egui::Context, family: &str) -> bool {
             }
         }
     }
+    // Chinese, Japanese and Korean share signs that each writes in its own way,
+    // so the font of the language in use comes first.
+    let mut east = [("zh", "msyh.ttc"), ("ja", "YuGothM.ttc"), ("ko", "malgun.ttf")];
+    east.sort_by_key(|(code, _)| *code != language);
+    let [a, b, c] = east.map(|e| e.1);
     let mut add = |family: FontFamily, first: Option<&String>, files: &[&str]| {
         let mut list: Vec<String> = first.into_iter().cloned().collect();
         for f in files {
-            if let Ok(data) = std::fs::read(dir.join(f)) {
-                fonts.font_data.insert(f.to_string(), std::sync::Arc::new(hinted(FontData::from_owned(data))));
+            // Some of these files are large, so each is read once.
+            let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
+            if !read.contains_key(*f) && let Ok(data) = std::fs::read(dir.join(f)) {
+                read.insert(f.to_string(), std::sync::Arc::new(hinted(FontData::from_owned(data))));
+            }
+            if let Some(font) = read.get(*f) {
+                fonts.font_data.insert(f.to_string(), font.clone());
                 list.push(f.to_string());
             }
         }
         list.extend(base.clone());
         fonts.families.insert(family, list);
     };
-    add(FontFamily::Proportional, chosen.first(), &["segoeui.ttf"]);
-    add(FontFamily::Name("strong".into()), chosen.last(), &["seguisb.ttf", "segoeui.ttf"]);
+    add(FontFamily::Proportional, chosen.first(), &["segoeui.ttf", a, b, c]);
+    add(FontFamily::Name("strong".into()), chosen.last(), &["seguisb.ttf", "segoeui.ttf", a, b, c]);
     add(FontFamily::Name("digits".into()), None, &["bahnschrift.ttf", "segoeui.ttf"]);
     // Windows 11, then Windows 10. They share the codes used here.
     add(FontFamily::Name("icons".into()), None, &["SegoeIcons.ttf", "segmdl2.ttf"]);

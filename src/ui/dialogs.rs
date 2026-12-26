@@ -35,6 +35,7 @@ impl App {
             Dialog::Plugins(_) => tr("Add effect"),
             Dialog::LinkApp => tr("App audio"),
             Dialog::Export => tr("Export"),
+            Dialog::Silence => tr("Cut silence"),
             Dialog::Recover => tr("Unsaved work was found"),
             Dialog::Confirm(_) => tr("Unsaved changes"),
             Dialog::Name(Naming::Preset(_)) => tr("Save preset"),
@@ -54,6 +55,7 @@ impl App {
                     self.link_page(ui);
                 },
                 Dialog::Export => self.export_dialog(ui),
+                Dialog::Silence => self.silence_dialog(ui),
                 Dialog::Recover => self.recover_dialog(ui),
                 Dialog::Confirm(next) => self.confirm(ui, next),
                 Dialog::Name(what) => self.name_dialog(ui, what),
@@ -321,6 +323,7 @@ impl App {
     fn export_dialog(&mut self, ui: &mut Ui) {
         ui.label(tr("Saves the whole mix as a stereo file."));
         let video = self.session.project.video.is_some();
+        let timed = self.session.project.lyrics.iter().any(|l| l.time.is_some());
         let o = &mut self.export;
         if !video && o.format == Format::Mp4 {
             o.format = Format::Wav(Depth::Int24);
@@ -346,7 +349,7 @@ impl App {
             let f = &mut o.format;
             match f {
                 Format::Mp4 => {
-                    ui.label(tr("The pictures stay as they are, the sound becomes the mix (AAC)"));
+                    ui.label(if o.lyrics && timed { tr("The pictures are encoded again (H.264), the sound becomes the mix (AAC)") } else { tr("The pictures stay as they are, the sound becomes the mix (AAC)") });
                 }
                 Format::Wav(_) => {
                     ui.selectable_value(f, Format::Wav(Depth::Int16), "16-bit");
@@ -364,6 +367,12 @@ impl App {
                 }
             }
         });
+        if o.format == Format::Mp4 {
+            let mut on = o.lyrics && timed;
+            if ui.add_enabled(timed, Checkbox::new(&mut on, tr("Write the lyrics on the pictures"))).on_disabled_hover_text(tr("The lyrics need their times first. Press F6.")).changed() {
+                o.lyrics = on;
+            }
+        }
         ui.add_enabled(o.format != Format::Mp4, Checkbox::new(&mut o.stems, tr("Every track in a file of its own"))).on_hover_text(tr("With the effects of the track, but without those of the master"));
         ui.add_enabled_ui(!o.stems, |ui| {
             ui.horizontal(|ui| {

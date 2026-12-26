@@ -42,6 +42,7 @@ pub mod icon {
     pub const LEFT_PANEL: &str = "\u{E90C}";
     pub const RIGHT_PANEL: &str = "\u{E90D}";
     pub const BOTTOM_PANEL: &str = "\u{E90E}";
+    pub const TEXT: &str = "\u{E8D2}";
     pub const VIDEO: &str = "\u{E714}";
     pub const POWER: &str = "\u{E7E8}";
     pub const HEADPHONES: &str = "\u{E7F6}";

@@ -2,7 +2,7 @@
 //! saving just work) and are copied here as atomics for the audio thread.
 
 use crate::engine::{Fx, FxContext};
-use crate::spectrum::{self, Denoiser};
+use crate::spectrum::{self, Denoiser, Scope};
 use crate::tuner::{self, Tuner};
 use std::f32::consts::{FRAC_1_SQRT_2, TAU};
 use std::sync::Mutex;
@@ -232,6 +232,8 @@ pub struct Builtin {
     reduction: AtomicU32,
     /// Note sung (0 for none) and its correction in semitones, for display.
     pitch: [AtomicU32; 2],
+    /// What comes out, for the picture behind the curve of the equalizer.
+    pub scope: Option<Scope>,
     rt: Mutex<State>,
 }
 
@@ -267,7 +269,7 @@ impl Builtin {
             Kind::Chorus => State::Chorus { buf: [vec![0.0; CHORUS_SIZE], vec![0.0; CHORUS_SIZE]], at: 0, turn: 0.0 },
 
         };
-        let b = Builtin { kind, bypass: AtomicBool::new(false), params: Default::default(), reduction: AtomicU32::new(0), pitch: Default::default(), rt: Mutex::new(rt) };
+        let b = Builtin { kind, bypass: AtomicBool::new(false), params: Default::default(), reduction: AtomicU32::new(0), pitch: Default::default(), scope: (kind == Kind::Eq).then(Scope::new), rt: Mutex::new(rt) };
         b.set(&kind.defaults());
         b
     }
@@ -321,6 +323,9 @@ impl Fx for Builtin {
         if self.bypass
 .load(Relaxed) {
             self.reduction.store(0, Relaxed);
+            if let Some(s) = &self.scope {
+                s.write(l, r);
+            }
             return;
         }
         let Ok(mut state) = self.rt.try_lock() else { return };
@@ -337,7 +342,10 @@ impl Fx for Builtin {
                     }
                 }
                 let gain = db(values[11]);
-                l.iter_mut().chain(r).for_each(|s| *s *= gain);
+                l.iter_mut().chain(r.iter_mut()).for_each(|s| *s *= gain);
+                if let Some(s) = &self.scope {
+                    s.write(l, r);
+                }
             }
             State::Dynamics { level, hold } => {
                 let mut most = 0f32;
@@ -798,6 +806,25 @@ mod tests {
         (v[2], v[10]) = (6.0, -6.0);
         let c = eq_curve(&v, 48000.0, [10.0, 23000.0].into_iter());
         assert!((c[0] - 6.0).abs() < 0.3 && (c[1] + 6.0).abs() < 0.3, "{c:?}");
+    }
+
+    #[test]
+    fn the_picture_behind_the_equalizer_shows_what_comes_out() {
+        let rate = 48000.0;
+        let mut values = Kind::Eq.defaults();
+        let near = |levels: &[f32], f: f32| {
+            let i = (f / rate * Scope::SIZE as f32).round() as usize;
+            levels[i - 2..=i + 2].iter().copied().fold(f32::MIN, f32::max)
+        };
+        // Two tones, one of them raised.
+        let sound: Vec<f32> = sine(300.0, 0.1, 9600).iter().zip(sine(3000.0, 0.1, 9600)).map(|(a, b)| a + b).collect();
+        let (_, fx) = run(Kind::Eq, &values, &sound);
+        let flat = fx.scope.as_ref().unwrap().levels();
+        assert!((near(&flat, 300.0) + 20.0).abs() < 1.6 && near(&flat, 9000.0) < -80.0, "{} {}", near(&flat, 300.0), near(&flat, 9000.0));
+        (values[6], values[7]) = (3000.0, 12.0);
+        let (_, fx) = run(Kind::Eq, &values, &sound);
+        let raised = fx.scope.as_ref().unwrap().levels();
+        assert!((near(&raised, 3000.0) - near(&flat, 3000.0) - 12.0).abs() < 0.5);
     }
 
     #[test]

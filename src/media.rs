@@ -265,7 +265,7 @@ pub fn read(reader: &IMFSourceReader, stream: u32) -> Result<Sample> {
     Ok(Sample { time, data, end: flags & END != 0 })
 }
 
-fn with_bytes<T>(sample: &IMFSample, f: impl FnOnce(&[u8]) -> T) -> Result<T> {
+pub fn with_bytes<T>(sample: &IMFSample, f: impl FnOnce(&[u8]) -> T) -> Result<T> {
     unsafe {
         let buffer = sample.ConvertToContiguousBuffer()?;
         let (mut ptr, mut len) = (std::ptr::null_mut(), 0);

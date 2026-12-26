@@ -11,7 +11,17 @@ use std::sync::{LazyLock, RwLock};
 
 type Table = HashMap<String, &'static str>;
 
-const BUILT_IN: [(&str, &str); 1] = [("vi", include_str!("../assets/lang/vi.json"))];
+const BUILT_IN: [(&str, &str); 9] = [
+    ("vi", include_str!("../assets/lang/vi.json")),
+    ("zh", include_str!("../assets/lang/zh.json")),
+    ("es", include_str!("../assets/lang/es.json")),
+    ("fr", include_str!("../assets/lang/fr.json")),
+    ("de", include_str!("../assets/lang/de.json")),
+    ("pt", include_str!("../assets/lang/pt.json")),
+    ("ja", include_str!("../assets/lang/ja.json")),
+    ("ko", include_str!("../assets/lang/ko.json")),
+    ("ru", include_str!("../assets/lang/ru.json")),
+];
 /// The entry in each file that holds the language's own name.
 const NAME: &str = "@name";
 
@@ -57,6 +67,12 @@ pub fn languages() -> Vec<(String, String)> {
     let s = STATE.read().unwrap();
     let others = s.languages.iter().map(|(c, t)| (c.clone(), t.get(NAME).copied().unwrap_or(c).to_string()));
     std::iter::once(("en".to_string(), "English".to_string())).chain(others).collect()
+}
+
+/// Every text of the language in use.
+#[cfg(test)]
+pub fn texts() -> Vec<&'static str> {
+    STATE.read().unwrap().current.map(|t| t.values().copied().collect()).unwrap_or_default()
 }
 
 pub fn set_language(code: &str) {

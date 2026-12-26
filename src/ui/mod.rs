@@ -6,9 +6,12 @@ mod backdrop;
 mod dialogs;
 mod effects;
 mod groups;
+mod lyrics;
 mod mixer;
+mod notes;
 mod settings;
 mod side;
+mod silence;
 mod start;
 pub mod theme;
 mod timeline;
@@ -44,6 +47,7 @@ enum Dialog {
     Plugins(Chain),
     LinkApp,
     Export,
+    Silence,
     /// Work was left behind by a crash.
     Recover,
     Confirm(Pending),
@@ -70,6 +74,9 @@ pub struct App {
     show_inspector: bool,
     show_browser: bool,
     show_video: bool,
+    words: lyrics::State,
+    quiet: silence::State,
+    notes: notes::State,
     /// Built-in effects whose windows are open.
     open_fx: Vec<u64>,
     /// Copied clips with the index of their track.
@@ -142,6 +149,9 @@ impl App {
             find_effect: String::new(),
             drop_spot: None,
             show_video: true,
+            words: Default::default(),
+            quiet: Default::default(),
+            notes: Default::default(),
             frame: None,
             asked_frame: None,
             content_height: 0.0,
@@ -153,7 +163,7 @@ impl App {
             fonts: vec![],
             search: String::new(),
             focus_search: false,
-            export: ExportOptions { format: Format::Wav(Depth::Int24), stems: false, loudness: None },
+            export: ExportOptions { format: Format::Wav(Depth::Int24), stems: false, loudness: None, lyrics: false },
             leftovers: vec![],
             title: String::new(),
             start: false,
@@ -236,6 +246,8 @@ impl App {
         self.start = false;
         self.backdrop = Default::default();
         self.view = self.view.for_new_project();
+        self.words.next = 0;
+        self.notes.clip = None;
         self.open_fx.clear();
         self.clipboard.clear();
         self.frame = None;
@@ -256,11 +268,12 @@ impl App {
     }
 
     fn import(&mut self) {
-        let all: Vec<&str> = AUDIO_TYPES.iter().chain(&VIDEO_TYPES).copied().collect();
+        let all: Vec<&str> = AUDIO_TYPES.iter().chain(&VIDEO_TYPES).chain(&LYRICS_TYPES).copied().collect();
         let files = rfd::FileDialog::new()
             .add_filter(tr("Audio and video"), &all)
             .add_filter(tr("Audio"), &AUDIO_TYPES)
             .add_filter(tr("Video"), &VIDEO_TYPES)
+            .add_filter(tr("Lyrics"), &LYRICS_TYPES)
             .pick_files();
         let at = self.session.position();
         for f in files.unwrap_or_default() {
@@ -295,7 +308,7 @@ impl App {
         if hit(ctrl, Key::I) {
             self.import();
         }
-        for (key, shown) in [(Key::F3, &mut self.show_mixer), (Key::F4, &mut self.show_inspector), (Key::F5, &mut self.show_browser)] {
+        for (key, shown) in [(Key::F3, &mut self.show_mixer), (Key::F4, &mut self.show_inspector), (Key::F5, &mut self.show_browser), (Key::F6, &mut self.words.open)] {
             *shown ^= hit(Modifiers::NONE, key);
         }
         // The rest would interfere with typing.
@@ -330,6 +343,9 @@ impl App {
             self.paste_clips();
         }
         let none = Modifiers::NONE;
+        if self.words.open && self.words.page == lyrics::TIMING && hit(none, Key::Enter) {
+            self.time_line();
+        }
         if hit(none, Key::Space) {
             self.session.toggle_play();
         }
@@ -344,7 +360,11 @@ impl App {
             self.split();
         }
         if hit(none, Key::Delete) || hit(none, Key::Backspace) {
-            self.delete_selected();
+            if self.notes.clip.is_some() && !self.notes.chosen.is_empty() {
+                self.reset_notes();
+            } else {
+                self.delete_selected();
+            }
         }
         // Switching effects while singing, without looking for the mouse.
         let keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
@@ -489,6 +509,7 @@ impl App {
                 check_item(ui, &mut self.show_mixer, format!("{}  ({})", tr("Mixer"), "F3"));
                 check_item(ui, &mut self.show_inspector, format!("{}  ({})", tr("Inspector"), "F4"));
                 check_item(ui, &mut self.show_browser, format!("{}  ({})", tr("Effect browser"), "F5"));
+                check_item(ui, &mut self.words.open, format!("{}  ({})", tr("Lyrics"), "F6"));
                 check_item(ui, &mut self.show_video, tr("Video preview"));
                 check_item(ui, &mut self.view.follow, tr("Follow the playhead"));
                 ui.separator();
@@ -995,6 +1016,8 @@ impl App {
         }
         CentralPanel::no_frame().show(ui, |ui| self.timeline(ui));
         self.video_window(ctx);
+        self.lyrics_window(ctx);
+        self.notes_window(ctx);
         self.effect_windows(ctx);
     }
 }
@@ -1113,12 +1136,124 @@ mod tests {
             muted: false,
             pitch: 0.0,
             speed: 1.0,
+            notes: vec![],
         });
         s.app.session.replace_project(p, None);
         s.app.view.zoom = 60.0;
         s.frame(vec![]);
         s.frame(vec![]);
         s
+    }
+
+    #[test]
+    fn lyrics_get_their_times_while_the_song_plays() {
+        let mut s = with_two_tracks();
+        s.app.session.project.lyrics = crate::lyrics::read("First\n\nSecond\nThird".as_bytes());
+        s.key(Key::F6, Modifiers::NONE);
+        s.click("Timing");
+        s.app.session.seek(1.0);
+        s.key(Key::Enter, Modifiers::NONE);
+        s.app.session.seek(2.5);
+        s.click("Sung now (Enter)");
+        let times = |s: &Screen| s.app.session.project.lyrics.iter().map(|l| l.time).collect::<Vec<_>>();
+        assert_eq!(times(&s), [Some(1.0), None, Some(2.5), None]);
+        // A click on a line goes on from there.
+        let row = s.texts.iter().rfind(|(t, _)| t == "First").unwrap().1.center();
+        s.frame(vec![Event::PointerMoved(row)]);
+        s.button(row, true);
+        s.button(row, false);
+        s.frame(vec![]);
+        assert_eq!(s.app.session.position(), 1.0);
+        s.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(times(&s), [Some(1.0), None, Some(2.5), None]);
+        // In the lane it can be dragged, but not past the next line.
+        s.key(Key::F6, Modifiers::NONE);
+        s.frame(vec![]);
+        let from = s.find("First");
+        s.drag(from, vec2(30.0, 0.0));
+        assert!((times(&s)[0].unwrap() - 1.5).abs() < 0.02, "{:?}", times(&s));
+        let from = s.find("First");
+        s.drag(from, vec2(200.0, 0.0));
+        assert!((times(&s)[0].unwrap() - 2.45).abs() < 0.001, "{:?}", times(&s));
+        // Large enough to sing from, wherever the song is.
+        s.key(Key::F6, Modifiers::NONE);
+        s.click("Sing");
+        s.app.session.seek(2.6);
+        s.frame(vec![]);
+        let large = s.texts.iter().filter(|(t, r)| t == "Second" && r.height() > 40.0).count();
+        assert_eq!(large, 1, "{:?}", s.texts);
+    }
+
+    #[test]
+    fn a_wrong_note_is_moved_in_its_window() {
+        let mut s = with_two_tracks();
+        let song = crate::notes::tests::sing(48000, &[(0.0, 0.3), (57.0, 0.8), (0.0, 0.2), (59.3, 0.8), (0.0, 1.9)], 0.0);
+        s.app.session.sources.insert("missing.wav".into(), Source::Ready(Arc::new(song)));
+        let clip = s.clips(0)[0].clone();
+        let pos = s.find("take");
+        s.frame(vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false, true, false] {
+            s.button(pos, pressed);
+        }
+        let wait = |s: &mut Screen, done: &dyn Fn(&Screen) -> bool| {
+            for _ in 0..500 {
+                s.app.session.update();
+                s.frame(vec![]);
+                if done(s) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("never done: {:?}", s.texts);
+        };
+        assert_eq!(s.app.notes.clip, Some(clip.id));
+        wait(&mut s, &|s| s.texts.iter().any(|(t, _)| t == "Correct"));
+        // In the key of C the second note belongs on the B below.
+        s.click("Correct");
+        let notes = s.clips(0)[0].notes.clone();
+        let far: Vec<f32> = notes.iter().map(|n| n.pitch()).collect();
+        assert!(notes.len() == 2 && far.iter().zip([57.0, 59.0]).all(|(a, b)| (a - b).abs() < 1e-3), "{notes:?}");
+        s.click("As sung");
+        assert!(s.clips(0)[0].notes.is_empty());
+        // By hand, up to the next key.
+        let row = {
+            let of = |n: &str| s.texts.iter().find(|(t, _)| t == n).unwrap().1.center();
+            (of("A3").y - of("B3").y) / 2.0
+        };
+        let at = { let r = s.texts.iter().find(|(t, _)| t == "A3").unwrap().1.center(); let w = s.app.notes_place(0.7); pos2(w, r.y) };
+        s.drag(at, vec2(0.0, -row * 1.2));
+        let notes = s.clips(0)[0].notes.clone();
+        assert!(notes.len() == 1 && (notes[0].pitch() - 58.0).abs() < 1e-3, "{notes:?}");
+        // Delete resets the note and leaves the clip alone.
+        s.key(Key::Delete, Modifiers::NONE);
+        assert!(s.clips(0).len() == 1 && s.clips(0)[0].notes.is_empty());
+        s.key(Key::Z, Modifiers::COMMAND);
+        assert_eq!(s.clips(0)[0].notes, notes);
+    }
+
+    #[test]
+    fn silence_is_cut_out_of_a_clip() {
+        let mut s = with_two_tracks();
+        let sung = |t: f64| (0.5..1.5).contains(&t) || (2.5..3.5).contains(&t);
+        let sound = (0..4 * 48000).map(|i| i as f64 / 48000.0).map(|t| if sung(t) { (t * 2000.0).sin() as f32 * 0.5 } else { 0.0005 }).collect();
+        let source = crate::media::AudioSource::new(vec![sound], 48000);
+        s.app.session.sources.insert("missing.wav".into(), Source::Ready(Arc::new(source)));
+        let id = s.clips(0)[0].id;
+        s.app.view.clips = vec![id];
+        s.app.session.project.tracks[0].clips[0].fade_out = 0.3;
+        s.app.open_silence();
+        (0..3).for_each(|_| s.frame(vec![]));
+        s.find("2 parts stay, 1.4 seconds are taken out");
+        s.click("Cut");
+        let got: Vec<_> = s.clips(0).iter().map(|c| (c.start, c.offset, c.len)).collect();
+        for (a, b) in got.iter().zip([(1.42, 0.42, 1.28), (3.42, 2.42, 1.28)]) {
+            assert!((a.0 - b.0).abs() < 0.011 && (a.1 - b.1).abs() < 0.011 && (a.2 - b.2).abs() < 0.021, "{got:?}");
+        }
+        assert_eq!((got.len(), s.app.view.clips.len()), (2, 2));
+        assert!(s.app.dialog.is_none() && s.clips(0).iter().all(|c| c.fade_in > 0.0 && c.fade_out > 0.0 && c.fade_out < 0.01));
+        (0..3).for_each(|_| s.frame(vec![]));
+        s.key(Key::Z, Modifiers::COMMAND);
+        assert_eq!((s.clips(0).len(), s.clips(0)[0].id, s.clips(0)[0].fade_out), (1, id, 0.3));
     }
 
     #[test]
@@ -1135,7 +1270,7 @@ mod tests {
                 (0..2).for_each(|_| s.frame(vec![]));
             }
             s.app.page = settings::Page::Overview;
-            for dialog in [Dialog::Settings, Dialog::Plugins(Chain::Master), Dialog::LinkApp, Dialog::Export, Dialog::Recover, Dialog::Confirm(Pending::New)] {
+            for dialog in [Dialog::Settings, Dialog::Plugins(Chain::Master), Dialog::LinkApp, Dialog::Export, Dialog::Silence, Dialog::Recover, Dialog::Confirm(Pending::New)] {
                 s.app.dialog = Some(dialog);
                 (0..3).for_each(|_| s.frame(vec![]));
                 match dialog {
@@ -1234,8 +1369,32 @@ mod tests {
         s.click("Tiếng Việt");
         s.frame(vec![]);
         s.find("Tệp");
-        s.app.set_language("en".into());
+        s.app.set_language(&s.ctx.clone(), "en".into());
         // Settings are saved with each frame; the next test starts from them.
+        s.frame(vec![]);
+    }
+
+    #[test]
+    fn every_language_can_be_read() {
+        let mut s = with_two_tracks();
+        let ctx = s.ctx.clone();
+        for (code, name) in crate::i18n::languages() {
+            s.app.set_language(&ctx, code.clone());
+            s.frame(vec![]);
+            s.app.dialog = Some(Dialog::Settings);
+            (0..3).for_each(|_| s.frame(vec![]));
+            s.app.dialog = None;
+            for text in crate::i18n::texts().into_iter().chain([name.as_str()]) {
+                for font in [FontId::proportional(12.0), theme::strong(12.0)] {
+                    let lacks: String = text.chars().filter(|c| *c != '\n' && !ctx.fonts_mut(|f| f.has_glyph(&font, *c))).collect();
+                    assert!(lacks.is_empty(), "{code}: {lacks:?} in {text:?}");
+                }
+            }
+            // The menus still fit beside the name of the project.
+            let last = s.texts.iter().find(|(t, _)| t == tr("Settings")).unwrap().1;
+            assert!(last.right() < 460.0, "{code}: {last:?}");
+        }
+        s.app.set_language(&ctx, "en".into());
         s.frame(vec![]);
     }
 

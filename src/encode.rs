@@ -3,6 +3,7 @@
 
 use crate::i18n::{tr, trf};
 use crate::media::{self, TICKS, start_media_foundation};
+use crate::subtitles::{self, Words};
 use anyhow::{Context, Result};
 use std::fs::File;
 use std::io::BufWriter;
@@ -211,12 +212,13 @@ fn sink(path: &Path) -> Result<IMFSinkWriter> {
 /// Writes a video again with the mix as its sound. The video begins `start`
 /// seconds into the mix. Its pictures are copied as they are where the MP4
 /// format allows it, otherwise encoded again. `each` is told how far it is, in
-/// seconds, and returns false to stop early.
-pub fn video(mix: &Path, source: &Path, start: f64, to: &Path, each: impl FnMut(f64) -> bool) -> Result<()> {
-    write_video(mix, source, start, to, true, each)
+/// seconds, and returns false to stop early. With `words` they are written on
+/// the pictures, which then have to be encoded again.
+pub fn video(mix: &Path, source: &Path, start: f64, to: &Path, words: Option<&Words>, each: impl FnMut(f64) -> bool) -> Result<()> {
+    write_video(mix, source, start, to, words, true, each)
 }
 
-fn write_video(mix: &Path, source: &Path, start: f64, to: &Path, copy: bool, mut each: impl FnMut(f64) -> bool) -> Result<()> {
+fn write_video(mix: &Path, source: &Path, start: f64, to: &Path, words: Option<&Words>, copy: bool, mut each: impl FnMut(f64) -> bool) -> Result<()> {
     start_media_foundation()?;
     let rate = match hound::WavReader::open(mix)?.spec().sample_rate {
         r @ (44100 | 48000) => r,
@@ -228,8 +230,9 @@ fn write_video(mix: &Path, source: &Path, start: f64, to: &Path, copy: bool, mut
     unsafe {
         let native = reader.GetNativeMediaType(media::VIDEO, 0)?;
         let kind = native.GetGUID(&MF_MT_SUBTYPE)?;
-        let copied = copy && (kind == MFVideoFormat_H264 || kind == MFVideoFormat_HEVC);
+        let copied = copy && words.is_none() && (kind == MFVideoFormat_H264 || kind == MFVideoFormat_HEVC);
         let writer = sink(to).with_context(|| trf("Cannot write {}", &[&to.display()]))?;
+        let mut subtitles = None;
         let pictures = if copied {
             reader.SetCurrentMediaType(media::VIDEO, None, &native)?;
             let index = writer.AddStream(&native)?;
@@ -254,6 +257,11 @@ fn write_video(mix: &Path, source: &Path, start: f64, to: &Path, copy: bool, mut
                 t.SetUINT32(&MF_MT_VIDEO_ROTATION, turn)?;
             }
             let index = writer.AddStream(&t).context(tr("Windows has no encoder for this format"))?;
+            if let Some(words) = words {
+                let turn = native.GetUINT32(&MF_MT_VIDEO_ROTATION).unwrap_or(0);
+                let stride = from.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or((size >> 32) as u32) as usize;
+                subtitles = Some((subtitles::Writer::new(words, (size >> 32) as usize, size as u32 as usize, turn), stride));
+            }
             // Said on both sides, it would be done twice.
             let _ = from.DeleteItem(&MF_MT_VIDEO_ROTATION);
             writer.SetInputMediaType(index, &from, None)?;
@@ -283,7 +291,15 @@ fn write_video(mix: &Path, source: &Path, start: f64, to: &Path, copy: bool, mut
                 last = f64::max(last, t + data.GetSampleDuration().unwrap_or(0) as f64 / TICKS);
                 // The sound stays a little ahead, so neither waits for the other.
                 until((t + 0.5).min(long), &mut stream)?;
-                writer.WriteSample(pictures, data)?;
+                match &mut subtitles {
+                    Some((words, stride)) => {
+                        // The decoder may still need its picture, so the words go on a copy.
+                        let mut picture = media::with_bytes(data, |b| b.to_vec())?;
+                        words.write(&mut picture, *stride, start + t);
+                        writer.WriteSample(pictures, &new_sample(&picture, s.time, data.GetSampleDuration().unwrap_or(0))?)?;
+                    }
+                    None => writer.WriteSample(pictures, data)?,
+                }
                 if !each(t) {
                     break;
                 }
@@ -366,6 +382,38 @@ mod tests {
     }
 
     #[test]
+    fn lyrics_are_written_on_a_video() {
+        let dir = std::env::temp_dir().join(format!("taperoom-words-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (clip, mix, out) = (dir.join("clip.mp4"), dir.join("mix.wav"), dir.join("out.mp4"));
+        let mut w = Writer::new(&mix, Format::Wav(Depth::Float32), 48000).unwrap();
+        (0..48000 * 3).for_each(|_| w.push([0.0; 2]).unwrap());
+        w.finish().unwrap();
+        // The video begins two seconds into the song: the words are seen from its first second on.
+        let words = Words { lines: crate::lyrics::read("[00:03.00]MMMMMMMM\n".as_bytes()), font: "Segoe UI".into() };
+        for turn in [0, 90, 180, 270] {
+            media::tests::make_mp4(&clip, turn);
+            video(&mix, &clip, 2.0, &out, Some(&words), |_| true).unwrap();
+            let mut read = media::VideoReader::open(&out).unwrap();
+            // Counts white points in the upper and the lower half, the way the video is watched.
+            let mut white = |t: f64| {
+                let f = read.frame_at(t).unwrap().unwrap();
+                assert_eq!(f.width > f.height, turn % 180 == 0);
+                let mut n = [0; 2];
+                for (i, p) in f.rgba.chunks_exact(4).enumerate() {
+                    n[(i / f.width * 2 / f.height).min(1)] += p[..3].iter().all(|c| *c > 185) as usize;
+                }
+                n
+            };
+            // Between the parts there is time for the line to come, so look long before it.
+            let (early, sung) = (white(0.0), white(1.5));
+            assert!(sung[0] == 0 && sung[1] > 300, "{turn}: {sung:?}");
+            assert!(early[0] == 0 && early[1] < sung[1], "{turn}: {early:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_video_gets_the_mix_as_its_sound() {
         let dir = std::env::temp_dir().join(format!("taperoom-video-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -380,7 +428,7 @@ mod tests {
                 w.push([s, s]).unwrap();
             }
             w.finish().unwrap();
-            write_video(&mix, &clip, 0.5, &out, copy, |_| true).unwrap();
+            write_video(&mix, &clip, 0.5, &out, None, copy, |_| true).unwrap();
             let info = media::probe_video(&out).unwrap();
             assert!(info.has_audio && (info.duration - long).abs() < 0.15, "{} {long}", info.duration);
             let f = |p: &Path| media::VideoReader::open(p).unwrap().frame_at(0.0).unwrap().unwrap();

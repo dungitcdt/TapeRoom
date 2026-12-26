@@ -220,6 +220,11 @@ impl App {
             self.video_lane(ui, &theme, Rect::from_x_y_ranges(full.x_range(), y..=y + VIDEO), lanes);
             y += VIDEO + 1.0;
         }
+        if !self.session.project.lyrics.is_empty() {
+            let height = super::lyrics::LANE;
+            self.lyrics_lane(ui, &theme, Rect::from_x_y_ranges(full.x_range(), y..=y + height), lanes);
+            y += height + 1.0;
+        }
         self.view.rows.clear();
         let mut heads = vec![];
         let project = &self.session.project;
@@ -1184,6 +1189,9 @@ impl App {
         if clip.pitch != 0.0 {
             label += &format!("   {:+} st", clip.pitch);
         }
+        if clip.tone().is_some_and(|t| t.2 != 0) {
+            label += &format!("   {}", tr("Notes changed"));
+        }
         if clip.speed != 1.0 {
             label += &format!("   {:.0}%", clip.speed * 100.0);
         }
@@ -1214,6 +1222,7 @@ impl App {
             }
             _ => {}
         }
+        self.show_silence(p, clip, body, lanes, theme.lane.gamma_multiply(0.8));
         // Fades darken the part they take away.
         let (fi, fo) = (self.view.x(lanes, clip.start + clip.fade_in), self.view.x(lanes, clip.end() - clip.fade_out));
         let (top, bottom) = (title.bottom(), rect.bottom());
@@ -1301,6 +1310,9 @@ impl App {
             }
             if r.dragged() && let Some(at) = r.interact_pointer_pos() {
                 self.drag_clip(clip.id, at, free);
+            }
+            if grip == Grip::Body && r.double_clicked() {
+                self.open_notes(clip.id);
             }
             if grip == Grip::Body {
                 context(&r).show(|ui| self.clip_menu(ui));
@@ -1409,6 +1421,12 @@ impl App {
         }
         if item(ui, tr("Normalize"), "") {
             self.normalize_clips();
+        }
+        if let [id] = self.view.clips[..] && item(ui, tr("Edit notes..."), "") {
+            self.open_notes(id);
+        }
+        if item(ui, tr("Cut silence..."), "") {
+            self.open_silence();
         }
         if item(ui, tr("Crossfade overlaps"), "X") {
             self.crossfade();

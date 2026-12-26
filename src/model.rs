@@ -56,20 +56,36 @@ pub struct Clip {
     /// 2 is twice as fast. `offset` and `len` count time as it is played.
     #[serde(default = "normal")]
     pub speed: f64,
+    /// Notes that are not played as they were sung.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<crate::notes::Note>,
 }
 
 fn normal() -> f64 {
     1.0
 }
 
-/// Pitch in cents and speed in ten-thousandths, to tell versions of a sound apart.
-pub type Tone = (i32, i32);
+/// Pitch in cents, speed in ten-thousandths and a number for the changed notes,
+/// to tell versions of a sound apart.
+pub type Tone = (i32, i32, u64);
 
 impl Clip {
     /// None for a sound that is played as it is.
     pub fn tone(&self) -> Option<Tone> {
-        let tone = ((self.pitch * 100.0).round() as i32, (self.speed * 10_000.0).round() as i32);
-        (tone != (0, 10_000)).then_some(tone)
+        let tone = ((self.pitch * 100.0).round() as i32, (self.speed * 10_000.0).round() as i32, self.notes_number());
+        (tone != (0, 10_000, 0)).then_some(tone)
+    }
+
+    /// 0 if every note is played as it was sung.
+    fn notes_number(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let changed = || self.notes.iter().filter(|n| n.shift != 0.0 || n.steady != 0.0);
+        if changed().next().is_none() {
+            return 0;
+        }
+        let mut h = std::hash::DefaultHasher::new();
+        changed().for_each(|n| (n.from.to_bits(), n.to.to_bits(), n.sung.to_bits(), n.shift.to_bits(), n.steady.to_bits()).hash(&mut h));
+        h.finish().max(1)
     }
 
     /// Plays the same part of the sound faster or slower.
@@ -332,6 +348,8 @@ pub struct Project {
     pub pre_roll: u32,
     #[serde(default)]
     pub markers: Vec<Marker>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lyrics: Vec<crate::lyrics::Line>,
     #[serde(default)]
     pub tempos: Vec<TempoChange>,
     #[serde(default)]
@@ -357,6 +375,7 @@ impl Default for Project {
             punch: false,
             pre_roll: 0,
             markers: vec![],
+            lyrics: vec![],
             tempos: vec![],
             groups: vec![],
             next_id: 1,
@@ -711,6 +730,7 @@ mod tests {
             muted: false,
             pitch: 0.0,
             speed: 1.0,
+            notes: vec![],
         }
     }
 

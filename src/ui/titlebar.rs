@@ -257,7 +257,7 @@ impl App {
         menu(&r).show(|ui| {
             for (code, name) in crate::i18n::languages() {
                 if ui.radio(code == current, name).clicked() {
-                    self.set_language(code);
+                    self.set_language(ui.ctx(), code);
                     ui.close();
                 }
             }
@@ -265,8 +265,9 @@ impl App {
         r.on_hover_text(tr("Language"));
     }
 
-    pub(super) fn set_language(&mut self, code: String) {
+    pub(super) fn set_language(&mut self, ctx: &Context, code: String) {
         crate::i18n::set_language(&code);
         self.session.config.language = code;
+        self.install_font(ctx);
     }
 }

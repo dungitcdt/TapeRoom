@@ -360,6 +360,12 @@ impl App {
             if ui.button(tr("Normalize")).on_hover_text(tr("Set the loudest point to 0 dB")).clicked() {
                 self.normalize_clips();
             }
+            if ui.button(tr("Edit notes...")).on_hover_text(tr("Shows the notes of a sung clip, to move them one by one")).clicked() {
+                self.open_notes(id);
+            }
+            if ui.button(tr("Cut silence...")).clicked() {
+                self.open_silence();
+            }
             if ui.button(tr("Find key")).on_hover_text(tr("Listens to the clip and tells its key")).clicked() {
                 self.session.find_key(Some(id), None);
             }

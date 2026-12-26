@@ -138,7 +138,7 @@ impl App {
                 let current = self.session.config.language.clone();
                 for (code, name) in i18n::languages() {
                     if ui.radio(code == current, name).clicked() {
-                        self.set_language(code);
+                        self.set_language(ui.ctx(), code);
                     }
                 }
             }
@@ -393,7 +393,7 @@ impl App {
     }
 
     pub fn install_font(&mut self, ctx: &Context) {
-        if !super::theme::install_fonts(ctx, &self.session.config.font) {
+        if !super::theme::install_fonts(ctx, &self.session.config.font, &self.session.config.language) {
             let name = std::mem::replace(&mut self.session.config.font, super::theme::SEGOE.into());
             self.session.messages.push(trf("The font {} is not on this computer.", &[&name]));
         }
@@ -521,7 +521,7 @@ fn shortcuts(ui: &mut Ui, theme: &Theme) {
             (tr("Double-click"), tr("Reset a knob or fader")),
         ]),
         (tr("View"), vec![
-            ("F3  F4  F5", tr("Mixer, inspector, effect browser")),
+            ("F3  F4  F5  F6", tr("Mixer, inspector, effect browser, lyrics")),
             ("+  -  F", tr("Zoom in, zoom out, show everything")),
             (tr("Ctrl+wheel"), tr("Zoom at the pointer")),
         ]),

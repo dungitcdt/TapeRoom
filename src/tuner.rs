@@ -21,6 +21,11 @@ pub const SCALES: [&str; 5] = ["Chromatic", "Major", "Minor", "Penta maj", "Pent
 /// Notes of each scale above its key, one bit each.
 const NOTES: [u16; 5] = [0b1111_1111_1111, 0b1010_1011_0101, 0b0101_1010_1101, 0b0010_1001_0101, 0b0100_1010_1001];
 
+/// Samples from one measurement to the next.
+pub fn hop(rate: f32) -> usize {
+    (rate / 200.0) as usize
+}
+
 pub struct Settings {
     pub key: usize,
     pub scale: usize,
@@ -85,19 +90,9 @@ impl Tuner {
 
     pub fn run(&mut self, l: &mut [f32], r: &mut [f32], rate: f32, set: &Settings) {
         let factor = ((rate / 16000.0).round() as usize).max(1);
-        let hop = (rate / 200.0) as usize;
+        let hop = hop(rate);
         for (l, r) in l.iter_mut().zip(r) {
-            self.at = (self.at + 1) % SIZE;
-            // One bad sample must not stay in the memory.
-            self.ring[0][self.at] = if l.is_finite() { *l } else { 0.0 };
-            self.ring[1][self.at] = if r.is_finite() { *r } else { 0.0 };
-            self.sum += self.ring[0][self.at] + self.ring[1][self.at];
-            self.summed += 1;
-            if self.summed >= factor {
-                self.small[self.small_at] = self.sum / factor as f32;
-                self.small_at = (self.small_at + 1) % LOOK;
-                (self.sum, self.summed) = (0.0, 0);
-            }
+            self.keep(*l, *r, factor);
             self.wait += 1;
             if self.wait >= hop {
                 self.wait = 0;
@@ -107,6 +102,27 @@ impl Tuner {
             self.ratio += ((self.shift / 12.0).exp2() - self.ratio) * 0.02;
             (*l, *r) = self.read(rate);
         }
+    }
+
+    fn keep(&mut self, l: f32, r: f32, factor: usize) {
+        self.at = (self.at + 1) % SIZE;
+        // One bad sample must not stay in the memory.
+        self.ring[0][self.at] = if l.is_finite() { l } else { 0.0 };
+        self.ring[1][self.at] = if r.is_finite() { r } else { 0.0 };
+        self.sum += self.ring[0][self.at] + self.ring[1][self.at];
+        self.summed += 1;
+        if self.summed >= factor {
+            self.small[self.small_at] = self.sum / factor as f32;
+            self.small_at = (self.small_at + 1) % LOOK;
+            (self.sum, self.summed) = (0.0, 0);
+        }
+    }
+
+    /// Only tells the note at the end of some sound, as a MIDI number.
+    pub fn listen(&mut self, l: &[f32], r: &[f32], rate: f32) -> Option<f32> {
+        let factor = ((rate / 16000.0).round() as usize).max(1);
+        l.iter().zip(r).for_each(|(l, r)| self.keep(*l, *r, factor));
+        self.measure(rate, factor).map(|p| 69.0 + 12.0 * (rate / p / 440.0).log2())
     }
 
     fn follow(&mut self, rate: f32, factor: usize, hop: usize, set: &Settings) {
@@ -233,7 +249,7 @@ impl Tuner {
 
 /// The closest note of a scale. The present one is kept until another is
 /// clearly closer, so that a note between two does not flutter.
-fn nearest(note: f32, key: usize, scale: usize, present: Option<i32>) -> i32 {
+pub fn nearest(note: f32, key: usize, scale: usize, present: Option<i32>) -> i32 {
     let allowed = |n: i32| NOTES[scale.min(4)] >> (n - key as i32).rem_euclid(12) & 1 == 1;
     let middle = note.round() as i32;
     let far = |n: &i32| (*n as f32 - note).abs();

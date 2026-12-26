@@ -144,7 +144,7 @@ pub fn key_picker(ui: &mut Ui, theme: &Theme, slot: &mut PluginSlot, choices: &[
 /// The controls of an effect: spread out in a window, or `narrow` for a side panel.
 pub fn editor(ui: &mut Ui, theme: &Theme, kind: Kind, v: &mut [f32], live: Option<&Builtin>, rate: f32, narrow: bool) {
     match kind {
-        Kind::Eq => equalizer(ui, theme, v, rate, narrow),
+        Kind::Eq => equalizer(ui, theme, v, live, rate, narrow),
         Kind::Compressor | Kind::Gate | Kind::Limiter => dynamics(ui, theme, kind, v, live, narrow),
         Kind::Tune => {
             tuner(ui, theme, live);
@@ -227,7 +227,45 @@ fn knobs(ui: &mut Ui, theme: &Theme, kind: Kind, values: &mut [f32], range: Rang
 const BANDS: [(&str, usize, Option<usize>, Option<usize>); 5] =
     [("Low cut", 0, None, None), ("Low", 1, Some(2), None), ("Mid 1", 3, Some(4), Some(5)), ("Mid 2", 6, Some(7), Some(8)), ("High", 9, Some(10), None)];
 
-fn equalizer(ui: &mut Ui, theme: &Theme, v: &mut [f32], rate: f32, narrow: bool) {
+/// Quietest level in the picture behind the curve.
+const FLOOR: f32 = -84.0;
+
+/// How loud each frequency is, for `count` places from 20 Hz to 20 kHz. Rises
+/// at once and falls slowly, so that the eye can follow.
+fn heard(ui: &Ui, live: Option<&Builtin>, rate: f32, count: usize) -> Option<Vec<f32>> {
+    let scope = live?.scope.as_ref()?;
+    let id = ui.scope_id().with("heard");
+    let written = scope.count();
+    let (mut shown, before): (Vec<f32>, usize) = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+    shown.resize(count, FLOOR);
+    // Nothing new means that the sound has stopped.
+    let levels = (written != before).then(|| scope.levels());
+    let fall = 45.0 * ui.input(|i| i.stable_dt).min(0.1);
+    let bin = |i: f32| 20.0 * 10f32.powf(i / count as f32 * 3.0) / rate * crate::spectrum::Scope::SIZE as f32;
+    for (i, now) in shown.iter_mut().enumerate() {
+        let level = levels.as_ref().map_or(FLOOR, |l| {
+            let (a, b) = (bin(i as f32), bin(i as f32 + 1.0));
+            let level = if b - a > 1.0 {
+                l[(a as usize).min(l.len() - 1)..(b.ceil() as usize).min(l.len())].iter().copied().fold(FLOOR, f32::max)
+            } else {
+                // Low notes lie between the steps of the analysis.
+                let k = (a as usize).min(l.len() - 2);
+                l[k] + (l[k + 1] - l[k]) * (a - k as f32).clamp(0.0, 1.0)
+            };
+            // Music gets quieter towards the top. This much more there makes it look even.
+            level + 3.0 * (bin(i as f32) / bin(count as f32 * 0.566)).log2()
+        });
+        *now = level.max(*now - fall).clamp(FLOOR, 6.0);
+    }
+    let any = shown.iter().any(|l| *l > FLOOR);
+    if any {
+        ui.ctx().request_repaint();
+    }
+    ui.data_mut(|d| d.insert_temp(id, (shown.clone(), written)));
+    any.then_some(shown)
+}
+
+fn equalizer(ui: &mut Ui, theme: &Theme, v: &mut [f32], live: Option<&Builtin>, rate: f32, narrow: bool) {
     const RANGE: f32 = 20.0;
     let (rect, _) = ui.allocate_exact_size(if narrow { vec2(ui.available_width(), 104.0) } else { vec2(500.0, 190.0) }, Sense::hover());
     let p = ui.painter().with_clip_rect(rect);
@@ -247,6 +285,26 @@ fn equalizer(ui: &mut Ui, theme: &Theme, v: &mut [f32], rate: f32, narrow: bool)
     for db in [-12.0, 0.0, 12.0] {
         p.hline(rect.x_range(), y(db), super::theme::hair(if db == 0.0 { theme.lcd_text.gamma_multiply(0.3) } else { line }));
         p.text(pos2(rect.left() + 3.0, y(db) - 1.0), Align2::LEFT_BOTTOM, format!("{db:+}"), digits(9.0), theme.lcd_text.gamma_multiply(0.6));
+    }
+    let count = (rect.width() / if narrow { 2.0 } else { 3.0 }) as usize;
+    if let Some(levels) = heard(ui, live, rate, count) {
+        let step = rect.width() / (count - 1) as f32;
+        let ink = theme.lcd_text.gamma_multiply(0.16);
+        let mut fill = Mesh::default();
+        let mut top = vec![];
+        for (i, level) in levels.iter().enumerate() {
+            let at = pos2(rect.left() + i as f32 * step, rect.bottom() - (level - FLOOR) / (6.0 - FLOOR) * rect.height());
+            fill.colored_vertex(at, ink);
+            fill.colored_vertex(pos2(at.x, rect.bottom()), ink);
+            if i > 0 {
+                let n = 2 * i as u32;
+                fill.add_triangle(n - 2, n - 1, n);
+                fill.add_triangle(n - 1, n, n + 1);
+            }
+            top.push(at);
+        }
+        p.add(Shape::mesh(fill));
+        p.add(Shape::line(top, Stroke::new(1.0, theme.lcd_text.gamma_multiply(0.38))));
     }
     for (n, (name, f, gain, width)) in BANDS.into_iter().enumerate() {
         let at = pos2(x(v[f]).clamp(rect.left() + 6.0, rect.right() - 6.0), y(gain.map_or(0.0, |g| v[g])));
