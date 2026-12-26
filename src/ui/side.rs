@@ -13,6 +13,13 @@ use eframe::egui::*;
 impl App {
     pub fn inspector(&mut self, ui: &mut Ui) {
         let theme = self.theme.clone();
+        let mut tab = self.session.config.effects_tab as usize;
+        tabs(ui, &theme, &[tr("Track"), tr("Effects")], &mut tab);
+        self.session.config.effects_tab = tab == 1;
+        ui.add_space(4.0);
+        if tab == 1 {
+            return self.effects_tab(ui, &theme);
+        }
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 5.0;
             match self.view.track.filter(|id| self.session.project.track_mut(*id).is_some()) {
@@ -29,6 +36,156 @@ impl App {
                 self.inspect_clip(ui, &theme, id);
             }
         });
+    }
+
+    /// The built-in effects of a track, each with its controls in place.
+    fn effects_tab(&mut self, ui: &mut Ui, theme: &Theme) {
+        let track = self.view.track;
+        if self.master_effects.is_some_and(|t| t != track) {
+            self.master_effects = None;
+        }
+        let chain = match track {
+            Some(id) if self.master_effects.is_none() => Chain::Track(id),
+            _ => Chain::Master,
+        };
+        let tracks: Vec<(u64, String)> = self.session.project.tracks.iter().map(|t| (t.id, t.name.clone())).collect();
+        let name = match chain {
+            Chain::Track(id) => tracks.iter().find(|t| t.0 == id).map_or(String::new(), |t| t.1.clone()),
+            Chain::Master => tr("Master").into(),
+        };
+        let mut add = None;
+        ui.horizontal(|ui| {
+            dropdown(ui, theme, &name, ui.available_width() - 30.0, tr("Show the effects of"), |ui| {
+                for (id, name) in &tracks {
+                    if ui.selectable_label(chain == Chain::Track(*id), name).clicked() {
+                        self.view.track = Some(*id);
+                        self.master_effects = None;
+                    }
+                }
+                ui.separator();
+                if ui.selectable_label(chain == Chain::Master, tr("Master")).clicked() {
+                    self.master_effects = Some(self.view.track);
+                }
+            });
+            let r = tool_button(ui, theme, Glyph::Font(icon::ADD), None, vec2(22.0, 18.0), tr("Add effect"));
+            Popup::menu(&r).show(|ui| {
+                for kind in fx::ALL {
+                    if ui.button(kind.name()).clicked() {
+                        add = Some(kind);
+                        ui.close();
+                    }
+                }
+            });
+        });
+        ui.add_space(2.0);
+        let zone = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+        ScrollArea::vertical().id_salt("effects tab").auto_shrink([false, false]).show(ui, |ui| {
+            // Beside the scroll bar.
+            ui.set_width(ui.available_width() - 6.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.push_id(chain_key(chain), |ui| self.effect_cards(ui, theme, chain, zone, &mut add));
+        });
+        self.drop_effect_on(ui, theme, chain, zone);
+        if let Some(kind) = add {
+            self.session.add_builtin(chain, kind);
+        }
+    }
+
+    fn effect_cards(&mut self, ui: &mut Ui, theme: &Theme, chain: Chain, zone: Rect, add: &mut Option<fx::Kind>) {
+        let rate = self.session.rate() as f32;
+        let moving = mixer::moving(ui.ctx());
+        let count = self.session.chain_mut(chain).map_or(0, |c| c.len());
+        let (mut rows, mut remove, mut others) = (vec![], None, 0);
+        for i in 0..count {
+            let Some(slot) = self.session.chain_mut(chain).map(|c| c[i].clone()) else { return };
+            let Some(kind) = fx::Kind::from_id(&slot.cid) else {
+                others += 1;
+                continue;
+            };
+            let live = self.session.builtins.get(&slot.uid).cloned();
+            let Some(slot) = self.session.chain_mut(chain).map(|c| &mut c[i]) else { return };
+            for value in kind.defaults().into_iter().skip(slot.params.len()) {
+                slot.params.push(value);
+            }
+            let fold = Id::unique("folded effect").with(slot.uid);
+            let mut folded: bool = ui.data(|d| d.get_temp(fold)).unwrap_or(false);
+            let back = ui.painter().add(Shape::Noop);
+            let card = ui.push_id(slot.uid, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+                let r = ui.interact(head, ui.scope_id().with("head"), Sense::click_and_drag());
+                r.widget_info(|| WidgetInfo::selected(Role::Button, true, !folded, kind.name()));
+                mixer::drag_effect(&r, theme, slot);
+                if r.clicked() {
+                    folded = !folded;
+                }
+                let mut bar = super::timeline::child(ui, "bar", head.shrink2(vec2(4.0, 2.0)), head);
+                bar.horizontal_centered(|ui| {
+                    let on = (!slot.bypass).then_some(*theme.accent);
+                    let tip = if slot.bypass { tr("Turn on") } else { tr("Bypass") };
+                    if tool_button(ui, theme, Glyph::Font(icon::POWER), on, vec2(18.0, 17.0), tip).clicked() {
+                        slot.bypass = !slot.bypass;
+                    }
+                });
+                let ink = if slot.bypass { *theme.text_dim } else { *theme.text };
+                let fade = if moving == Some(slot.uid) { 0.4 } else { 1.0 };
+                let p = ui.painter();
+                p.text(head.left_center() + vec2(28.0, 0.0), Align2::LEFT_CENTER, kind.name(), strong(11.5), ink.gamma_multiply(fade));
+                p.text(head.right_center() - vec2(32.0, 0.0), Align2::CENTER_CENTER, if folded { icon::NEXT } else { icon::DOWN }, super::theme::icons(7.5), *theme.text_dim);
+                let cross = Rect::from_center_size(head.right_center() - vec2(13.0, 0.0), Vec2::splat(18.0));
+                let mut end = super::timeline::child(ui, "end", cross, head);
+                if tool_button(&mut end, theme, Glyph::Font(icon::CLOSE), None, cross.size(), tr("Remove")).clicked() {
+                    remove = Some(i);
+                }
+                r.context_menu(|ui| {
+                    if ui.button(tr("Reset")).clicked() {
+                        slot.params = kind.defaults();
+                    }
+                    if ui.button(tr("Remove")).clicked() {
+                        remove = Some(i);
+                    }
+                });
+                if !folded {
+                    Frame::new().inner_margin(Margin { left: 5, right: 5, top: 0, bottom: 8 }).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        if slot.bypass {
+                            ui.multiply_opacity(0.55);
+                        }
+                        super::effects::editor(ui, theme, kind, &mut slot.params, live.as_deref(), rate, true);
+                    });
+                }
+            }).response.rect;
+            ui.data_mut(|d| d.insert_temp(fold, folded));
+            let fill = Shape::rect_filled(card, theme.corner(), theme.control.gamma_multiply(0.45));
+            let edge = Shape::rect_stroke(card, theme.corner(), super::theme::hair(theme.text_dim.gamma_multiply(0.25)), StrokeKind::Inside);
+            ui.painter().set(back, Shape::Vec(vec![fill, edge]));
+            rows.push((i, card));
+        }
+        if rows.is_empty() {
+            ui.label(RichText::new(tr("No TapeRoom effect here yet. Choose one:")).color(*theme.text_dim));
+            for kind in fx::ALL {
+                let r = ui.add_sized(vec2(ui.available_width(), 22.0), Button::new(kind.name()));
+                if r.clicked() {
+                    *add = Some(kind);
+                }
+            }
+        }
+        if others > 0 {
+            ui.label(RichText::new(trf("{} VST3 plugins are in the Track tab", &[&others])).size(10.5).color(*theme.text_dim));
+        }
+        if let Some(at) = mixer::dragged_effect_at(ui.ctx(), zone) {
+            let next = rows.iter().find(|(_, r)| at.y < r.center().y);
+            let place = next.map(|n| n.0).or(rows.last().map(|l| l.0 + 1)).unwrap_or(count);
+            if let Some(y) = next.map(|n| n.1.top() - 3.0).or(rows.last().map(|l| l.1.bottom() + 3.0)) {
+                let y = y.clamp(zone.top() + 1.0, zone.bottom() - 1.0);
+                let x = rows[0].1.x_range();
+                mixer::insert_mark(ui.painter(), theme, [pos2(x.min, y), pos2(x.max, y)]);
+            }
+            self.drop_spot = Some((chain, place));
+        }
+        if let (Some(i), Some(slots)) = (remove, self.session.chain_mut(chain)) {
+            slots.remove(i);
+        }
     }
 
     fn inspect_track(&mut self, ui: &mut Ui, theme: &Theme, id: u64) {
@@ -227,8 +384,15 @@ impl App {
     }
 }
 
+fn chain_key(chain: Chain) -> u64 {
+    match chain {
+        Chain::Master => mixer::MASTER,
+        Chain::Track(id) => id,
+    }
+}
+
 fn effect_row(ui: &mut Ui, theme: &Theme, name: &str, kind: &str, pick: impl Fn() -> Pick) -> bool {
-    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 19.0), Sense::click_and_drag());
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), if theme.compact { 16.0 } else { 19.0 }), Sense::click_and_drag());
     r.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
     if !ui.is_rect_visible(rect) {
         return false;

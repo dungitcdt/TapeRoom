@@ -20,6 +20,7 @@ pub mod icon {
     pub const SPEAKER: &str = "\u{E767}";
     pub const PLUG: &str = "\u{EA86}";
     pub const PALETTE: &str = "\u{E790}";
+    pub const PICTURE: &str = "\u{E8B9}";
     pub const GLOBE: &str = "\u{E774}";
     pub const KEYBOARD: &str = "\u{E765}";
     pub const SETTINGS: &str = "\u{E713}";
@@ -127,6 +128,7 @@ pub fn tool_button(ui: &mut Ui, theme: &Theme, glyph: Glyph, on: Option<Color32>
     r.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), on.is_some(), tip));
     let p = ui.painter();
     match on {
+        Some(c) if c == *theme.accent => theme.accent_fill(p, rect, theme.corner(), 1.0),
         Some(c) => drop(p.rect_filled(rect, theme.corner(), c)),
         None if r.is_pointer_button_down_on() => drop(p.rect_filled(rect, theme.corner(), *theme.control)),
         None if r.hovered() => drop(p.rect_filled(rect, theme.corner(), *theme.control_hover)),
@@ -213,7 +215,7 @@ pub fn search_field(ui: &mut Ui, theme: &Theme, text: &mut String, hint: &str, w
 /// A scroll bar. `offset`, `shown` and `total` share any unit. True if it was moved.
 pub fn scroll_bar(ui: &mut Ui, theme: &Theme, rect: Rect, offset: &mut f64, shown: f64, total: f64, name: &str) -> bool {
     let p = ui.painter().with_clip_rect(rect);
-    p.rect_filled(rect, 0, *theme.toolbar);
+    theme.fill(&p, rect, 0, *theme.toolbar, true);
     let wide = rect.width() > rect.height();
     let room = total - shown;
     if room <= 0.0 {
@@ -365,15 +367,15 @@ impl Knob<'_> {
             let a = (0.75 + t * 1.5) * std::f32::consts::PI;
             c + vec2(a.cos(), a.sin()) * radius
         };
-        let arc = |from: f32, to: f32, color: Color32| {
+        let arc = |from: f32, to: f32, stroke: epaint::PathStroke| {
             let n = ((to - from).abs() * 40.0).ceil().max(1.0) as usize;
             let points = (0..=n).map(|i| point(from + (to - from) * i as f32 / n as f32, radius)).collect();
-            p.add(Shape::line(points, Stroke::new(width, color)));
+            p.add(Shape::line(points, stroke));
         };
-        arc(0.0, 1.0, *theme.lcd);
+        arc(0.0, 1.0, Stroke::new(width, *theme.lcd).into());
         let from = if self.centred { 0.5 } else { 0.0 };
         if (t - from).abs() > 0.002 {
-            arc(from, t, *theme.accent);
+            arc(from, t, theme.accent_stroke(width));
         }
         let hot = r.hovered() || r.dragged();
         let body = radius - width - 0.5;
@@ -468,7 +470,7 @@ pub fn fader(ui: &mut Ui, theme: &Theme, db: &mut f32, size: Vec2, name: &str) -
         let x = |t: f32| rect.left() + end + t * length;
         let bar = |a: f32, b: f32| Rect::from_x_y_ranges(a..=b, c.y - 1.5..=c.y + 1.5);
         p.rect_filled(bar(x(0.0), x(1.0)), 1.5, *theme.lcd);
-        p.rect_filled(bar(x(0.0), x(pos)), 1.5, theme.accent.gamma_multiply(if hot { 1.0 } else { 0.8 }));
+        theme.accent_fill(p, bar(x(0.0), x(pos)), 1.5, if hot { 1.0 } else { 0.8 });
         p.circle_filled(pos2(x(pos), c.y), 4.5, if hot { *theme.text } else { mix(*theme.text, *theme.control, 0.25) });
     }
     focus_ring(p, &r, theme);
@@ -596,6 +598,32 @@ pub fn parse_clock(text: &str) -> Option<f64> {
         total = total * 60.0 + part.replace(',', ".").parse::<f64>().ok()?;
     }
     Some(total)
+}
+
+/// Tabs side by side over the whole width.
+pub fn tabs(ui: &mut Ui, theme: &Theme, names: &[&str], chosen: &mut usize) {
+    let height = if theme.compact { 20.0 } else { 24.0 };
+    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    ui.painter().rect_filled(area, theme.corner(), theme.lcd.gamma_multiply(if theme.dark { 0.7 } else { 0.12 }));
+    let width = area.width() / names.len() as f32;
+    for (i, name) in names.iter().enumerate() {
+        let rect = Rect::from_min_size(area.min + vec2(i as f32 * width, 0.0), vec2(width, height)).shrink(2.0);
+        let r = ui.interact(rect, ui.scope_id().with(("tab", i)), Sense::click());
+        let on = *chosen == i;
+        r.widget_info(|| WidgetInfo::selected(Role::Tab, true, on, *name));
+        let p = ui.painter();
+        if on || r.hovered() {
+            p.rect_filled(rect, theme.corner(), if on { *theme.control } else { theme.control.gamma_multiply(0.45) });
+        }
+        if on {
+            theme.accent_fill(p, Rect::from_min_max(pos2(rect.left() + 8.0, rect.bottom() - 2.0), pos2(rect.right() - 8.0, rect.bottom())), 1, 1.0);
+        }
+        p.text(rect.center(), Align2::CENTER_CENTER, name, strong(11.0), if on { *theme.text } else { *theme.text_dim });
+        focus_ring(p, &r, theme);
+        if r.clicked() {
+            *chosen = i;
+        }
+    }
 }
 
 /// A small square of colour to choose from.

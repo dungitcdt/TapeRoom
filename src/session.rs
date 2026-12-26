@@ -31,6 +31,11 @@ pub struct Config {
     /// The theme to return to when changing between light and dark.
     pub other_theme: String,
     pub font: String,
+    /// Smaller rows and margins, for small screens and large projects.
+    pub compact: bool,
+    pub wallpaper: crate::ui::Wallpaper,
+    /// The panel on the left shows the effects of the track.
+    pub effects_tab: bool,
     pub language: String,
     /// Program whose sound feeds the "App audio" input, such as "chrome.exe".
     pub linked_app: String,
@@ -44,7 +49,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { audio: AudioConfig::default(), theme: "Tape".into(), other_theme: String::new(), font: "Segoe UI".into(), language: "en".into(), linked_app: String::new(), recent: vec![], folded: vec![], original_size: vec![] }
+        Config { audio: AudioConfig::default(), theme: "Tape".into(), other_theme: String::new(), font: "Segoe UI".into(), compact: false, wallpaper: Default::default(), effects_tab: false, language: "en".into(), linked_app: String::new(), recent: vec![], folded: vec![], original_size: vec![] }
     }
 }
 

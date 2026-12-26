@@ -24,7 +24,7 @@ fn step(from: f32, to: f32, x: f32) -> f32 {
 }
 
 /// A repeatable random number from 0 to 1.
-fn noise(x: i32, y: i32) -> f32 {
+pub(super) fn noise(x: i32, y: i32) -> f32 {
     let mut h = (x as u32).wrapping_mul(0x9E37_79B1) ^ (y as u32).wrapping_mul(0x85EB_CA77);
     h = (h ^ h >> 15).wrapping_mul(0xC2B2_AE3D);
     (h ^ h >> 13) as f32 / u32::MAX as f32

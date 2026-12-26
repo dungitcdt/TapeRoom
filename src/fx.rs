@@ -2,6 +2,7 @@
 //! saving just work) and are copied here as atomics for the audio thread.
 
 use crate::engine::{Fx, FxContext};
+use crate::tuner::{self, Tuner};
 use std::f32::consts::{FRAC_1_SQRT_2, TAU};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -14,6 +15,7 @@ pub enum Kind {
     Delay,
     Reverb,
     Limiter,
+    Tune,
 }
 
 pub struct Param {
@@ -89,8 +91,15 @@ const LIMITER: &[Param] = &[
     lin("Ceiling", "dB", -12.0, 0.0, -1.0),
     log("Release", "ms", 10.0, 1000.0, 100.0),
 ];
+const TUNE: &[Param] = &[
+    switch("Key", &tuner::KEYS),
+    switch("Scale", &tuner::SCALES),
+    lin("Speed", "ms", 0.0, 200.0, 20.0),
+    lin("Amount", "%", 0.0, 100.0, 100.0),
+    lin("A4", "Hz", 430.0, 450.0, 440.0),
+];
 
-pub const ALL: [Kind; 6] = [Kind::Eq, Kind::Compressor, Kind::Gate, Kind::Delay, Kind::Reverb, Kind::Limiter];
+pub const ALL: [Kind; 7] = [Kind::Eq, Kind::Compressor, Kind::Gate, Kind::Delay, Kind::Reverb, Kind::Limiter, Kind::Tune];
 
 impl Kind {
     pub fn name(self) -> &'static str {
@@ -101,6 +110,7 @@ impl Kind {
             Kind::Delay => "Delay",
             Kind::Reverb => "Reverb",
             Kind::Limiter => "Limiter",
+            Kind::Tune => "Vocal Tune",
         }
     }
 
@@ -121,6 +131,7 @@ impl Kind {
             Kind::Delay => DELAY,
             Kind::Reverb => REVERB,
             Kind::Limiter => LIMITER,
+            Kind::Tune => TUNE,
         }
     }
 
@@ -140,6 +151,8 @@ pub struct Builtin {
     params: [AtomicU32; MAX_PARAMS],
     /// Current gain reduction in dB, for display.
     reduction: AtomicU32,
+    /// Note sung (0 for none) and its correction in semitones, for display.
+    pitch: [AtomicU32; 2],
     rt: Mutex<State>,
 }
 
@@ -149,6 +162,7 @@ enum State {
     Delay { buf: [Vec<f32>; 2], at: usize, low: [f32; 2], time: f32 },
     Reverb(Box<Reverb>),
     Limiter { buf: [[f32; AHEAD]; 2], want: [f32; AHEAD], held: [f32; AHEAD], at: usize, gain: f32 },
+    Tune(Box<Tuner>),
 }
 
 impl Builtin {
@@ -163,8 +177,9 @@ impl Builtin {
             }
             Kind::Reverb => State::Reverb(Box::new(Reverb::new())),
             Kind::Limiter => State::Limiter { buf: [[0.0; AHEAD]; 2], want: [1.0; AHEAD], held: [1.0; AHEAD], at: 0, gain: 1.0 },
+            Kind::Tune => State::Tune(Box::new(Tuner::new())),
         };
-        let b = Builtin { kind, bypass: AtomicBool::new(false), params: Default::default(), reduction: AtomicU32::new(0), rt: Mutex::new(rt) };
+        let b = Builtin { kind, bypass: AtomicBool::new(false), params: Default::default(), reduction: AtomicU32::new(0), pitch: Default::default(), rt: Mutex::new(rt) };
         b.set(&kind.defaults());
         b
     }
@@ -182,6 +197,12 @@ impl Builtin {
         f32::from_bits(self.reduction.load(Relaxed))
     }
 
+    /// Note sung and its correction, while a pitch is heard.
+    pub fn pitch(&self) -> Option<(f32, f32)> {
+        let [note, shift] = [0, 1].map(|i| f32::from_bits(self.pitch[i].load(Relaxed)));
+        (note > 0.0 && !self.bypass.load(Relaxed)).then_some((note, shift))
+    }
+
     fn get(&self, i: usize) -> f32 {
         f32::from_bits(self.params[i].load(Relaxed))
     }
@@ -189,7 +210,12 @@ impl Builtin {
 
 impl Fx for Builtin {
     fn latency(&self) -> usize {
-        if self.kind == Kind::Limiter && !self.bypass.load(Relaxed) { AHEAD - 1 } else { 0 }
+        match self.kind {
+            _ if self.bypass.load(Relaxed) => 0,
+            Kind::Limiter => AHEAD - 1,
+            Kind::Tune => tuner::DELAY,
+            _ => 0,
+        }
     }
 
     fn process(&self, l: &mut [f32], r: &mut [f32], ctx: &FxContext) {
@@ -286,6 +312,14 @@ impl Fx for Builtin {
                     *l += wet[0] * mix;
                     *r += wet[1] * mix;
                 }
+            }
+            State::Tune(t) => {
+                let [key, scale, speed, amount, a4] = std::array::from_fn(|i| self.get(i));
+                let set = tuner::Settings { key: key.round() as usize, scale: scale.round() as usize, speed, amount: amount / 100.0, a4 };
+                t.run(l, r, rate, &set);
+                let (note, shift) = t.reading().unwrap_or_default();
+                self.pitch[0].store(note.to_bits(), Relaxed);
+                self.pitch[1].store(shift.to_bits(), Relaxed);
             }
             State::Reverb(v) => v.run(l, r, rate, std::array::from_fn(|i| self.get(i))),
             State::Limiter { buf, want, held, at, gain } => {

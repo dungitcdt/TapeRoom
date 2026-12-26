@@ -13,7 +13,9 @@ use crate::session::Chain;
 use crate::vst3_host::PluginInfo;
 use eframe::egui::*;
 
-const STRIP: f32 = 96.0;
+fn strip_width(theme: &Theme) -> f32 {
+    if theme.compact { 84.0 } else { 96.0 }
+}
 /// Meter key of the master strip. Track ids start above it.
 pub const MASTER: u64 = 0;
 
@@ -66,7 +68,7 @@ impl App {
         let bar_id = ui.scope_id().with("scroll bar height");
         let bar: f32 = ui.data(|d| d.get_temp(bar_id)).unwrap_or(0.0);
         let height = area.height() - bar;
-        let master = area.with_min_x(area.right() - STRIP - 14.0);
+        let master = area.with_min_x(area.right() - strip_width(&theme) - 14.0);
         let mut m = child(ui, "master", master, master);
         self.strip(&mut m, &theme, Chain::Master, master.with_max_y(master.top() + height));
         let rest = area.with_max_x(master.left() - 4.0);
@@ -80,7 +82,7 @@ impl App {
                     if buses.first() == Some(id) {
                         ui.add_space(8.0);
                     }
-                    let (rect, _) = ui.allocate_exact_size(vec2(STRIP, height), Sense::hover());
+                    let (rect, _) = ui.allocate_exact_size(vec2(strip_width(&theme), height), Sense::hover());
                     if ui.is_rect_visible(rect) {
                         self.strip(ui, &theme, Chain::Track(*id), rect);
                     }
@@ -118,7 +120,13 @@ impl App {
         }
         let label = rect.with_min_y(rect.bottom() - 19.0);
         let p = ui.painter().with_clip_rect(clip);
-        gradient(&p, rect, mix(*theme.header, color, if selected { 0.30 } else { 0.16 }), mix(*theme.header, color, if selected { 0.18 } else { 0.06 }));
+        let (top, bottom) = (mix(*theme.header, color, if selected { 0.30 } else { 0.16 }), mix(*theme.header, color, if selected { 0.18 } else { 0.06 }));
+        if theme.glass.is_some() {
+            theme.fill(&p, rect, 0, bottom, true);
+            gradient(&p, rect, color.gamma_multiply(if selected { 0.32 } else { 0.18 }), Color32::TRANSPARENT);
+        } else {
+            gradient(&p, rect, top, bottom);
+        }
         p.rect_filled(rect.with_max_y(rect.top() + 2.0), 0, color);
         p.rect_filled(label, 0, if selected { mix(color, Color32::WHITE, 0.25) } else { color });
         let text = p.with_clip_rect(label.shrink2(vec2(3.0, 0.0)).intersect(clip));
@@ -133,7 +141,7 @@ impl App {
         ui.spacing_mut().item_spacing = vec2(3.0, 4.0);
         let controls = if chain == Chain::Master { 22.0 } else { 22.0 + 21.0 + 32.0 + 20.0 };
         let free = inner.height() - controls;
-        let tall = (free * 0.5).max(118.0).min(free);
+        let tall = (free * if theme.compact { 0.42 } else { 0.5 }).max(118.0).min(free);
         let racks = free - tall - 6.0;
         if racks > 24.0 {
             let area = Rect::from_min_size(ui.cursor().min, vec2(inner.width(), racks));
@@ -269,7 +277,7 @@ impl App {
         let mut rows = vec![];
         for (i, slot) in slots.iter().enumerate() {
             let error = self.session.plugins.get(&slot.uid).and_then(|p| p.live.as_ref().err());
-            let (rect, _) = ui.allocate_exact_size(vec2(width, 17.0), Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(vec2(width, if theme.compact { 15.5 } else { 17.0 }), Sense::hover());
             let r = ui.interact(rect, ui.scope_id().with(("slot", slot.uid)), Sense::click_and_drag());
             rows.push(rect);
             drag_effect(&r, theme, slot);
@@ -397,7 +405,7 @@ impl App {
     }
 
     /// Accepts an effect dragged here, at the place marked by the list of effects.
-    fn drop_effect_on(&mut self, ui: &mut Ui, theme: &Theme, chain: Chain, rect: Rect) {
+    pub fn drop_effect_on(&mut self, ui: &mut Ui, theme: &Theme, chain: Chain, rect: Rect) {
         let spot = self.drop_spot.take().filter(|(c, _)| *c == chain).map(|(_, at)| at);
         if !DragAndDrop::has_payload_of_type::<Pick>(ui.ctx()) || !ui.rect_contains_pointer(rect) {
             return;

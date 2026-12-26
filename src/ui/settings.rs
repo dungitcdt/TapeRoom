@@ -16,12 +16,13 @@ pub enum Page {
     AppAudio,
     Plugins,
     Themes,
+    Wallpaper,
     Language,
     Shortcuts,
 }
 
 impl Page {
-    pub const ALL: [Page; 7] = [Page::Overview, Page::Audio, Page::AppAudio, Page::Plugins, Page::Themes, Page::Language, Page::Shortcuts];
+    pub const ALL: [Page; 8] = [Page::Overview, Page::Audio, Page::AppAudio, Page::Plugins, Page::Themes, Page::Wallpaper, Page::Language, Page::Shortcuts];
 
     fn look(self) -> (&'static str, &'static str, &'static str) {
         match self {
@@ -30,6 +31,7 @@ impl Page {
             Page::AppAudio => (icon::LINK, tr("App audio"), tr("Bring the sound of another program into the project")),
             Page::Plugins => (icon::PLUG, tr("Plugins"), tr("VST3 effects found on this computer")),
             Page::Themes => (icon::PALETTE, tr("Theme"), tr("Colours and font of the whole window")),
+            Page::Wallpaper => (icon::PICTURE, tr("Wallpaper"), tr("A picture behind the whole window")),
             Page::Language => (icon::GLOBE, tr("Language"), tr("Changes at once, without a restart")),
             Page::Shortcuts => (icon::KEYBOARD, tr("Shortcuts"), tr("Keys that work anywhere in the main window")),
         }
@@ -117,6 +119,7 @@ impl App {
             Page::Plugins => self.plugins_page(ui, theme),
             Page::Themes => {
                 self.theme_picker(ui, theme);
+                self.size_picker(ui);
                 self.font_picker(ui, theme);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -128,6 +131,7 @@ impl App {
                     }
                 });
             }
+            Page::Wallpaper => self.wallpaper_page(ui, theme),
             Page::Language => {
                 let current = self.session.config.language.clone();
                 for (code, name) in i18n::languages() {
@@ -226,6 +230,131 @@ impl App {
         }
     }
 
+    fn size_picker(&mut self, ui: &mut Ui) {
+        ui.add_space(4.0);
+        ui.label(RichText::new(tr("Layout")).font(strong(12.5)));
+        let compact = &mut self.session.config.compact;
+        ui.horizontal(|ui| {
+            ui.radio_value(compact, false, tr("Standard"));
+            ui.radio_value(compact, true, tr("Compact")).on_hover_text(tr("Smaller buttons, rows and margins leave more room for the tracks."));
+        });
+    }
+
+    fn wallpaper_page(&mut self, ui: &mut Ui, theme: &Theme) {
+        use super::wallpaper::{Effects, TYPES, Texture};
+        let set = &mut self.session.config.wallpaper;
+        ui.checkbox(&mut set.on, tr("Show a wallpaper"));
+        ui.horizontal(|ui| {
+            if ui.button(tr("Add pictures")).clicked()
+                && let Some(files) = rfd::FileDialog::new().add_filter(tr("Pictures"), &TYPES).pick_files()
+            {
+                set.on = true;
+                set.now = files[0].clone();
+                files.into_iter().for_each(|f| if !set.pictures.contains(&f) { set.pictures.push(f) });
+            }
+            if ui.button(tr("Add a folder")).clicked()
+                && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                && !set.pictures.contains(&dir)
+            {
+                set.on = true;
+                set.pictures.push(dir);
+            }
+            if ui.add_enabled(set.on && self.canvas.files.len() > 1, Button::new(tr("Next picture"))).clicked() {
+                self.canvas.next();
+            }
+        });
+        if set.pictures.is_empty() {
+            ui.label(RichText::new(tr("One picture stays, several take turns, and a folder gives every picture in it.")).color(*theme.text_dim));
+        }
+        let mut remove = None;
+        for (i, path) in set.pictures.iter().enumerate() {
+            ui.horizontal(|ui| {
+                if tool_button(ui, theme, Glyph::Font(icon::CLOSE), None, vec2(20.0, 18.0), &trf("Take {} out of the wallpapers", &[&path.display()])).clicked() {
+                    remove = Some(i);
+                }
+                ui.add(Label::new(path.display().to_string()).truncate());
+            });
+        }
+        if let Some(i) = remove {
+            set.pictures.remove(i);
+        }
+        if set.pictures.is_empty() {
+            set.on = false;
+        }
+        if let (true, Some(why)) = (set.on, &self.canvas.trouble) {
+            ui.label(RichText::new(why).color(*theme.record));
+        }
+        ui.separator();
+        ui.add_enabled_ui(set.on, |ui| {
+            let line = |ui: &mut Ui, name: &str, add: &mut dyn FnMut(&mut Ui)| {
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(vec2(150.0, 20.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.set_min_width(150.0);
+                        ui.label(name);
+                    });
+                    add(ui);
+                });
+            };
+            line(ui, tr("Style"), &mut |ui| {
+                for (name, look) in Effects::styles() {
+                    let look = Effects { fit: set.effects.fit, ..look };
+                    if ui.selectable_label(set.effects == look, name).clicked() {
+                        set.effects = look;
+                    }
+                }
+            });
+            line(ui, tr("Change the picture"), &mut |ui| {
+                let name = |n: u32| match n {
+                    0 => tr("Never").to_string(),
+                    n => trf("Every {} min", &[&n]),
+                };
+                dropdown(ui, theme, &name(set.every), 110.0, tr("Change the picture"), |ui| {
+                    for n in [0, 1, 5, 15, 30, 60, 180] {
+                        ui.selectable_value(&mut set.every, n, name(n));
+                    }
+                });
+                ui.checkbox(&mut set.shuffle, tr("Shuffle"));
+            });
+            let e = &mut set.effects;
+            line(ui, tr("Picture fit"), &mut |ui| {
+                ui.radio_value(&mut e.fit, false, tr("Fill the window"));
+                ui.radio_value(&mut e.fit, true, tr("Whole picture"));
+            });
+            let sliders = [
+                (tr("Opacity"), &mut e.opacity, 10),
+                (tr("Dim"), &mut e.dim, 0),
+                (tr("Blur"), &mut e.blur, 0),
+                (tr("Accent tint"), &mut e.tint, 0),
+                (tr("Dark edges"), &mut e.vignette, 0),
+                (tr("Film grain"), &mut e.grain, 0),
+            ];
+            for (name, value, least) in sliders {
+                line(ui, name, &mut |ui| drop(ui.add(Slider::new(value, least..=100).suffix(" %"))));
+            }
+            line(ui, tr("Texture"), &mut |ui| {
+                let name = |t: Texture| match t {
+                    Texture::None => tr("None"),
+                    Texture::Grid => tr("Grid"),
+                    Texture::Dots => tr("Dots"),
+                    Texture::Lines => tr("Lines"),
+                    Texture::Diagonal => tr("Diagonal"),
+                };
+                dropdown(ui, theme, name(e.texture), 84.0, tr("Texture"), |ui| {
+                    for t in [Texture::None, Texture::Grid, Texture::Dots, Texture::Lines, Texture::Diagonal] {
+                        ui.selectable_value(&mut e.texture, t, name(t));
+                    }
+                });
+                ui.add_enabled(e.texture != Texture::None, Slider::new(&mut e.strength, 1..=100).suffix(" %"));
+            });
+            line(ui, tr("Panel opacity"), &mut |ui| {
+                ui.add(Slider::new(&mut set.cover, 30..=100).suffix(" %")).on_hover_text(tr("How much of the picture the panels cover"));
+            });
+            ui.checkbox(&mut e.frost, tr("Frosted panels")).on_hover_text(tr("The picture is blurred behind the panels and stays sharp behind the timeline."));
+            ui.checkbox(&mut e.readable, tr("Keep text readable")).on_hover_text(tr("Dims a picture more when text would be hard to read on it."));
+            ui.checkbox(&mut e.gray, tr("Black and white"));
+        });
+    }
+
     fn font_picker(&mut self, ui: &mut Ui, theme: &Theme) {
         if self.fonts.is_empty() {
             self.fonts = crate::fonts::families();
@@ -295,7 +424,18 @@ impl App {
 fn preview(p: &Painter, t: &Theme, rect: Rect) {
     let part = |x0: f32, y0: f32, x1: f32, y1: f32| Rect::from_min_max(rect.min + vec2(x0, y0), rect.min + vec2(x1, y1));
     p.rect_filled(rect, 4, *t.background);
-    p.rect_filled(part(0.0, 0.0, 164.0, 13.0), CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 }, *t.toolbar);
+    if let [a, b, c, d, ..] = t.gradient[..] {
+        let mut m = Mesh::default();
+        for (at, color) in [(rect.left_top(), a), (rect.right_top(), b), (rect.right_bottom(), c), (rect.left_bottom(), d)] {
+            m.colored_vertex(at, *color);
+        }
+        m.add_triangle(0, 1, 2);
+        m.add_triangle(0, 2, 3);
+        p.add(Shape::mesh(m));
+    }
+    // Surfaces let the gradient through as in the real window.
+    let cover = if t.gradient.is_empty() { 1.0 } else { t.cover as f32 / 100.0 };
+    p.rect_filled(part(0.0, 0.0, 164.0, 13.0), CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 }, t.toolbar.gamma_multiply(cover));
     p.rect_filled(part(64.0, 3.0, 100.0, 10.0), 1, *t.lcd);
     p.rect_filled(part(68.0, 5.0, 90.0, 8.0), 1, *t.lcd_text);
     p.rect_filled(part(5.0, 4.0, 11.0, 10.0), 1, *t.accent);
@@ -305,15 +445,15 @@ fn preview(p: &Painter, t: &Theme, rect: Rect) {
     for i in 0..3 {
         let y = 15.0 + i as f32 * 14.0;
         let c = t.track(i);
-        p.rect_filled(part(0.0, y, 40.0, y + 13.0), 0, *t.header);
+        p.rect_filled(part(0.0, y, 40.0, y + 13.0), 0, t.header.gamma_multiply(cover));
         p.rect_filled(part(0.0, y, 4.0, y + 13.0), 0, c);
         p.rect_filled(part(8.0, y + 5.0, 28.0, y + 8.0), 1, *t.text_dim);
-        p.rect_filled(part(41.0, y, 164.0, y + 13.0), 0, *t.lane);
+        p.rect_filled(part(41.0, y, 164.0, y + 13.0), 0, t.lane.gamma_multiply(cover * 0.8));
         let (a, b) = [(41.0, 118.0), (62.0, 140.0), (92.0, 156.0)][i];
         p.rect_filled(part(a, y + 1.0, b, y + 12.0), 1, mix(*t.lane, c, 0.45));
         p.rect_filled(part(a, y + 1.0, b, y + 4.0), 1, c);
     }
-    p.rect_filled(part(0.0, 58.0, 164.0, 96.0), CornerRadius { nw: 0, ne: 0, sw: 4, se: 4 }, *t.panel);
+    p.rect_filled(part(0.0, 58.0, 164.0, 96.0), CornerRadius { nw: 0, ne: 0, sw: 4, se: 4 }, t.panel.gamma_multiply(cover));
     for i in 0..6 {
         let x = 3.0 + i as f32 * 19.0;
         p.rect_filled(part(x, 60.0, x + 17.0, 93.0), 1, mix(*t.header, t.track(i), 0.15));

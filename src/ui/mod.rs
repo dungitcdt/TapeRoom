@@ -11,6 +11,7 @@ mod start;
 pub mod theme;
 mod timeline;
 mod titlebar;
+mod wallpaper;
 mod widgets;
 
 use crate::i18n::{tr, trf};
@@ -24,6 +25,7 @@ use std::time::{Duration, Instant};
 use theme::{Theme, digits};
 use timeline::Tool;
 use widgets::*;
+pub use wallpaper::Wallpaper;
 
 /// What to do after the user decided about unsaved changes.
 #[derive(Clone, Copy, PartialEq)]
@@ -79,6 +81,11 @@ pub struct App {
     start: bool,
     recent: Vec<start::Recent>,
     backdrop: backdrop::Backdrop,
+    canvas: wallpaper::Canvas,
+    /// The two accent colours of the theme as a texture.
+    ramp: Option<(theme::Color, theme::Color, TextureHandle)>,
+    /// The Effects tab shows the master as long as this track stays selected.
+    master_effects: Option<Option<u64>>,
     title: String,
 }
 
@@ -132,6 +139,9 @@ impl App {
             start: false,
             recent: vec![],
             backdrop: Default::default(),
+            canvas: Default::default(),
+            ramp: None,
+            master_effects: None,
         };
         app.install_font(ctx);
         app.load_custom(ctx);
@@ -438,8 +448,8 @@ impl App {
     /// Tools on the left, transport in the middle, levels on the right.
     fn toolbar(&mut self, ui: &mut Ui) {
         let theme = self.theme.clone();
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
-        let size = vec2(27.0, 25.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), if theme.compact { 28.0 } else { 36.0 }), Sense::hover());
+        let size = if theme.compact { vec2(23.0, 20.0) } else { vec2(26.0, 23.0) };
         let mut left = timeline::child(ui, "tools", rect, rect);
         left.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -507,7 +517,7 @@ impl App {
                 (&mut self.show_inspector, icon::LEFT_PANEL, tr("Inspector"), "F4"),
             ];
             for (shown, glyph, name, key) in panels {
-                let on = shown.then_some(mix(*theme.accent, *theme.toolbar, 0.25));
+                let on = shown.then_some(if theme.accent_to.is_some() { *theme.accent } else { mix(*theme.accent, *theme.toolbar, 0.25) });
                 if tool_button(ui, &theme, Glyph::Font(glyph), on, size, &format!("{name} ({key})")).clicked() {
                     *shown = !*shown;
                 }
@@ -529,7 +539,7 @@ impl App {
     fn transport(&mut self, ui: &mut Ui, theme: &Theme) {
         let playing = self.session.playing();
         let recording = self.session.recording.is_some();
-        let size = vec2(32.0, 27.0);
+        let size = if theme.compact { vec2(23.0, 20.0) } else { vec2(26.0, 22.0) };
         ui.spacing_mut().item_spacing.x = 2.0;
         if tool_button(ui, theme, Glyph::Font(icon::START), None, size, tr("Back to start (Home)")).clicked() {
             self.session.seek(0.0);
@@ -569,7 +579,9 @@ impl App {
         let beats = t * project.bpm / 60.0 + 1e-6;
         let bar = project.beats_per_bar as f64;
         let place = format!("{:03}.{}.{:02}", (beats / bar) as i64 + 1, (beats % bar) as i64 + 1, (beats.fract() * 100.0) as i64);
-        let (rect, _) = ui.allocate_exact_size(vec2(316.0, 32.0), Sense::hover());
+        // The compact look leaves out the names; the values speak for themselves.
+        let tight = theme.compact;
+        let (rect, _) = ui.allocate_exact_size(vec2(316.0, if tight { 23.0 } else { 31.0 }), Sense::hover());
         let p = ui.painter().clone();
         p.rect_filled(rect, 3, *theme.lcd);
         p.rect_stroke(rect, 3, theme::hair(mix(*theme.outline, *theme.lcd, 0.4)), StrokeKind::Inside);
@@ -580,8 +592,10 @@ impl App {
             if i > 0 {
                 p.vline(cell.left(), rect.shrink(6.0).y_range(), theme::hair(theme.lcd_text.gamma_multiply(0.18)));
             }
-            p.text(cell.center_bottom() - vec2(0.0, 2.0), Align2::CENTER_BOTTOM, name, FontId::proportional(8.5), dim);
-            let value = Rect::from_min_size(cell.min + vec2(2.0, 1.0), vec2(w - 4.0, 19.0));
+            if !tight {
+                p.text(cell.center_bottom() - vec2(0.0, 2.0), Align2::CENTER_BOTTOM, name, FontId::proportional(8.5), dim);
+            }
+            let value = Rect::from_min_size(cell.min + vec2(2.0, 1.0), vec2(w - 4.0, if tight { 21.0 } else { 18.0 }));
             match i {
                 0 => steady_text(&p, value.center(), &clock(t), digits(16.5), *theme.lcd_text),
                 1 => steady_text(&p, value.center(), &place, digits(16.5), *theme.lcd_text),
@@ -613,7 +627,7 @@ impl App {
         let theme = self.theme.clone();
         let dim = |s: String| RichText::new(s).size(10.5).color(*theme.text_dim);
         ui.horizontal(|ui| {
-            ui.set_height(18.0);
+            ui.set_height(if theme.compact { 16.0 } else { 18.0 });
             self.device_status(ui, &theme);
             if let Some(a) = &self.session.audio {
                 let ms = a.latency().iter().sum::<usize>() as f64 * 1000.0 / a.rate as f64;
@@ -801,9 +815,9 @@ impl App {
         if theme::set_scale(ctx.pixels_per_point()) {
             self.theme.apply(&ctx);
         }
+        self.looks(&ctx);
         let theme = self.theme.clone();
-        let bar = |x: i8, y: i8| Frame::new().fill(*theme.toolbar).inner_margin(Margin::symmetric(x, y));
-        Panel::top("title").show_separator_line(false).frame(bar(0, 0)).show(ui, |ui| self.title_bar(ui));
+        backed(ui, &theme, *theme.toolbar, |ui| Panel::top("title").show_separator_line(false).frame(Frame::NONE).show(ui, |ui| self.title_bar(ui)).response.rect);
         if self.start {
             CentralPanel::no_frame().show(ui, |ui| self.start_screen(ui));
         } else {
@@ -832,31 +846,67 @@ impl App {
     }
 }
 
+/// Paints a surface behind a panel whose size is known only afterwards.
+fn backed(ui: &mut Ui, theme: &Theme, color: Color32, draw: impl FnOnce(&mut Ui) -> Rect) {
+    let back = ui.painter().add(Shape::Noop);
+    let rect = draw(ui);
+    ui.painter().set(back, theme.surface(rect, 0, color, true));
+}
+
 impl App {
+    /// Prepares what the theme needs besides its colours.
+    fn looks(&mut self, ctx: &Context) {
+        if self.theme.compact != self.session.config.compact {
+            self.theme.compact = self.session.config.compact;
+            self.theme.apply(ctx);
+        }
+        let (from, to) = (self.theme.accent, self.theme.accent_to);
+        if self.ramp.as_ref().map(|(a, b, _)| (*a, *b)) != to.map(|to| (from, to)) {
+            self.ramp = to.map(|to| {
+                let pixels = (0..64).map(|i| from.lerp_to_gamma(*to, i as f32 / 63.0)).collect();
+                (from, to, ctx.load_texture("accent", ColorImage::new([64, 1], pixels), TextureOptions::LINEAR))
+            });
+        }
+        self.theme.ramp = self.ramp.as_ref().map(|r| r.2.id());
+        let busy = self.session.playing() || self.session.recording.is_some();
+        self.theme.glass = self.canvas.update(ctx, &self.theme, &mut self.session.config.wallpaper, busy);
+    }
+
     /// Everything around and including the timeline.
     fn panels(&mut self, ui: &mut Ui, ctx: &Context, theme: &Theme) {
         let line = |ui: &Ui, theme: &Theme, y: f32| {
             ui.painter().hline(ui.max_rect().expand(20.0).x_range(), y, theme::hair(*theme.outline));
         };
-        let bar = |x: i8, y: i8| Frame::new().fill(*theme.toolbar).inner_margin(Margin::symmetric(x, y));
-        Panel::top("top").show_separator_line(false).frame(bar(8, 2)).show(ui, |ui| {
-            self.toolbar(ui);
-            line(ui, theme, ui.min_rect().bottom() + 1.5);
+        let bar = |x: i8, y: i8| Frame::new().inner_margin(Margin::symmetric(x, y));
+        let tight = theme.compact;
+        backed(ui, theme, *theme.toolbar, |ui| {
+            let panel = Panel::top("top").show_separator_line(false).frame(bar(8, if tight { 1 } else { 2 }));
+            panel.show(ui, |ui| {
+                self.toolbar(ui);
+                line(ui, theme, ui.min_rect().bottom() + 1.5);
+            }).response.rect
         });
-        Panel::bottom("status").show_separator_line(false).frame(bar(6, 2)).show(ui, |ui| {
-            line(ui, theme, ui.min_rect().top() - 1.5);
-            self.status_bar(ui);
+        backed(ui, theme, *theme.toolbar, |ui| {
+            let panel = Panel::bottom("status").show_separator_line(false).frame(bar(6, if tight { 0 } else { 2 }));
+            panel.show(ui, |ui| {
+                line(ui, theme, ui.min_rect().top() - 1.5);
+                self.status_bar(ui);
+            }).response.rect
         });
-        let panel = Frame::new().fill(*theme.panel).inner_margin(Margin::same(9));
+        let panel = Frame::new().inner_margin(Margin::same(if tight { 6 } else { 9 }));
         if self.show_mixer {
-            let frame = Frame::new().fill(*theme.panel).inner_margin(Margin::symmetric(4, 4));
-            Panel::bottom("mixer").resizable(true).default_size(340.0).size_range(230.0..=600.0).frame(frame).show(ui, |ui| self.mixer(ui));
+            let size = if tight { 312.0 } else { 340.0 };
+            // Each look remembers its own height.
+            let mixer = Panel::bottom(if tight { "compact mixer" } else { "mixer" }).resizable(true).default_size(size).size_range(230.0..=600.0).frame(bar(4, 4));
+            backed(ui, theme, *theme.panel, |ui| mixer.show(ui, |ui| self.mixer(ui)).response.rect);
         }
         if self.show_inspector {
-            Panel::left("inspector").resizable(true).default_size(232.0).size_range(222.0..=340.0).frame(panel).show(ui, |ui| self.inspector(ui));
+            let side = Panel::left("inspector").resizable(true).default_size(232.0).size_range(222.0..=340.0).frame(panel);
+            backed(ui, theme, *theme.panel, |ui| side.show(ui, |ui| self.inspector(ui)).response.rect);
         }
         if self.show_browser {
-            Panel::right("browser").resizable(true).default_size(212.0).size_range(160.0..=420.0).frame(panel).show(ui, |ui| self.browser(ui));
+            let side = Panel::right("browser").resizable(true).default_size(212.0).size_range(160.0..=420.0).frame(panel);
+            backed(ui, theme, *theme.panel, |ui| side.show(ui, |ui| self.browser(ui)).response.rect);
         }
         CentralPanel::no_frame().show(ui, |ui| self.timeline(ui));
         self.video_window(ctx);
@@ -888,7 +938,10 @@ mod tests {
             let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
             crate::i18n::set_language("en");
             let ctx = Context::default();
-            let app = App::with(&ctx, std::ptr::null_mut());
+            let mut app = App::with(&ctx, std::ptr::null_mut());
+            // Tests share a settings file.
+            let config = &mut app.session.config;
+            (config.compact, config.effects_tab, config.wallpaper) = Default::default();
             Screen { ctx, app, time: 0.0, size: vec2(1360.0, 820.0), texts: vec![], _turn: turn }
         }
 
@@ -1291,6 +1344,70 @@ mod tests {
     }
 
     #[test]
+    fn effects_tab_edits_in_place() {
+        let mut s = with_two_tracks();
+        s.app.show_mixer = false;
+        s.app.show_browser = false;
+        let id = s.app.view.track.unwrap();
+        s.app.session.config.effects_tab = true;
+        (0..3).for_each(|_| s.frame(vec![]));
+        let slots = |s: &mut Screen| s.app.session.chain_mut(Chain::Track(id)).unwrap().clone();
+        // The empty tab offers every effect.
+        s.click("Compressor");
+        s.click("Compressor");
+        assert_eq!(slots(&mut s).len(), 1);
+        assert!(s.app.open_fx.is_empty(), "no window opens");
+        (0..40).for_each(|_| s.frame(vec![]));
+        let shown = |s: &Screen, t: &str| s.texts.iter().any(|(x, _)| x == t);
+        assert!(!shown(&s, "Threshold"));
+        s.click("Compressor");
+        assert!(shown(&s, "Threshold"));
+        // Turn a knob, which sits under its name.
+        let before = slots(&mut s)[0].params.clone();
+        let knob = s.find("Threshold") + vec2(0.0, 28.0);
+        s.drag(knob, vec2(0.0, -30.0));
+        assert!(slots(&mut s)[0].params[0] > before[0]);
+        // Every kind fits the narrow panel.
+        for kind in crate::fx::ALL {
+            s.app.session.chain_mut(Chain::Track(id)).unwrap().clear();
+            s.app.session.add_builtin(Chain::Track(id), kind);
+            (0..3).for_each(|_| s.frame(vec![]));
+            let right = s.app.view.bars[0].left();
+            let wide = s.texts.iter().filter(|(_, r)| r.left() < 200.0 && r.top() > 100.0).find(|(_, r)| r.right() > right);
+            assert!(wide.is_none(), "{kind:?}: {wide:?}");
+            assert!(shown(&s, kind.name()));
+        }
+    }
+
+    #[test]
+    fn gradient_themes_and_the_compact_look_draw() {
+        let mut s = with_two_tracks();
+        let tall = s.app.view.bars[0].top();
+        for name in ["Aurora", "Sunset", "Dawn"] {
+            s.app.theme = theme::built_in().into_iter().find(|t| t.name == name).unwrap();
+            for _ in 0..200 {
+                s.frame(vec![]);
+                if s.app.theme.glass.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(s.app.theme.glass.is_some() && s.app.theme.ramp.is_some(), "{name}");
+        }
+        s.app.session.config.compact = true;
+        (0..3).for_each(|_| s.frame(vec![]));
+        assert!(s.app.view.bars[0].top() > tall, "more room for tracks");
+        s.app.theme = Theme::default();
+        (0..2).for_each(|_| s.frame(vec![]));
+        assert!(s.app.theme.glass.is_none() && s.app.theme.compact);
+        // The page of settings opens without a picture.
+        s.app.dialog = Some(Dialog::Settings);
+        s.app.page = settings::Page::Wallpaper;
+        (0..3).for_each(|_| s.frame(vec![]));
+        s.find("Add a folder");
+    }
+
+    #[test]
     fn inspector_sections_fold() {
         let mut s = with_two_tracks();
         s.app.show_mixer = false;
@@ -1303,7 +1420,7 @@ mod tests {
         let shown = |s: &Screen, t: &str| s.texts.iter().any(|(x, r)| x == t && r.left() < 200.0);
         assert!(shown(&s, "Reverb") && shown(&s, "Volume"));
         s.click("EFFECTS");
-        assert!(!shown(&s, "Reverb") && shown(&s, "EFFECTS (6)"));
+        assert!(!shown(&s, "Reverb") && shown(&s, "EFFECTS (7)"));
         // "Track" is also a menu; the title is further down.
         let at = s.texts.iter().filter(|(t, _)| t == "Track").max_by(|a, b| a.1.top().total_cmp(&b.1.top())).unwrap().1.center();
         s.frame(vec![Event::PointerMoved(at)]);
@@ -1372,14 +1489,14 @@ mod tests {
         let mut peak = |loud: f32| {
             let mut p = crate::templates::Template::Live.project();
             p.tracks[0].mute = true;
-            assert_eq!(p.tracks[1].plugins.len(), 3);
+            assert_eq!(p.tracks[1].plugins.len(), 4);
             s.app.begin(p);
             s.frame(vec![]);
             s.app.session.mix_peak((0..96_000).map(|i| ((i % 240) as f32 / 120.0 - 1.0) * loud * (i as f32 / 2400.0).min(1.0)).collect())
         };
         let (quiet, normal, loud) = (peak(0.05), peak(0.3), peak(0.9));
         println!("live peaks {quiet} {normal} {loud}");
-        assert!(quiet > 0.25 && normal > quiet && loud < 0.9, "{quiet} {normal} {loud}");
+        assert!(quiet > 0.6 && normal >= quiet - 0.01 && loud < 0.9, "{quiet} {normal} {loud}");
         s.app.begin(Project::default());
     }
 

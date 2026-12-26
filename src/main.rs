@@ -14,6 +14,7 @@ mod model;
 mod plugin_window;
 mod session;
 mod templates;
+mod tuner;
 mod ui;
 mod vst3_host;
 

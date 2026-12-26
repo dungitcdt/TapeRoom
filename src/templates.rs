@@ -185,6 +185,11 @@ fn echo(sync: usize, ms: f32, feedback: f32, high_cut: f32, ping_pong: bool) -> 
     (fx::Kind::Delay, vec![sync as f32, ms, feedback, high_cut, ping_pong as u8 as f32, 100.0])
 }
 
+/// Pitch correction to every note; the key is for the singer to choose. Low speeds sound like a robot.
+fn tune(speed: f32) -> Set {
+    (fx::Kind::Tune, vec![0.0, 0.0, speed, 100.0, 440.0])
+}
+
 /// How a track sits in the mix.
 struct Part {
     input: Input,
@@ -245,6 +250,7 @@ const MUSIC: usize = 8;
 /// A lead vocal: clean-up, a fast compressor for peaks, a slow one for level, then air.
 fn lead() -> Vec<Set> {
     vec![
+        tune(35.0),
         eq(85.0, (180.0, -1.0), (320.0, -2.5, 1.2), (900.0, -1.0, 1.4), (9000.0, 0.0)),
         comp(-16.0, 4.0, 2.0, 60.0, 0.0),
         comp(-24.0, 2.2, 15.0, 250.0, 0.0),
@@ -254,12 +260,13 @@ fn lead() -> Vec<Set> {
 
 /// A voice heard while it is sung. Nothing is recorded that its level could be set
 /// from, so the first compressor lifts a quiet microphone by about 20 dB and leaves
-/// a loud one where it is. The second catches shouts.
+/// a loud one where it is. The second catches shouts and makes all of it louder.
 fn live_voice() -> Vec<Set> {
     vec![
+        tune(15.0),
         eq(90.0, (180.0, 0.0), (320.0, -2.5, 1.2), (3200.0, 2.0, 0.8), (11000.0, 2.0)),
         comp(-36.0, 4.0, 1.5, 150.0, 22.0),
-        comp(-12.0, 6.0, 1.0, 60.0, 0.0),
+        comp(-16.0, 6.0, 1.0, 60.0, 8.0),
     ]
 }
 
@@ -303,6 +310,7 @@ fn studio_rap(p: &mut Project) {
     let throw = studio_bus(p, tr("Echo"), SPACE, 0.0, vec![echo(2, 500.0, 22.0, 3200.0, false)]);
     let verse = || {
         vec![
+            tune(12.0),
             eq(95.0, (200.0, -1.0), (350.0, -3.0, 1.2), (3800.0, 2.5, 0.8), (11000.0, 2.5)),
             comp(-20.0, 6.0, 1.0, 50.0, 0.0),
             comp(-22.0, 2.5, 10.0, 150.0, 0.5),

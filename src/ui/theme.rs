@@ -2,7 +2,7 @@
 //! file in the `themes` settings folder, or add it to `built_in`. Fields left
 //! out of a file fall back to the default theme.
 
-use eframe::egui::{self, Color32, CornerRadius, Stroke};
+use eframe::egui::{self, Color32, CornerRadius, Painter, Rect, Shape, Stroke, TextureId, pos2};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 use std::path::Path;
 
@@ -76,6 +76,29 @@ pub struct Theme {
     /// Assigned to tracks in turn.
     pub tracks: Vec<Color>,
     pub rounding: u8,
+    /// Colours that flow into each other behind the whole window; empty for none.
+    pub gradient: Vec<Color>,
+    /// How much of the gradient the panels cover, in percent.
+    pub cover: u8,
+    /// Where the accent colour blends to.
+    pub accent_to: Option<Color>,
+    // Set by the program while it runs.
+    #[serde(skip)]
+    pub glass: Option<Glass>,
+    #[serde(skip)]
+    pub ramp: Option<TextureId>,
+    #[serde(skip)]
+    pub compact: bool,
+}
+
+/// The picture behind the window, for surfaces that let it through.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Glass {
+    pub picture: TextureId,
+    /// The same, blurred.
+    pub soft: TextureId,
+    pub window: Rect,
+    pub cover: f32,
 }
 
 impl Default for Theme {
@@ -109,6 +132,12 @@ impl Default for Theme {
             meter_high: c(0xf0574b),
             tracks: [0x4f9fd8, 0x4db39e, 0x8fb84e, 0xd9b13f, 0xdd8446, 0xd4626b, 0xb86fc0, 0x8179d6, 0x7f93a8, 0x4bb6c9].map(c).to_vec(),
             rounding: 3,
+            gradient: vec![],
+            cover: 60,
+            accent_to: None,
+            glass: None,
+            ramp: None,
+            compact: false,
         }
     }
 }
@@ -167,6 +196,90 @@ pub fn built_in() -> Vec<Theme> {
             tracks: [0x5fa9dd, 0x57b9a5, 0x97bd5b, 0xdcb84e, 0xe19158, 0xdc757d, 0xbf80c7, 0x8f88dc, 0x8c9fb2, 0x5bbfd0].map(c).to_vec(),
             ..Theme::default()
         },
+        Theme {
+            name: "Aurora".into(),
+            background: c(0x0d0e18),
+            lane: c(0x131525),
+            panel: c(0x181a2b),
+            toolbar: c(0x151727),
+            header: c(0x1d2036),
+            lcd: c(0x090a13),
+            lcd_text: c(0xcdd6ff),
+            control: c(0x2f3354),
+            control_hover: c(0x3e436d),
+            outline: c(0x0a0b14),
+            text: c(0xeff0fc),
+            text_dim: c(0xb2b7d6),
+            text_on_color: c(0x0d0e18),
+            accent: c(0x8fa0ff),
+            accent_to: Some(c(0xea86dc)),
+            grid: c(0x1c1f33),
+            grid_bar: c(0x2d3150),
+            tracks: [0x5aa8ff, 0x3fd0b6, 0x9adf5f, 0xf5c84c, 0xff9a5a, 0xff6f86, 0xe07bea, 0x9a86ff, 0x8fa6c4, 0x45c8e6].map(c).to_vec(),
+            rounding: 6,
+            gradient: [0x4a35b0, 0x12719f, 0x9b3088, 0x0f8580].map(c).to_vec(),
+            cover: 68,
+            ..Theme::default()
+        },
+        Theme {
+            name: "Sunset".into(),
+            background: c(0x160d12),
+            lane: c(0x1e1319),
+            panel: c(0x251820),
+            toolbar: c(0x21151c),
+            header: c(0x2d1d27),
+            lcd: c(0x12090d),
+            lcd_text: c(0xffd9b8),
+            control: c(0x4a3040),
+            control_hover: c(0x5d3d51),
+            outline: c(0x12090d),
+            text: c(0xfbefee),
+            text_dim: c(0xd2b4b8),
+            text_on_color: c(0x190c10),
+            accent: c(0xffb057),
+            accent_to: Some(c(0xff7196)),
+            grid: c(0x2a1b23),
+            grid_bar: c(0x422b37),
+            tracks: [0x5aa8ff, 0x3fd0b6, 0xa8d95f, 0xf5c84c, 0xff9a5a, 0xff6f86, 0xe07bea, 0x9a86ff, 0xb0a0a8, 0x45c8e6].map(c).to_vec(),
+            rounding: 6,
+            gradient: [0x8a2f5c, 0xb8562c, 0x5a2a86, 0xa03048].map(c).to_vec(),
+            cover: 68,
+            ..Theme::default()
+        },
+        Theme {
+            name: "Dawn".into(),
+            dark: false,
+            background: c(0xdfe3f3),
+            lane: c(0xf2f4fc),
+            panel: c(0xf8f8fe),
+            toolbar: c(0xf3f3fc),
+            header: c(0xfbfbff),
+            lcd: c(0x272445),
+            lcd_text: c(0xe2dcff),
+            control: c(0xdddff2),
+            control_hover: c(0xcccfe9),
+            outline: c(0xc0c4dd),
+            text: c(0x1e1d33),
+            text_dim: c(0x51516e),
+            text_on_color: c(0xffffff),
+            accent: c(0x5b4bdb),
+            accent_to: Some(c(0xc02f8b)),
+            record: c(0xcb2f3c),
+            mute: c(0x2f74bd),
+            solo: c(0x9a6400),
+            play: c(0x20804a),
+            grid: c(0xe2e5f2),
+            grid_bar: c(0xc9cde3),
+            playhead: c(0x1e1d33),
+            meter_low: c(0x2fa36a),
+            meter_mid: c(0xd99a1c),
+            meter_high: c(0xcb2f3c),
+            tracks: [0x5b9df0, 0x3fbfa6, 0x8fc64f, 0xe6b53a, 0xf08c50, 0xec6b80, 0xc873d8, 0x8b7cf0, 0x8c9ab8, 0x46b8d6].map(c).to_vec(),
+            rounding: 6,
+            gradient: [0xffc9b8, 0xb9ccff, 0xf3bdec, 0xb5eee4].map(c).to_vec(),
+            cover: 68,
+            ..Theme::default()
+        },
     ]
 }
 
@@ -202,6 +315,53 @@ impl Theme {
 
     pub fn corner(&self) -> CornerRadius {
         CornerRadius::same(self.rounding)
+    }
+
+    /// A surface of the window: plain, or with the picture behind it shining through.
+    /// `soft` ones are like frosted glass; the others keep the picture sharp and show more of it.
+    pub fn surface(&self, rect: Rect, corner: impl Into<CornerRadius>, color: Color32, soft: bool) -> Shape {
+        let corner = corner.into();
+        let Some(g) = self.glass else { return Shape::rect_filled(rect, corner, color) };
+        let place = |p: egui::Pos2| ((p - g.window.min) / g.window.size()).to_pos2();
+        let uv = Rect::from_min_max(place(rect.min), place(rect.max));
+        let behind = egui::epaint::RectShape::filled(rect, corner, Color32::WHITE).with_texture(if soft { g.soft } else { g.picture }, uv);
+        let cover = if soft { g.cover } else { g.cover * 0.8 };
+        Shape::Vec(vec![behind.into(), Shape::rect_filled(rect, corner, color.gamma_multiply(cover))])
+    }
+
+    pub fn fill(&self, p: &Painter, rect: Rect, corner: impl Into<CornerRadius>, color: Color32, soft: bool) {
+        p.add(self.surface(rect, corner, color, soft));
+    }
+
+    /// A part in the accent colour, blended where the theme has two.
+    pub fn accent_fill(&self, p: &Painter, rect: Rect, corner: impl Into<CornerRadius>, strength: f32) {
+        let shape = match self.ramp {
+            Some(ramp) => {
+                let all = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                egui::epaint::RectShape::filled(rect, corner, Color32::WHITE.gamma_multiply(strength)).with_texture(ramp, all).into()
+            }
+            None => Shape::rect_filled(rect, corner, self.accent.gamma_multiply(strength)),
+        };
+        p.add(shape);
+    }
+
+    pub fn accent_stroke(&self, width: f32) -> egui::epaint::PathStroke {
+        self.blend_stroke(width, |c| *c)
+    }
+
+    /// For curves on the dark displays, where the accent of a light theme would be too dark.
+    pub fn curve_stroke(&self, width: f32) -> egui::epaint::PathStroke {
+        self.blend_stroke(width, |c| self.on_display(c))
+    }
+
+    pub fn on_display(&self, color: Color) -> Color32 {
+        if self.dark { *color } else { color.lerp_to_gamma(*self.lcd_text, 0.5) }
+    }
+
+    fn blend_stroke(&self, width: f32, shade: impl Fn(Color) -> Color32) -> egui::epaint::PathStroke {
+        let from = shade(self.accent);
+        let Some(to) = self.accent_to.map(shade) else { return Stroke::new(width, from).into() };
+        egui::epaint::PathStroke::new_uv(width, move |area, at| from.lerp_to_gamma(to, ((at.x - area.left()) / area.width().max(1.0)).clamp(0.0, 1.0)))
     }
 
     pub fn apply(&self, ctx: &egui::Context) {
@@ -262,9 +422,10 @@ impl Theme {
                 (TextStyle::Monospace, digits(12.0)),
             ]
             .into();
-            s.spacing.item_spacing = vec2(6.0, 4.0);
-            s.spacing.button_padding = vec2(8.0, 3.0);
-            s.spacing.interact_size = vec2(28.0, 20.0);
+            let tight = self.compact;
+            s.spacing.item_spacing = if tight { vec2(5.0, 3.0) } else { vec2(6.0, 4.0) };
+            s.spacing.button_padding = if tight { vec2(7.0, 1.5) } else { vec2(8.0, 3.0) };
+            s.spacing.interact_size = if tight { vec2(26.0, 17.0) } else { vec2(28.0, 20.0) };
             s.spacing.icon_width = 13.0;
             s.spacing.icon_width_inner = 7.0;
             s.spacing.icon_spacing = 5.0;
@@ -418,6 +579,17 @@ mod tests {
             ] {
                 let ratio = contrast(*fg, *bg);
                 assert!(ratio >= 4.5, "{}: {what} has contrast {ratio:.1}", t.name);
+            }
+            // Panels let the gradient shine through; the brightest spot counts.
+            for g in &t.gradient {
+                let blend = |c: Color| g.lerp_to_gamma(*c, t.cover as f32 / 100.0);
+                for (what, fg, bg) in [("text", t.text, t.panel), ("dim text", t.text_dim, t.panel), ("dim text on toolbar", t.text_dim, t.toolbar), ("dim text on header", t.text_dim, t.header)] {
+                    let ratio = contrast(*fg, blend(bg));
+                    assert!(ratio >= 4.5, "{}: {what} on the gradient has contrast {ratio:.1}", t.name);
+                }
+            }
+            if let Some(to) = t.accent_to {
+                assert!(contrast(*t.text_on_color, *to) >= 4.5, "{}", t.name);
             }
         }
     }

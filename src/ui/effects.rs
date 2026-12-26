@@ -40,17 +40,51 @@ impl App {
                         }
                     });
                     ui.add_space(4.0);
-                    match kind {
-                        Kind::Eq => equalizer(ui, &theme, &mut slot.params, rate),
-                        Kind::Compressor | Kind::Gate | Kind::Limiter => dynamics(ui, &theme, kind, &mut slot.params, live.as_deref()),
-                        _ => knobs(ui, &theme, kind, &mut slot.params, 0..=kind.params().len() - 1),
-                    }
+                    editor(ui, &theme, kind, &mut slot.params, live.as_deref(), rate, false);
             });
             if !open {
                 self.open_fx.retain(|u| *u != uid);
             }
         }
     }
+}
+
+/// The controls of an effect: spread out in a window, or `narrow` for a side panel.
+pub fn editor(ui: &mut Ui, theme: &Theme, kind: Kind, v: &mut [f32], live: Option<&Builtin>, rate: f32, narrow: bool) {
+    match kind {
+        Kind::Eq => equalizer(ui, theme, v, rate, narrow),
+        Kind::Compressor | Kind::Gate | Kind::Limiter => dynamics(ui, theme, kind, v, live, narrow),
+        Kind::Tune => {
+            tuner(ui, theme, live);
+            ui.add_space(8.0);
+            all_knobs(ui, theme, kind, v, narrow);
+        }
+        _ => all_knobs(ui, theme, kind, v, narrow),
+    }
+}
+
+fn all_knobs(ui: &mut Ui, theme: &Theme, kind: Kind, v: &mut [f32], narrow: bool) {
+    let params = kind.params();
+    if !narrow {
+        return knobs(ui, theme, kind, v, 0..=params.len() - 1);
+    }
+    // As many in a row as fit.
+    let room = ui.available_width();
+    let mut from = 0;
+    while from < params.len() {
+        let mut used = knob_width(&params[from]);
+        let mut to = from;
+        while to + 1 < params.len() && used + 4.0 + knob_width(&params[to + 1]) <= room {
+            to += 1;
+            used += 4.0 + knob_width(&params[to]);
+        }
+        knobs(ui, theme, kind, v, from..=to);
+        from = to + 1;
+    }
+}
+
+fn knob_width(p: &Param) -> f32 {
+    if p.steps.iter().any(|s| s.len() > 7) { 92.0 } else { 62.0 }
 }
 
 fn value_text(p: &Param, v: f32) -> String {
@@ -67,8 +101,9 @@ fn value_text(p: &Param, v: f32) -> String {
 }
 
 fn knob(ui: &mut Ui, theme: &Theme, p: &Param, value: &mut f32, name: &str) {
-    ui.allocate_ui_with_layout(vec2(62.0, 74.0), Layout::top_down(Align::Center), |ui| {
-        ui.set_width(62.0);
+    let width = knob_width(p);
+    ui.allocate_ui_with_layout(vec2(width, 74.0), Layout::top_down(Align::Center), |ui| {
+        ui.set_width(width);
         ui.spacing_mut().item_spacing.y = 3.0;
         ui.label(RichText::new(name).size(10.5).color(*theme.text_dim));
         if p.steps.is_empty() {
@@ -77,7 +112,7 @@ fn knob(ui: &mut Ui, theme: &Theme, p: &Param, value: &mut f32, name: &str) {
             ui.label(RichText::new(value_text(p, *value)).font(digits(10.0)));
         } else {
             ui.add_space(9.0);
-            dropdown(ui, theme, &value_text(p, *value), 58.0, name, |ui| {
+            dropdown(ui, theme, &value_text(p, *value), width - 4.0, name, |ui| {
                 for (i, step) in p.steps.iter().enumerate() {
                     ui.selectable_value(value, i as f32, *step);
                 }
@@ -100,9 +135,9 @@ fn knobs(ui: &mut Ui, theme: &Theme, kind: Kind, values: &mut [f32], range: Rang
 const BANDS: [(&str, usize, Option<usize>, Option<usize>); 5] =
     [("Low cut", 0, None, None), ("Low", 1, Some(2), None), ("Mid 1", 3, Some(4), Some(5)), ("Mid 2", 6, Some(7), Some(8)), ("High", 9, Some(10), None)];
 
-fn equalizer(ui: &mut Ui, theme: &Theme, v: &mut [f32], rate: f32) {
+fn equalizer(ui: &mut Ui, theme: &Theme, v: &mut [f32], rate: f32, narrow: bool) {
     const RANGE: f32 = 20.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(500.0, 190.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(if narrow { vec2(ui.available_width(), 104.0) } else { vec2(500.0, 190.0) }, Sense::hover());
     let p = ui.painter().with_clip_rect(rect);
     p.rect_filled(rect, 3, *theme.lcd);
     // Three decades, from 20 Hz to 20 kHz.
@@ -110,7 +145,9 @@ fn equalizer(ui: &mut Ui, theme: &Theme, v: &mut [f32], rate: f32) {
     let freq = |x: f32| 20.0 * 10f32.powf((x - rect.left()) / rect.width() * 3.0);
     let y = |db: f32| rect.center().y - db / RANGE * rect.height() / 2.0;
     let line = theme.lcd_text.gamma_multiply(0.13);
-    for f in [50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0] {
+    let picked = ui.scope_id().with("picked band");
+    let marks: &[f32] = if narrow { &[100.0, 1000.0, 10000.0] } else { &[50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0] };
+    for f in marks.iter().copied() {
         p.vline(x(f), rect.y_range(), super::theme::hair(line));
         let text = if f >= 1000.0 { format!("{}k", f / 1000.0) } else { format!("{f}") };
         p.text(pos2(x(f) + 3.0, rect.bottom() - 2.0), Align2::LEFT_BOTTOM, text, digits(9.0), theme.lcd_text.gamma_multiply(0.6));
@@ -134,6 +171,9 @@ fn equalizer(ui: &mut Ui, theme: &Theme, v: &mut [f32], rate: f32) {
             let turn = ui.input(|i| i.smooth_scroll_delta().y);
             v[q] = (v[q] * (turn * 0.005).exp()).clamp(params[q].min, params[q].max);
         }
+        if r.clicked() || r.drag_started() {
+            ui.data_mut(|d| d.insert_temp(picked, n));
+        }
         if r.double_clicked() {
             for i in [Some(f), gain, width].into_iter().flatten() {
                 v[i] = params[i].default;
@@ -146,7 +186,10 @@ fn equalizer(ui: &mut Ui, theme: &Theme, v: &mut [f32], rate: f32) {
     let points = (0..=250).map(|i| rect.left() + rect.width() * i as f32 / 250.0);
     let curve = fx::eq_curve(v, rate, points.clone().map(freq));
     let shape = points.zip(curve).map(|(x, db)| pos2(x, y(db.clamp(-RANGE - 2.0, RANGE + 2.0)))).collect();
-    p.add(Shape::line(shape, Stroke::new(1.8, *theme.accent)));
+    p.add(Shape::line(shape, theme.curve_stroke(1.8)));
+    if narrow {
+        return one_band(ui, theme, v, picked);
+    }
     ui.add_space(8.0);
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
@@ -172,9 +215,78 @@ fn equalizer(ui: &mut Ui, theme: &Theme, v: &mut [f32], rate: f32) {
     });
 }
 
-fn dynamics(ui: &mut Ui, theme: &Theme, kind: Kind, v: &mut [f32], live: Option<&Builtin>) {
+/// Buttons for the bands and the knobs of the chosen one.
+fn one_band(ui: &mut Ui, theme: &Theme, v: &mut [f32], picked: Id) {
+    let mut now: usize = ui.data(|d| d.get_temp(picked)).unwrap_or(0);
+    let names = ["LC", "Lo", "M1", "M2", "Hi", "Out"];
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let width = ((ui.available_width() - 10.0) / 6.0).floor();
+        for (i, name) in names.into_iter().enumerate() {
+            let full = if i < 5 { BANDS[i].0 } else { "Output" };
+            let (rect, r) = ui.allocate_exact_size(vec2(width, 17.0), Sense::click());
+            r.widget_info(|| WidgetInfo::selected(Role::Button, true, now == i, full));
+            let color = if i < 5 { theme.track(i) } else { *theme.text_dim };
+            let p = ui.painter();
+            p.rect_filled(rect, 2, if now == i { *theme.control_hover } else if r.hovered() { *theme.control } else { theme.control.gamma_multiply(0.5) });
+            p.rect_filled(rect.with_min_y(rect.bottom() - 2.0), 1, color);
+            p.text(rect.center() - vec2(0.0, 0.5), Align2::CENTER_CENTER, name, FontId::proportional(10.0), *theme.text);
+            focus_ring(p, &r, theme);
+            if r.clicked() {
+                now = i;
+            }
+            r.on_hover_text(full);
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(picked, now));
+    let (f, gain, width) = if now < 5 { (Some(BANDS[now].1), BANDS[now].2, BANDS[now].3) } else { (None, Some(11), None) };
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (i, name) in [(f, "Freq"), (gain, "Gain"), (width, "Q")] {
+            if let Some(i) = i {
+                knob(ui, theme, &Kind::Eq.params()[i], &mut v[i], name);
+            }
+        }
+    });
+}
+
+/// The note that is sung, how far off it is, and where it is taken.
+fn tuner(ui: &mut Ui, theme: &Theme, live: Option<&Builtin>) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().min(330.0), 84.0), Sense::hover());
+    let p = ui.painter().with_clip_rect(rect);
+    p.rect_filled(rect, 3, *theme.lcd);
+    let ink = *theme.lcd_text;
+    let sung = live.and_then(|l| l.pitch());
+    // Half a semitone to each side of the note that is wanted.
+    let scale = Rect::from_min_max(rect.min + vec2(96.0, 30.0), rect.max - vec2(16.0, 30.0));
+    let x = |off: f32| scale.center().x + off.clamp(-1.0, 1.0) * scale.width() / 2.0;
+    for i in -4..=4 {
+        let tall = if i % 4 == 0 { 9.0 } else { 5.0 };
+        let y = scale.center().y;
+        p.vline(x(i as f32 / 4.0), y - tall..=y + tall, super::theme::hair(ink.gamma_multiply(if i == 0 { 0.8 } else { 0.35 })));
+    }
+    for (off, text) in [(-1.0, "-100"), (0.0, "0"), (1.0, "+100")] {
+        p.text(pos2(x(off), rect.bottom() - 6.0), Align2::CENTER_BOTTOM, text, digits(9.0), ink.gamma_multiply(0.6));
+    }
+    let Some((note, shift)) = sung else {
+        p.text(pos2(rect.left() + 46.0, rect.center().y), Align2::CENTER_CENTER, "--", digits(24.0), ink.gamma_multiply(0.35));
+        return;
+    };
+    let target = (note + shift).round();
+    p.text(pos2(rect.left() + 46.0, rect.center().y), Align2::CENTER_CENTER, crate::tuner::note_name(target as i32), digits(26.0), ink);
+    let bar = |off: f32, color: Color32, width: f32| {
+        p.vline(x(off), scale.center().y - 13.0..=scale.center().y + 13.0, Stroke::new(width, color));
+    };
+    bar(note - target, ink.gamma_multiply(0.55), 2.0);
+    bar(note + shift - target, theme.on_display(theme.accent), 3.0);
+    p.text(pos2(scale.right(), rect.top() + 6.0), Align2::RIGHT_TOP, format!("{:+.0} cent", shift * 100.0), digits(10.0), theme.on_display(theme.accent));
+}
+
+fn dynamics(ui: &mut Ui, theme: &Theme, kind: Kind, v: &mut [f32], live: Option<&Builtin>, narrow: bool) {
     ui.horizontal_top(|ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(150.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(if narrow { vec2(ui.available_width() - 24.0, 96.0) } else { Vec2::splat(150.0) }, Sense::hover());
         let p = ui.painter().with_clip_rect(rect);
         p.rect_filled(rect, 3, *theme.lcd);
         let at = |input: f32, out: f32| pos2(rect.left() + (input + 60.0) / 60.0 * rect.width(), rect.bottom() - (out + 60.0) / 60.0 * rect.height());
@@ -190,15 +302,18 @@ fn dynamics(ui: &mut Ui, theme: &Theme, kind: Kind, v: &mut [f32], live: Option<
             _ => (input + v[0]).min(v[1]),
         };
         let curve = (0..=150).map(|i| -60.0 + i as f32 * 0.4).map(|i| at(i, out(i))).collect();
-        p.add(Shape::line(curve, Stroke::new(1.8, *theme.accent)));
+        p.add(Shape::line(curve, theme.curve_stroke(1.8)));
 
         // Gain reduction hangs down from the top.
-        let (bar, r) = ui.allocate_exact_size(vec2(14.0, 150.0), Sense::hover());
+        let (bar, r) = ui.allocate_exact_size(vec2(14.0, rect.height()), Sense::hover());
         let cut = live.map_or(0.0, |l| -l.reduction());
         let p = ui.painter();
         p.rect_filled(bar, 2, *theme.lcd);
         p.rect_filled(bar.with_max_y(bar.top() + bar.height() * (cut / 24.0).clamp(0.0, 1.0)), 2, *theme.meter_mid);
         r.on_hover_text(format!("{}: {cut:.1} dB", tr("Gain reduction")));
+        if narrow {
+            return;
+        }
         ui.vertical(|ui| {
             let count = kind.params().len();
             let half = count.div_ceil(2).max(3).min(count);
@@ -208,4 +323,8 @@ fn dynamics(ui: &mut Ui, theme: &Theme, kind: Kind, v: &mut [f32], live: Option<
             }
         });
     });
+    if narrow {
+        ui.add_space(6.0);
+        all_knobs(ui, theme, kind, v, true);
+    }
 }

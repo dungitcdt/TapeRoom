@@ -58,7 +58,10 @@ impl App {
         let full = ui.available_rect_before_wrap();
         ui.allocate_rect(full, Sense::hover());
         ui.painter().rect_filled(full, 0, *theme.background);
-        if let Some(texture) = self.backdrop.texture(ui.ctx(), &theme) {
+        if let Some(glass) = theme.glass {
+            let uv = Rect::from_min_max(((full.min - glass.window.min) / glass.window.size()).to_pos2(), pos2(1.0, 1.0));
+            ui.painter().image(glass.picture, full, uv, Color32::WHITE);
+        } else if let Some(texture) = self.backdrop.texture(ui.ctx(), &theme) {
             // Fill the window and cut off what does not fit.
             let have = texture.resolution_vec2();
             let part = full.size() / (full.size() / have).max_elem() / have;
@@ -73,13 +76,17 @@ impl App {
         let p = ui.painter();
         let shade = Color32::from_black_alpha(if theme.dark { 150 } else { 70 });
         p.add(Shadow { offset: [0, 10], blur: 40, spread: 0, color: shade }.as_shape(sheet, 12));
-        p.rect_filled(sheet, 12, theme.panel.gamma_multiply(0.88));
+        if theme.glass.is_some() {
+            theme.fill(p, sheet, 12, *theme.panel, true);
+        } else {
+            p.rect_filled(sheet, 12, theme.panel.gamma_multiply(0.88));
+        }
         p.rect_stroke(sheet, 12, super::theme::hair(theme.text_dim.gamma_multiply(0.35)), StrokeKind::Inside);
 
         let head = area.with_max_y(area.top() + 46.0);
         let p = ui.painter();
         let mark = Rect::from_min_size(head.min + vec2(0.0, 2.0), vec2(42.0, 30.0));
-        p.rect_filled(mark, 7, *theme.accent);
+        theme.accent_fill(p, mark, 7, 1.0);
         for x in [-9.5, 9.5] {
             p.circle_filled(mark.center() + vec2(x, 0.0), 5.6, *theme.panel);
         }

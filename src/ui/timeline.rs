@@ -187,12 +187,17 @@ impl View {
     }
 }
 
+/// Tracks are a little lower in the compact look.
+fn scale(theme: &Theme) -> f32 {
+    if theme.compact { 0.88 } else { 1.0 }
+}
+
 impl App {
     pub fn timeline(&mut self, ui: &mut Ui) {
         let theme = self.theme.clone();
         let outer = ui.available_rect_before_wrap();
         ui.allocate_rect(outer, Sense::hover());
-        ui.painter().rect_filled(outer, 0, *theme.background);
+        theme.fill(ui.painter(), outer, 0, *theme.background, false);
         // The scroll bars have their own strips to the right and below.
         let full = Rect::from_min_max(outer.min, outer.max - Vec2::splat(SCROLL_BAR));
         let lanes = Rect::from_min_max(full.min + vec2(HEADER, RULER), full.max);
@@ -208,7 +213,7 @@ impl App {
         }
         self.view.rows.clear();
         for t in self.session.project.tracks.iter().filter(|t| t.kind == Kind::Audio) {
-            let bottom = y + t.height.clamp(*TRACK_HEIGHTS.start(), *TRACK_HEIGHTS.end());
+            let bottom = y + (t.height * scale(&theme)).clamp(*TRACK_HEIGHTS.start(), *TRACK_HEIGHTS.end()).round();
             self.view.rows.push(Row { track: t.id, top: y, bottom });
             y = bottom + 1.0;
         }
@@ -253,8 +258,8 @@ impl App {
     }
 
     fn scroll_bars(&mut self, ui: &mut Ui, theme: &Theme, outer: Rect, lanes: Rect, position: f64) {
-        ui.painter().rect_filled(Rect::from_min_max(lanes.left_bottom(), outer.max), 0, *theme.toolbar);
-        ui.painter().rect_filled(outer.with_min_x(lanes.right()), 0, *theme.toolbar);
+        theme.fill(ui.painter(), Rect::from_min_max(lanes.left_bottom(), outer.max), 0, *theme.toolbar, true);
+        theme.fill(ui.painter(), outer.with_min_x(lanes.right()), 0, *theme.toolbar, true);
         let below = Rect::from_min_max(lanes.left_bottom(), pos2(lanes.right(), outer.bottom()));
         let beside = Rect::from_min_max(lanes.right_top(), pos2(outer.right(), lanes.bottom()));
         self.view.bars = [below, beside];
@@ -336,7 +341,7 @@ impl App {
 
     /// The space above the track headers.
     fn corner(&mut self, ui: &mut Ui, theme: &Theme, rect: Rect) {
-        ui.painter().rect_filled(rect, 0, *theme.toolbar);
+        theme.fill(ui.painter(), rect, 0, *theme.toolbar, true);
         ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, super::theme::hair(*theme.outline));
         let mut ui = child(ui, "corner", rect.shrink2(vec2(8.0, 0.0)), rect);
         ui.horizontal_centered(|ui| {
@@ -413,8 +418,8 @@ impl App {
     fn ruler(&mut self, ui: &mut Ui, theme: &Theme, rect: Rect) {
         let strip = rect.with_max_y(rect.top() + STRIP);
         let p = ui.painter().with_clip_rect(rect);
-        p.rect_filled(rect, 0, *theme.toolbar);
-        p.rect_filled(strip, 0, *theme.panel);
+        theme.fill(&p, rect, 0, *theme.toolbar, true);
+        theme.fill(&p, strip, 0, *theme.panel, true);
         let project = &self.session.project;
         let view = &self.view;
         if project.loop_end > project.loop_start {
@@ -548,7 +553,7 @@ impl App {
     fn video_lane(&mut self, ui: &mut Ui, theme: &Theme, row: Rect, lanes: Rect) {
         let lane = row.with_min_x(lanes.left());
         let p = ui.painter().with_clip_rect(lanes);
-        p.rect_filled(lane, 0, *theme.lane);
+        theme.fill(&p, lane, 0, *theme.lane, false);
         self.grid(&p, theme, lane, lanes);
         let Some(video) = self.session.project.video.clone() else { return };
         let name = video.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -581,7 +586,7 @@ impl App {
         let head = row.with_max_x(lanes.left() - 1.0);
         let clip = head.intersect(ui.clip_rect().with_min_y(lanes.top()));
         let mut ui = child(ui, "video head", head.shrink2(vec2(8.0, 0.0)), clip);
-        ui.painter().rect_filled(head, 0, *theme.header);
+        theme.fill(ui.painter(), head, 0, *theme.header, true);
         ui.horizontal_centered(|ui| {
             ui.label(RichText::new(tr("Video")).font(strong(12.0)));
             let on = self.show_video.then_some(*theme.accent);
@@ -617,15 +622,16 @@ impl App {
         let color = theme.track(track.color);
         let name = track.name.clone();
         let p = ui.painter().with_clip_rect(clip);
-        p.rect_filled(rect, 0, if selected { mix(*theme.header, *theme.text, 0.09) } else { *theme.header });
+        theme.fill(&p, rect, 0, if selected { mix(*theme.header, *theme.text, 0.09) } else { *theme.header }, true);
         p.rect_filled(number, 0, if selected { color } else { mix(color, *theme.header, 0.35) });
         p.text(number.center_top() + vec2(0.0, 13.0), Align2::CENTER_CENTER, row + 1, digits(11.0), ink_on(color));
         p.hline(rect.x_range(), rect.bottom() + 0.5, super::theme::hair(*theme.outline));
 
-        let inner = Rect::from_min_max(pos2(number.right() + 7.0, rect.top() + 5.0), pos2(rect.right() - 17.0, rect.bottom()));
+        let gap = if theme.compact { 3.0 } else { 5.0 };
+        let inner = Rect::from_min_max(pos2(number.right() + 7.0, rect.top() + gap), pos2(rect.right() - 17.0, rect.bottom()));
         {
             let mut ui = child(ui, ("head", id), inner, seen);
-            ui.spacing_mut().item_spacing = vec2(3.0, 5.0);
+            ui.spacing_mut().item_spacing = vec2(3.0, gap);
             ui.spacing_mut().interact_size.y = 16.0;
             ui.horizontal(|ui| {
                 let width = inner.width() - 4.0 * 21.0;
@@ -643,7 +649,7 @@ impl App {
                 fader(ui, theme, &mut track.volume_db, vec2(inner.width() - 91.0, 17.0), &trf("{} volume", &[&name]));
             });
         }
-        self.effect_chips(ui, theme, id, Rect::from_min_max(pos2(inner.left(), rect.top() + 47.0), pos2(inner.right(), rect.bottom() - 4.0)), seen);
+        self.effect_chips(ui, theme, id, Rect::from_min_max(pos2(inner.left(), rect.top() + 37.0 + 2.0 * gap), pos2(inner.right(), rect.bottom() - 4.0)), seen);
         let meter = Rect::from_min_max(pos2(rect.right() - 11.0, rect.top() + 5.0), pos2(rect.right() - 4.0, rect.bottom() - 5.0));
         let mut m = child(ui, ("meter", id), meter, seen);
         self.meters.show(&mut m, theme, id, meter.size(), false);
@@ -655,7 +661,7 @@ impl App {
             ui.set_cursor_icon(CursorIcon::ResizeVertical);
         }
         if resize.dragged() && let (Some(at), Some(t)) = (resize.interact_pointer_pos(), self.session.project.track_mut(id)) {
-            t.height = (at.y - rect.top()).clamp(*TRACK_HEIGHTS.start(), *TRACK_HEIGHTS.end());
+            t.height = (at.y - rect.top()).clamp(*TRACK_HEIGHTS.start(), *TRACK_HEIGHTS.end()) / scale(theme);
         }
         self.drop_effect(ui, theme, id, seen);
         for r in [bg, grab] {
@@ -699,7 +705,7 @@ impl App {
         }
         let bottom = places.last().map_or(inner.bottom(), |r| r.bottom()) + (inner.top() - area.top());
         let frame = area.with_max_y(bottom);
-        p.rect_filled(frame, theme.corner(), mix(*theme.background, *theme.header, 0.35));
+        theme.fill(&p, frame, theme.corner(), mix(*theme.background, *theme.header, 0.35), true);
         p.rect_stroke(frame, theme.corner(), super::theme::hair(theme.text_dim.gamma_multiply(0.4)), StrokeKind::Inside);
 
         let moving = super::mixer::moving(ui.ctx());
@@ -811,7 +817,7 @@ impl App {
         let lane = row.with_min_x(lanes.left());
         let p = ui.painter().with_clip_rect(lanes);
         let selected = self.view.track == Some(id);
-        p.rect_filled(lane, 0, if selected { mix(*theme.lane, *theme.text, 0.03) } else { *theme.lane });
+        theme.fill(&p, lane, 0, if selected { mix(*theme.lane, *theme.text, 0.03) } else { *theme.lane }, false);
         self.grid(&p, theme, lane, lanes);
         let Some(track) = self.session.project.track_mut(id).cloned() else { return };
         let bg = ui.interact(lane.intersect(lanes), ui.scope_id().with(("lane", id)), Sense::click_and_drag());
@@ -881,6 +887,9 @@ impl App {
         let color = if muted { mix(color, *theme.control, 0.75) } else { color };
         let fill = mix(*theme.lane, color, if selected { 0.5 } else { 0.36 });
         p.rect_filled(rect, theme.corner(), fill);
+        if !theme.gradient.is_empty() {
+            gradient(p, rect.shrink(1.0), color.gamma_multiply(0.35), Color32::TRANSPARENT);
+        }
         let title = rect.with_max_y(rect.top() + CLIP_TITLE);
         let bar = if selected { mix(color, Color32::WHITE, 0.35) } else { color };
         let r = theme.rounding;
