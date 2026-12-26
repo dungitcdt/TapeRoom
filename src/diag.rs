@@ -67,7 +67,7 @@ fn monitor_test(name: &str) {
     for input in 0..io.input_names.len().min(2) {
         for level in [0.0, 0.1, 0.0, 0.1, 0.0, 0.1] {
             let probe = std::sync::Arc::new(Tone(level, Default::default()));
-            let t = engine::GTrack { monitor: true, fx: vec![probe.clone()], ..engine::GTrack::new(model::Input::Mono(input), engine::StripState::new()) };
+            let t = engine::GTrack { monitor: true, fx: vec![engine::Insert::new(probe.clone())], ..engine::GTrack::new(model::Input::Mono(input), engine::StripState::new()) };
             let g = engine::Graph::of(vec![t]);
             io.engine.cmd.send(engine::Cmd::Graph(Box::new(g))).unwrap();
             std::thread::sleep(Duration::from_millis(500));

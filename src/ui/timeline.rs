@@ -46,10 +46,13 @@ struct Row {
     top: f32,
     bottom: f32,
     /// Below the takes, if they are shown.
+    takes: f32,
+    /// Below the automation as well.
     end: f32,
 }
 
 const TAKE: f32 = 34.0;
+const LANE: f32 = 46.0;
 
 pub struct View {
     /// Pixels per second.
@@ -130,10 +133,10 @@ impl View {
         View { snap: self.snap, grid: self.grid, tool: self.tool, follow: self.follow, width: self.width, ..View::default() }
     }
 
-    fn x(&self, area: Rect, t: f64) -> f32 {
+    pub fn x(&self, area: Rect, t: f64) -> f32 {
         area.left() + ((t - self.left) * self.zoom) as f32
     }
-    fn time(&self, area: Rect, x: f32) -> f64 {
+    pub fn time(&self, area: Rect, x: f32) -> f64 {
         self.left + (x - area.left()) as f64 / self.zoom
     }
 
@@ -219,21 +222,26 @@ impl App {
         for t in self.session.project.tracks.iter().filter(|t| t.kind == Kind::Audio) {
             let bottom = y + (t.height * scale(&theme)).clamp(*TRACK_HEIGHTS.start(), *TRACK_HEIGHTS.end()).round();
             let takes = if t.show_takes { t.takes.len() } else { 0 };
-            let end = bottom + takes as f32 * (TAKE * scale(&theme)).round();
-            self.view.rows.push(Row { track: t.id, top: y, bottom, end });
+            let takes = bottom + takes as f32 * (TAKE * scale(&theme)).round();
+            let curves = if t.show_lanes { t.lanes.len() } else { 0 };
+            let end = takes + curves as f32 * LANE;
+            self.view.rows.push(Row { track: t.id, top: y, bottom, takes, end });
             y = end + 1.0;
         }
         // The headers have no bar below them and reach the end of the panel.
         let below = outer.with_min_y(lanes.top());
         for i in 0..self.view.rows.len() {
-            let Row { track, top, bottom, end } = self.view.rows[i];
+            let Row { track, top, bottom, takes, end } = self.view.rows[i];
             let row = Rect::from_x_y_ranges(full.x_range(), top..=bottom);
             if row.intersects(below) {
                 self.track_lane(ui, &theme, track, row, lanes);
                 self.track_header(ui, &theme, i, track, row.with_max_x(full.left() + HEADER - 1.0), below);
             }
-            if end > bottom {
-                self.takes(ui, &theme, track, Rect::from_x_y_ranges(full.x_range(), bottom..=end), lanes, below);
+            if takes > bottom {
+                self.takes(ui, &theme, track, Rect::from_x_y_ranges(full.x_range(), bottom..=takes), lanes, below);
+            }
+            if end > takes {
+                self.lanes(ui, &theme, track, Rect::from_x_y_ranges(full.x_range(), takes..=end), lanes, below);
             }
         }
         self.empty_area(ui, &theme, lanes.with_min_y(y.max(lanes.top())));
@@ -536,7 +544,7 @@ impl App {
         }
     }
 
-    fn grid(&self, p: &Painter, theme: &Theme, row: Rect, lanes: Rect) {
+    pub fn grid(&self, p: &Painter, theme: &Theme, row: Rect, lanes: Rect) {
         let project = &self.session.project;
         let beat = 60.0 / project.bpm;
         let step = self.view.lines(project);
@@ -658,23 +666,43 @@ impl App {
                 fader(ui, theme, &mut track.volume_db, vec2(inner.width() - 91.0, 17.0), &trf("{} volume", &[&name]));
             });
         }
-        if !track.takes.is_empty() {
-            let place = Rect::from_center_size(number.center_bottom() - vec2(0.0, 11.0), vec2(16.0, 15.0));
-            let ui = child(ui, ("show takes", id), place, seen);
-            let on = track.show_takes.then_some(*theme.text);
-            let ink = if track.show_takes { color } else { ink_on(color) };
+        // Buttons at the foot of the number, as many as there is room for.
+        let takes = !track.takes.is_empty();
+        let room = rect.height() > 62.0;
+        let mut toggle = false;
+        for (what, shown) in [("takes", takes), ("lanes", !takes || room)] {
+            if !shown {
+                continue;
+            }
+            let (on, glyph, tip) = if what == "takes" {
+                (track.show_takes, icon::LAYERS, trf("Takes ({})", &[&track.takes.len()]))
+            } else {
+                (track.show_lanes, "A", super::automation::lanes_tip(track))
+            };
+            let up = if what == "lanes" && takes { 28.0 } else { 11.0 };
+            let place = Rect::from_center_size(number.center_bottom() - vec2(0.0, up), vec2(16.0, 15.0));
+            let ui = child(ui, (what, id), place, seen);
+            let live = what == "lanes" && track.lanes.iter().any(|l| l.on && !l.points.is_empty());
+            let ink = if on { *theme.background } else { ink_on(color) };
             let r = ui.interact(place, ui.scope_id().with("button"), Sense::click());
-            let name = trf("Takes ({})", &[&track.takes.len()]);
-            r.widget_info(|| WidgetInfo::selected(Role::Button, true, track.show_takes, &name));
-            if let Some(fill) = on {
-                ui.painter().rect_filled(place, 2, fill);
-            } else if r.hovered() {
+            r.widget_info(|| WidgetInfo::selected(Role::Button, true, on, &tip));
+            if on {
+                ui.painter().rect_filled(place, 2, *theme.text);
+            } else if r.hovered() || live {
                 ui.painter().rect_filled(place, 2, ink.gamma_multiply(0.25));
             }
-            ui.painter().text(place.center(), Align2::CENTER_CENTER, icon::LAYERS, theme::icons(10.0), ink);
-            if r.on_hover_text(name).clicked() {
-                track.show_takes = !track.show_takes;
+            let font = if what == "lanes" { strong(10.5) } else { theme::icons(10.0) };
+            ui.painter().text(place.center(), Align2::CENTER_CENTER, glyph, font, ink);
+            if r.on_hover_text(tip).clicked() {
+                if what == "takes" {
+                    track.show_takes = !track.show_takes;
+                } else {
+                    toggle = true;
+                }
             }
+        }
+        if toggle {
+            self.toggle_lanes(id);
         }
         self.effect_chips(ui, theme, id, Rect
 ::from_min_max(pos2(inner.left(), rect.top() + 37.0 + 2.0 * gap), pos2(inner.right(), rect.bottom() - 4.0)), seen);
@@ -834,6 +862,10 @@ impl App {
         }
         if !track.takes.is_empty() {
             ui.checkbox(&mut track.show_takes, tr("Show takes"));
+        }
+        let mut lanes = track.show_lanes;
+        if audio && ui.checkbox(&mut lanes, tr("Show automation")).clicked() {
+            self.toggle_lanes(id);
         }
         ui.menu_button(tr("Add effect"), |ui| self.effect_menu(ui, crate::session::Chain::Track(id)));
         if audio && ui.button(tr("Duplicate track")).clicked() {

@@ -2,6 +2,7 @@
 //! saving just work) and are copied here as atomics for the audio thread.
 
 use crate::engine::{Fx, FxContext};
+use crate::spectrum::{self, Denoiser};
 use crate::tuner::{self, Tuner};
 use std::f32::consts::{FRAC_1_SQRT_2, TAU};
 use std::sync::Mutex;
@@ -16,6 +17,10 @@ pub enum Kind {
     Reverb,
     Limiter,
     Tune,
+    DeEsser,
+    Denoise,
+    Saturation,
+    Chorus,
 }
 
 pub struct Param {
@@ -30,7 +35,28 @@ pub struct Param {
     pub steps: &'static [&'static str],
 }
 
-const fn lin(name: &'static str, unit: &'static str, min: f32, max: f32, default: f32) -> Param {
+impl Param {
+    /// The setting at a place between 0 and 1 of its range.
+    pub fn at(&self, x: f32) -> f32 {
+        let x = x.clamp(0.0, 1.0);
+        if !self.steps.is_empty() {
+            (self.max * x).round()
+        } else if self.log {
+            self.min * (self.max / self.min).powf(x)
+        } else {
+            self.min + (self.max - self.min) * x
+        }
+    }
+
+    /// The place of a setting in its range, from 0 to 1.
+    pub fn place(&self, v: f32) -> f32 {
+        let x = if self.log { (v / self.min).ln() / (self.max / self.min).ln() } else { (v - self.min) / (self.max - self.min) };
+        x.clamp(0.0, 1.0)
+    }
+}
+
+const fn lin(
+name: &'static str, unit: &'static str, min: f32, max: f32, default: f32) -> Param {
     Param { name, unit, min, max, default, log: false, steps: &[] }
 }
 const fn log(name: &'static str, unit: &'static str, min: f32, max: f32, default: f32) -> Param {
@@ -99,7 +125,46 @@ const TUNE: &[Param] = &[
     lin("A4", "Hz", 430.0, 450.0, 440.0),
 ];
 
-pub const ALL: [Kind; 7] = [Kind::Eq, Kind::Compressor, Kind::Gate, Kind::Delay, Kind::Reverb, Kind::Limiter, Kind::Tune];
+const DE_ESSER: &[Param] = &[
+    log("Frequency", "Hz", 2500.0, 12000.0, 5500.0),
+    // Compared with the whole voice, so it works the same for loud and quiet singers.
+    lin("Threshold", "dB", -36.0, 0.0, -14.0),
+    lin("Range", "dB", 0.0, 24.0, 9.0),
+    switch("Listen", &["Off", "On"]),
+];
+const DENOISE: &[Param] = &[
+    lin("Reduction", "dB", 0.0, 40.0, 14.0),
+    lin("Sensitivity", "dB", -6.0, 12.0, 2.0),
+];
+const SATURATION: &[Param] = &[
+    switch("Type", &["Tape", "Tube", "Clip"]),
+    lin("Drive", "dB", 0.0, 30.0, 8.0),
+    log("Tone", "Hz", 1500.0, 20000.0, 20000.0),
+    lin("Output", "dB", -18.0, 18.0, 0.0),
+    lin("Mix", "%", 0.0, 100.0, 100.0),
+];
+const CHORUS: &[Param] = &[
+    log("Rate", "Hz", 0.05, 8.0, 0.6),
+    lin("Depth", "%", 0.0, 100.0, 35.0),
+    lin("Delay", "ms", 3.0, 30.0, 12.0),
+    lin("Width", "%", 0.0, 100.0, 100.0),
+    lin("Mix", "%", 0.0, 100.0, 40.0),
+];
+
+pub const ALL: [Kind; 11] = [
+    Kind::Eq,
+    Kind::Compressor,
+    Kind::Gate,
+    Kind::Delay,
+    Kind::Reverb,
+    Kind::Limiter,
+    Kind::Tune,
+    Kind::DeEsser,
+    Kind::Denoise,
+    Kind::Saturation,
+    Kind::Chorus,
+];
+
 
 impl Kind {
     pub fn name(self) -> &'static str {
@@ -111,6 +176,10 @@ impl Kind {
             Kind::Reverb => "Reverb",
             Kind::Limiter => "Limiter",
             Kind::Tune => "Vocal Tune",
+            Kind::DeEsser => "De-esser",
+            Kind::Denoise => "Noise Reduction",
+            Kind::Saturation => "Saturation",
+            Kind::Chorus => "Chorus",
         }
     }
 
@@ -132,7 +201,16 @@ impl Kind {
             Kind::Reverb => REVERB,
             Kind::Limiter => LIMITER,
             Kind::Tune => TUNE,
+            Kind::DeEsser => DE_ESSER,
+            Kind::Denoise => DENOISE,
+            Kind::Saturation => SATURATION,
+            Kind::Chorus => CHORUS,
         }
+    }
+
+    /// Can be steered by the sound of another track.
+    pub fn has_key(self) -> bool {
+        matches!(self, Kind::Compressor | Kind::Gate)
     }
 
     pub fn defaults(self) -> Vec<f32> {
@@ -142,6 +220,7 @@ impl Kind {
 
 const MAX_PARAMS: usize = 12;
 const MAX_RATE: usize = 192_000;
+const CHORUS_SIZE: usize = MAX_RATE / 20;
 /// Lookahead of the limiter, in samples.
 const AHEAD: usize = 64;
 
@@ -163,6 +242,10 @@ enum State {
     Reverb(Box<Reverb>),
     Limiter { buf: [[f32; AHEAD]; 2], want: [f32; AHEAD], held: [f32; AHEAD], at: usize, gain: f32 },
     Tune(Box<Tuner>),
+    DeEsser { memory: [[Memory; 4]; 2], level: [f32; 2], cut: f32 },
+    Denoise(Box<Denoiser>),
+    Saturation { last: [f64; 2], low: [f32; 2], slow: [f32; 2] },
+    Chorus { buf: [Vec<f32>; 2], at: usize, turn: f32 },
 }
 
 impl Builtin {
@@ -178,6 +261,11 @@ impl Builtin {
             Kind::Reverb => State::Reverb(Box::new(Reverb::new())),
             Kind::Limiter => State::Limiter { buf: [[0.0; AHEAD]; 2], want: [1.0; AHEAD], held: [1.0; AHEAD], at: 0, gain: 1.0 },
             Kind::Tune => State::Tune(Box::new(Tuner::new())),
+            Kind::DeEsser => State::DeEsser { memory: Default::default(), level: [0.0; 2], cut: 0.0 },
+            Kind::Denoise => State::Denoise(Box::new(Denoiser::new())),
+            Kind::Saturation => State::Saturation { last: [0.0; 2], low: [0.0; 2], slow: [0.0; 2] },
+            Kind::Chorus => State::Chorus { buf: [vec![0.0; CHORUS_SIZE], vec![0.0; CHORUS_SIZE]], at: 0, turn: 0.0 },
+
         };
         let b = Builtin { kind, bypass: AtomicBool::new(false), params: Default::default(), reduction: AtomicU32::new(0), pitch: Default::default(), rt: Mutex::new(rt) };
         b.set(&kind.defaults());
@@ -214,12 +302,24 @@ impl Fx for Builtin {
             _ if self.bypass.load(Relaxed) => 0,
             Kind::Limiter => AHEAD - 1,
             Kind::Tune => tuner::DELAY,
+            Kind::Denoise => spectrum::SIZE,
             _ => 0,
         }
     }
 
+    fn set_param(&self, id: u32, place: f32) {
+        if let Some(p) = self.kind.params().get(id as usize) {
+            self.params[id as usize].store(p.at(place).to_bits(), Relaxed);
+        }
+    }
+
     fn process(&self, l: &mut [f32], r: &mut [f32], ctx: &FxContext) {
-        if self.bypass.load(Relaxed) {
+        self.process_keyed(l, r, None, ctx);
+    }
+
+    fn process_keyed(&self, l: &mut [f32], r: &mut [f32], key: Option<[&[f32]; 2]>, ctx: &FxContext) {
+        if self.bypass
+.load(Relaxed) {
             self.reduction.store(0, Relaxed);
             return;
         }
@@ -241,11 +341,15 @@ impl Fx for Builtin {
             }
             State::Dynamics { level, hold } => {
                 let mut most = 0f32;
+                let loud = |i: usize, l: f32, r: f32| match key {
+                    Some([kl, kr]) => kl[i].abs().max(kr[i].abs()),
+                    None => l.abs().max(r.abs()),
+                };
                 if self.kind == Kind::Compressor {
                     let [threshold, ratio, attack, release, knee, makeup, mix] = std::array::from_fn(|i| self.get(i));
                     let (attack, release, makeup, mix) = (speed(attack), speed(release), db(makeup), mix / 100.0);
-                    for (l, r) in l.iter_mut().zip(r) {
-                        let want = compress(to_db(l.abs().max(r.abs())), threshold, ratio, knee);
+                    for (i, (l, r)) in l.iter_mut().zip(r).enumerate() {
+                        let want = compress(to_db(loud(i, *l, *r)), threshold, ratio, knee);
                         *level += (want - *level) * if want < *level { attack } else { release };
                         most = most.min(*level);
                         let g = db(*level) * makeup * mix + 1.0 - mix;
@@ -255,8 +359,8 @@ impl Fx for Builtin {
                 } else {
                     let [threshold, range, attack, hold_ms, release] = std::array::from_fn(|i| self.get(i));
                     let (attack, release) = (speed(attack), speed(release));
-                    for (l, r) in l.iter_mut().zip(r) {
-                        if to_db(l.abs().max(r.abs())) > threshold {
+                    for (i, (l, r)) in l.iter_mut().zip(r).enumerate() {
+                        if to_db(loud(i, *l, *r)) > threshold {
                             *hold = hold_ms * 0.001 * rate;
                         } else {
                             *hold = (*hold - 1.0).max(0.0);
@@ -321,7 +425,98 @@ impl Fx for Builtin {
                 self.pitch[0].store(note.to_bits(), Relaxed);
                 self.pitch[1].store(shift.to_bits(), Relaxed);
             }
-            State::Reverb(v) => v.run(l, r, rate, std::array::from_fn(|i| self.get(i))),
+            State::DeEsser { memory, level, cut } => {
+                let [freq, threshold, range, listen] = std::array::from_fn(|i| self.get(i));
+                let (above, below) = (high_pass(freq, rate), low_pass(freq, rate));
+                let (fall, attack, release) = (speed(30.0), speed(0.8), speed(45.0));
+                let mut most = 0f32;
+                for (l, r) in l.iter_mut().zip(r) {
+                    // Each filter twice: such a pair of halves adds up to an even whole.
+                    let (mut high, mut low) = ([*l, *r], [*l, *r]);
+                    for (c, m) in memory.iter_mut().enumerate() {
+                        high[c] = above.step(above.step(high[c], &mut m[0]), &mut m[1]);
+                        low[c] = below.step(below.step(low[c], &mut m[2]), &mut m[3]);
+                    }
+                    let now = [high[0].abs().max(high[1].abs()), l.abs().max(r.abs())];
+                    for (level, now) in level.iter_mut().zip(now) {
+                        *level = now.max(*level - *level * fall);
+                    }
+                    let over = to_db(level[0]) - to_db(level[1]) - threshold;
+                    // Hiss in the pauses is not an S.
+                    let want = if level[1] > 0.0005 { -(over * 1.5).clamp(0.0, range) } else { 0.0 };
+                    *cut += (want - *cut) * if want < *cut { attack } else { release };
+                    most = most.min(*cut);
+                    if listen >= 0.5 {
+                        [*l, *r] = high;
+                    } else {
+                        let g = db(*cut);
+                        *l = low[0] + high[0] * g;
+                        *r = low[1] + high[1] * g;
+                    }
+                }
+                self.reduction.store(most.to_bits(), Relaxed);
+            }
+            State::Denoise(d) => {
+                let [reduction, sensitivity] = std::array::from_fn(|i| self.get(i));
+                d.run(l, r, rate, db(-reduction), db(sensitivity).powi(2));
+                self.reduction.store(to_db(d.change).to_bits(), Relaxed);
+            }
+            State::Saturation { last, low, slow } => {
+                let [shape, drive, tone, output, mix] = std::array::from_fn(|i| self.get(i));
+                let shape = shape.round() as usize;
+                let push = db(drive);
+                // Louder input is made up for in part, as the peaks get rounder.
+                let output = db(output) * push.powf(-0.65);
+                let damp = 1.0 - (-TAU * tone.min(rate * 0.45) / rate).exp();
+                let damp = if tone > 19_500.0 { 1.0 } else { damp };
+                let dc = 1.0 - (-TAU * 8.0 / rate).exp();
+                let mix = mix / 100.0;
+                for (c, buf) in [l, r].into_iter().enumerate() {
+                    for s in buf {
+                        let x = (*s * push) as f64;
+                        let step = x - last[c];
+                        // The mean of the curve between two samples: hardly any
+                        // of the false tones that a curve alone would add.
+                        let y = if step.abs() < 1e-4 { bend(shape, (x + last[c]) / 2.0) } else { (area(shape, x) - area(shape, last[c])) / step } as f32;
+                        last[c] = if x.is_finite() { x } else { 0.0 };
+                        low[c] += (y - low[c]) * damp;
+                        slow[c] += (low[c] - slow[c]) * dc;
+                        if !low[c].is_finite() {
+                            (low[c], slow[c]) = (0.0, 0.0);
+                        }
+                        let wet = if shape == 1 { low[c] - slow[c] } else { low[c] };
+                        *s = *s * (1.0 - mix) + wet * output * mix;
+                    }
+                }
+            }
+            State::Chorus { buf, at, turn } => {
+                let [speed, depth, delay, width, mix] = std::array::from_fn(|i| self.get(i));
+                let ms = 0.001 * rate;
+                let sway = (depth / 100.0 * 6.0).min(delay - 1.5).max(0.0) * ms * 0.5;
+                let middle = delay * ms;
+                let (width, mix) = (width / 100.0, mix / 100.0);
+                for (l, r) in l.iter_mut().zip(r) {
+                    (buf[0][*at], buf[1][*at]) = (*l, *r);
+                    *turn = (*turn + speed / rate).fract();
+                    let mut wet = [0.0; 2];
+                    for (c, wet) in wet.iter_mut().enumerate() {
+                        for voice in 0..2 {
+                            // The sides sway against each other as they get wider.
+                            let turn = *turn + voice as f32 * 0.37 + c as f32 * 0.25 * width;
+                            let back = middle * (1.0 + voice as f32 * 0.27) + (TAU * turn).sin() * sway;
+                            let whole = back as usize;
+                            let part = back - whole as f32;
+                            let read = |n: usize| buf[c][(*at + CHORUS_SIZE - n) % CHORUS_SIZE];
+                            *wet += (read(whole) * (1.0 - part) + read(whole + 1) * part) * 0.7;
+                        }
+                    }
+                    *at = (*at + 1) % CHORUS_SIZE;
+                    *l += (wet[0] - *l * 0.5) * mix;
+                    *r += (wet[1] - *r * 0.5) * mix;
+                }
+            }
+            State::Reverb(v) => v.run(
+l, r, rate, std::array::from_fn(|i| self.get(i))),
             State::Limiter { buf, want, held, at, gain } => {
                 let [boost, ceiling, release] = std::array::from_fn(|i| self.get(i));
                 let (boost, ceiling, release) = (db(boost), db(ceiling), speed(release));
@@ -348,7 +543,43 @@ impl Fx for Builtin {
     }
 }
 
+/// The curves of the saturation: tape, tube (which treats up and down
+/// differently) and hard clipping.
+fn bend(shape: usize, x: f64) -> f64 {
+    match shape {
+        0 => x.tanh(),
+        1 => (x + LEAN).tanh() - LEAN.tanh(),
+        _ => x.clamp(-1.0, 1.0),
+    }
+}
+
+const LEAN: f64 = 0.35;
+
+/// The area under `bend`.
+fn area(shape: usize, x: f64) -> f64 {
+    let under_tanh = |x: f64| x.abs() + (-2.0 * x.abs()).exp().ln_1p() - std::f64::consts::LN_2;
+    match shape {
+        0 => under_tanh(x),
+        1 => under_tanh(x + LEAN) - x * LEAN.tanh(),
+        _ if x.abs() < 1.0 => x * x / 2.0,
+        _ => x.abs() - 0.5,
+    }
+}
+
+fn low_pass(f: f32, rate: f32) -> Biquad {
+    let (s, c) = (TAU * f.min(rate * 0.45) / rate).sin_cos();
+    let a = s * FRAC_1_SQRT_2;
+    Biquad::new([(1.0 - c) / 2.0, 1.0 - c, (1.0 - c) / 2.0], [1.0 + a, -2.0 * c, 1.0 - a])
+}
+
+fn high_pass(f: f32, rate: f32) -> Biquad {
+    let (s, c) = (TAU * f.min(rate * 0.45) / rate).sin_cos();
+    let a = s * FRAC_1_SQRT_2;
+    Biquad::new([(1.0 + c) / 2.0, -1.0 - c, (1.0 + c) / 2.0], [1.0 + a, -2.0 * c, 1.0 - a])
+}
+
 fn db(v: f32) -> f32 {
+
     10f32.powf(v / 20.0)
 }
 fn to_db(v: f32) -> f32 {
@@ -393,7 +624,19 @@ impl Biquad {
         }
     }
 
+    fn step(&self, x: f32, m: &mut Memory) -> f32 {
+        let [b0, b1, b2, a1, a2] = self.0;
+        let y = b0 * x + m.0;
+        *m = Memory(b1 * x - a1 * y + m.1, b2 * x - a2 * y);
+        if !y.is_finite() {
+            *m = Memory::default();
+            return 0.0;
+        }
+        y
+    }
+
     /// Gain in dB at a frequency.
+
     fn response(&self, f: f32, rate: f32) -> f32 {
         let [b0, b1, b2, a1, a2] = self.0;
         let (s1, c1) = (TAU * f / rate).sin_cos();
@@ -406,11 +649,7 @@ impl Biquad {
 /// The filters for a set of EQ values. Bands that change nothing are left out.
 fn eq_bands(v: &[f32], rate: f32) -> [Option<Biquad>; 5] {
     let angle = |f: f32| (TAU * f.min(rate * 0.45) / rate).sin_cos();
-    let low_cut = (v[0] > 20.5).then(|| {
-        let (s, c) = angle(v[0]);
-        let a = s * FRAC_1_SQRT_2;
-        Biquad::new([(1.0 + c) / 2.0, -1.0 - c, (1.0 + c) / 2.0], [1.0 + a, -2.0 * c, 1.0 - a])
-    });
+    let low_cut = (v[0] > 20.5).then(|| high_pass(v[0], rate));
     // `side` is 1 for a low shelf and -1 for a high shelf.
     let shelf = |f: f32, gain: f32, side: f32| {
         (gain.abs() > 0.01).then(|| {
@@ -600,5 +839,116 @@ mod tests {
         let (out, _) = run(Kind::Reverb, &Kind::Reverb.defaults(), &s);
         let (early, late) = (peak(&out[3000..12000]), peak(&out[86000..]));
         assert!(early > 0.001 && late < early * 0.2, "{early} {late}");
+    }
+
+    fn noise(n: usize) -> Vec<f32> {
+        let mut x = 0x2545_F491u32;
+        (0..n).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as f32 / u32::MAX as f32 * 2.0 - 1.0
+        }).collect()
+    }
+
+    fn level(s: &[f32]) -> f32 {
+        to_db((s.iter().map(|s| s * s).sum::<f32>() / s.len() as f32).sqrt())
+    }
+
+    #[test]
+    fn noise_is_reduced_and_the_voice_stays() {
+        // Three seconds of hiss, then a voice with some harmonics over it.
+        let voice = |i: usize| if i < 144_000 { 0.0 } else { [220.0, 440.0, 660.0, 1100.0].iter().map(|f| (TAU * f * i as f32 / 48000.0).sin() * 0.08).sum::<f32>() };
+        let hiss: Vec<f32> = noise(240_000).iter().map(|s| s * 0.005).collect();
+        let input: Vec<f32> = hiss.iter().enumerate().map(|(i, s)| s + voice(i)).collect();
+        let (out, fx) = run(Kind::Denoise, &Kind::Denoise.defaults(), &input);
+        let quieter = level(&hiss[48000..140_000]) - level(&out[48000..140_000]);
+        assert!(quieter > 11.0, "only {quieter} dB");
+        let clean: Vec<f32> = (0..240_000).map(voice).collect();
+        let late = fx.latency();
+        let rest: Vec<f32> = (170_000..230_000).map(|i| out[i + late] - clean[i]).collect();
+        // What differs from the clean voice is far below it, and below the hiss.
+        assert!(level(&rest) < level(&hiss) - 6.0, "{} {}", level(&rest), level(&hiss));
+        assert!((level(&out[170_000..230_000]) - level(&clean[170_000..230_000])).abs() < 0.3);
+    }
+
+    #[test]
+    fn noise_reduction_at_zero_changes_nothing() {
+        let input = sine(500.0, 0.3, 24_000);
+        let (out, fx) = run(Kind::Denoise, &[0.0, 0.0], &input);
+        for i in 4000..20_000 {
+            assert!((out[i + fx.latency()] - input[i]).abs() < 1e-4, "{i}");
+        }
+    }
+
+    #[test]
+    fn de_esser_only_touches_sibilants() {
+        let v = Kind::DeEsser.defaults();
+        let vowel: Vec<f32> = sine(250.0, 0.3, 48000).iter().zip(sine(1200.0, 0.1, 48000)).map(|(a, b)| a + b).collect();
+        let (out, _) = run(Kind::DeEsser, &v, &vowel);
+        assert!((level(&out[24000..]) - level(&vowel[24000..])).abs() < 0.1);
+        let (out, fx) = run(Kind::DeEsser, &v, &sine(8000.0, 0.2, 48000));
+        let less = level(&sine(8000.0, 0.2, 48000)) - level(&out[24000..]);
+        assert!((6.0..10.0).contains(&less) && fx.reduction() < -8.0, "{less} {}", fx.reduction());
+    }
+
+    #[test]
+    fn saturation_adds_harmonics_without_false_tones() {
+        // 9 kHz: its harmonics lie above 24 kHz and would fold back as new tones.
+        let tone = |s: &[f32], f: f32| {
+            let (re, im) = s.iter().enumerate().fold((0.0, 0.0), |(a, b), (i, s)| {
+                let (y, x) = (TAU * (f * i as f32 / 48000.0).fract()).sin_cos();
+                (a + s * x, b + s * y)
+            });
+            to_db(re.hypot(im) * 2.0 / s.len() as f32)
+        };
+        let set = |shape: f32| [shape, 12.0, 20000.0, 0.0, 100.0];
+        for shape in 0..3 {
+            let (out, _) = run(Kind::Saturation, &set(shape as f32), &sine(500.0, 0.5, 48000));
+            let first = tone(&out[24000..], 500.0);
+            assert!((first - to_db(0.5)).abs() < 4.0, "{shape}: {first}");
+            let extra = if shape == 1 { 1000.0 } else { 1500.0 };
+            assert!(tone(&out[24000..], extra) > first - 30.0, "{shape}");
+        }
+        let (out, _) = run(Kind::Saturation, &set(0.0), &sine(9000.0, 0.5, 48000));
+        assert!(tone(&out[24000..], 21000.0) < tone(&out[24000..], 9000.0) - 22.0);
+    }
+
+    #[test]
+    fn chorus_widens_and_keeps_its_level() {
+        let fx = Builtin::new(Kind::Chorus);
+        let (mut l, mut r) = (sine(300.0, 0.3, 96000), sine(300.0, 0.3, 96000));
+        for (l, r) in l.chunks_mut(256).zip(r.chunks_mut(256)) {
+            fx.process(l, r, &CTX);
+        }
+        let side: Vec<f32> = l.iter().zip(&r).map(|(a, b)| a - b).collect();
+        assert!(level(&side[9600..]) > -40.0);
+        assert!((level(&l) - level(&sine(300.0, 0.3, 96000))).abs() < 4.0);
+    }
+
+    #[test]
+    fn another_sound_can_steer_the_compressor() {
+        let fx = Builtin::new(Kind::Compressor);
+        fx.set(&[-30.0, 8.0, 1.0, 50.0, 0.0, 0.0, 100.0]);
+        let (loud, quiet) = (vec![0.5; 4800], vec![0.0; 4800]);
+        for (key, ducked) in [(&loud, true), (&quiet, false)] {
+            let (mut l, mut r) = (vec![0.2; 4800], vec![0.2; 4800]);
+            for _ in 0..4 {
+                (l, r) = (vec![0.2; 4800], vec![0.2; 4800]);
+                fx.process_keyed(&mut l, &mut r, Some([key, key]), &CTX);
+            }
+            assert_eq!(l[4799] < 0.05, ducked, "{}", l[4799]);
+            assert_eq!(l[4799], r[4799]);
+        }
+    }
+
+    #[test]
+    fn places_in_a_range_go_both_ways() {
+        for kind in ALL {
+            for p in kind.params() {
+                assert!((p.at(p.place(p.default)) - p.default).abs() < (p.max - p.min) * 1e-4, "{} {}", kind.name(), p.name);
+                assert_eq!((p.at(0.0), p.place(p.max)), (p.min, 1.0));
+            }
+        }
     }
 }

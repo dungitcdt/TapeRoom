@@ -95,7 +95,7 @@ impl App {
         let rate = self.session.rate() as f32;
         let moving = mixer::moving(ui.ctx());
         let count = self.session.chain_mut(chain).map_or(0, |c| c.len());
-        let (mut rows, mut remove, mut others) = (vec![], None, 0);
+        let (mut rows, mut remove, mut others, mut wish) = (vec![], None, 0, None);
         for i in 0..count {
             let Some(slot) = self.session.chain_mut(chain).map(|c| c[i].clone()) else { return };
             let Some(kind) = fx::Kind::from_id(&slot.cid) else {
@@ -103,6 +103,7 @@ impl App {
                 continue;
             };
             let live = self.session.builtins.get(&slot.uid).cloned();
+            let keys = super::effects::key_choices(&self.session.project, slot.uid);
             let Some(slot) = self.session.chain_mut(chain).map(|c| &mut c[i]) else { return };
             for value in kind.defaults().into_iter().skip(slot.params.len()) {
                 slot.params.push(value);
@@ -138,6 +139,11 @@ impl App {
                     remove = Some(i);
                 }
                 r.context_menu(|ui| {
+                    ui.menu_button(tr("Presets"), |ui| {
+                        if let Some(w) = super::effects::preset_menu(ui, &self.presets, slot) {
+                            wish = Some((slot.uid, w));
+                        }
+                    });
                     if ui.button(tr("Reset")).clicked() {
                         slot.params = kind.defaults();
                     }
@@ -150,6 +156,10 @@ impl App {
                         ui.set_width(ui.available_width());
                         if slot.bypass {
                             ui.multiply_opacity(0.55);
+                        }
+                        if kind.has_key() {
+                            let width = ui.available_width();
+                            super::effects::key_picker(ui, theme, slot, &keys, width);
                         }
                         super::effects::editor(ui, theme, kind, &mut slot.params, live.as_deref(), rate, true);
                     });
@@ -182,6 +192,9 @@ impl App {
                 mixer::insert_mark(ui.painter(), theme, [pos2(x.min, y), pos2(x.max, y)]);
             }
             self.drop_spot = Some((chain, place));
+        }
+        if let Some((uid, wish)) = wish {
+            self.preset_wish(uid, wish);
         }
         if let (Some(i), Some(slots)) = (remove, self.session.chain_mut(chain)) {
             slots.remove(i);

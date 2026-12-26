@@ -49,6 +49,7 @@ impl App {
     pub fn show_start(&mut self) {
         // Asked once: a file on a sleeping network drive answers slowly.
         let age = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok().map(|t| SystemTime::now().duration_since(t).unwrap_or_default());
+        self.own = crate::presets::templates();
         self.recent = self.session.config.recent.iter().map(|p| Recent { path: p.clone(), age: age(p) }).collect();
         self.start = true;
     }
@@ -105,7 +106,7 @@ impl App {
     }
 
     fn template_cards(&mut self, ui: &mut Ui, theme: &Theme, area: Rect) {
-        let mut chosen = None;
+        let (mut chosen, mut mine, mut gone) = (None, None, None);
         let mut ui = child(ui, "templates", area, area);
         ScrollArea::vertical().auto_shrink([false, false]).show(&mut ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -118,17 +119,50 @@ impl App {
                 for (i, t) in list.iter().enumerate() {
                     let at = vec2((i % columns) as f32 * (width + GAP), 30.0 + (i / columns) as f32 * (height + GAP));
                     let rect = Rect::from_min_size(area.min + at, vec2(width, height));
-                    if card(ui, theme, rect, *t, height > 60.0) {
+                    if card(ui, theme, rect, glyph(*t), t.name(), t.about(), height > 60.0).clicked() {
                         chosen = Some(*t);
                     }
                 }
             };
             group(ui, tr("New project"), &templates::BASIC, 3, 40.0);
             ui.add_space(20.0);
+            if !self.own.is_empty() {
+                let rows = self.own.len().div_ceil(3);
+                let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0 + rows as f32 * (40.0 + GAP) - GAP), Sense::hover());
+                title(ui, theme, area, tr("My templates"));
+                let width = (area.width() - GAP * 2.0) / 3.0;
+                for (i, (name, path)) in self.own.iter().enumerate() {
+                    let at = vec2((i % 3) as f32 * (width + GAP), 30.0 + (i / 3) as f32 * (40.0 + GAP));
+                    let r = card(ui, theme, Rect::from_min_size(area.min + at, vec2(width, 40.0)), icon::LAYERS, name, tr("Right-click to delete this template"), false);
+                    if r.clicked() {
+                        mine = Some(path.clone());
+                    }
+                    r.context_menu(|ui| {
+                        if ui.button(tr("Delete template")).clicked() {
+                            gone = Some(path.clone());
+                        }
+                    });
+                }
+                ui.add_space(20.0);
+            }
+
             group(ui, tr("Studio sessions"), &templates::STUDIO, 2, 104.0);
         });
+        if let Some(path) = gone {
+            if let Err(e) = std::fs::remove_file(&path) {
+                self.session.messages.push(e.to_string());
+            }
+            self.own = crate::presets::templates();
+        }
+        if let Some(path) = mine {
+            match crate::model::Project::load(&path) {
+                Ok(p) => self.begin(p),
+                Err(e) => self.session.messages.push(format!("{e:#}")),
+            }
+        }
         if let Some(t) = chosen {
-            self.begin(t.project());
+            self.begin
+(t.project());
             // The template needs a program to listen to.
             if t == Template::Live && self.session.config.linked_app.is_empty() {
                 self.open_link();
@@ -197,23 +231,23 @@ impl App {
 }
 
 /// One template to click. Small ones tell what is in them when pointed at.
-fn card(ui: &mut Ui, theme: &Theme, rect: Rect, t: Template, large: bool) -> bool {
-    let r = ui.interact(rect, ui.scope_id().with(("template", t.name())), Sense::click());
-    r.widget_info(|| WidgetInfo::labeled(Role::Button, true, t.name()));
+fn card(ui: &mut Ui, theme: &Theme, rect: Rect, glyph: &str, name: &str, about: &str, large: bool) -> Response {
+    let r = ui.interact(rect, ui.scope_id().with(("template", glyph, name)), Sense::click());
+    r.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
     let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     let hot = r.hovered() || r.has_focus();
     p.rect_filled(rect, 6, if hot { *theme.control_hover } else { *theme.control });
     p.rect_stroke(rect, 6, super::theme::hair(if hot { *theme.accent } else { theme.text_dim.gamma_multiply(0.35) }), StrokeKind::Inside);
     let middle = if large { 25.0 } else { rect.height() / 2.0 };
     let (inset, size, text) = if large { (24.0, 17.0, 13.0) } else { (20.0, 14.0, 12.0) };
-    p.text(rect.min + vec2(inset, middle), Align2::CENTER_CENTER, glyph(t), icons(size), *theme.accent);
-    p.text(rect.min + vec2(inset * 1.85, middle), Align2::LEFT_CENTER, t.name(), strong(text), *theme.text);
+    p.text(rect.min + vec2(inset, middle), Align2::CENTER_CENTER, glyph, icons(size), *theme.accent);
+    p.text(rect.min + vec2(inset * 1.85, middle), Align2::LEFT_CENTER, name, strong(text), *theme.text);
     if large {
-        let about = p.layout(t.about().into(), FontId::proportional(11.5), *theme.text_dim, rect.width() - 28.0);
+        let about = p.layout(about.into(), FontId::proportional(11.5), *theme.text_dim, rect.width() - 28.0);
         p.galley(rect.min + vec2(14.0, 46.0), about, *theme.text_dim);
-        return r.clicked();
+        return r;
     }
-    r.on_hover_text(t.about()).clicked()
+    r.on_hover_text(about)
 }
 
 fn title(ui: &Ui, theme: &Theme, area: Rect, text: &str) {

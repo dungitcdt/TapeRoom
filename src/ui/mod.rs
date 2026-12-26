@@ -1,6 +1,7 @@
 //! The interface. `App` holds what is only about the screen; the project and
 //! everything that acts on it live in `Session`.
 
+mod automation;
 mod backdrop;
 mod dialogs;
 mod effects;
@@ -45,6 +46,15 @@ enum Dialog {
     /// Work was left behind by a crash.
     Recover,
     Confirm(Pending),
+    Name(Naming),
+}
+
+/// What is about to be saved under a name.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Naming {
+    Preset(u64),
+    Chain(Chain),
+    Template,
 }
 
 pub struct App {
@@ -83,6 +93,10 @@ pub struct App {
     /// The start screen is shown in place of the project.
     start: bool,
     recent: Vec<start::Recent>,
+    /// Templates made by the user.
+    own: Vec<(String, PathBuf)>,
+    presets: crate::presets::Presets,
+    naming: String,
     backdrop: backdrop::Backdrop,
     canvas: wallpaper::Canvas,
     /// The two accent colours of the theme as a texture.
@@ -138,11 +152,14 @@ impl App {
             fonts: vec![],
             search: String::new(),
             focus_search: false,
-            export: ExportOptions { format: Format::Wav(Depth::Int24), stems: false },
+            export: ExportOptions { format: Format::Wav(Depth::Int24), stems: false, loudness: None },
             leftovers: vec![],
             title: String::new(),
             start: false,
             recent: vec![],
+            own: vec![],
+            presets: crate::presets::Presets::load(),
+            naming: String::new(),
             backdrop: Default::default(),
             canvas: Default::default(),
             ramp: None,
@@ -336,6 +353,9 @@ impl App {
         if hit(none, Key::M) {
             self.add_marker();
         }
+        if hit(none, Key::A) && let Some(id) = self.view.track {
+            self.toggle_lanes(id);
+        }
         if hit(none, Key::X) {
             self.crossfade();
         }
@@ -383,6 +403,9 @@ impl App {
                 }
                 if item(ui, true, tr("Save as..."), "Ctrl+Shift+S") {
                     self.save(true);
+                }
+                if item(ui, true, tr("Save as template..."), "") {
+                    self.ask_name(Naming::Template);
                 }
                 if item(ui, true, tr("Start screen"), "") {
                     self.request(Pending::Start);
@@ -856,7 +879,7 @@ impl App {
         self.show_toasts(&ctx);
 
         // One undo step per finished gesture, not per frame of a drag.
-        if !ctx.input(|i| i.pointer.any_down()) && !ctx.egui_wants_keyboard_input() {
+        if !ctx.input(|i| i.pointer.any_down()) && !ctx.egui_wants_keyboard_input() && !self.session.writing() {
             self.session.commit();
         }
         self.session.save_config();
@@ -1106,7 +1129,7 @@ mod tests {
         s.app.view.track = Some(id);
         (0..3).for_each(|_| s.frame(vec![]));
         assert_eq!(s.app.session.project.tracks[0].plugins.len(), crate::fx::ALL.len());
-        for _ in 0..10 {
+        for _ in 0..crate::fx::ALL.len() + 3 {
             s.key(Key::Z, Modifiers::COMMAND);
         }
         s.frame(vec![]);
@@ -1438,6 +1461,7 @@ mod tests {
 
     #[test]
     fn inspector_sections_fold() {
+        let all = format!("EFFECTS ({})", crate::fx::ALL.len());
         let mut s = with_two_tracks();
         s.app.show_mixer = false;
         s.app.show_browser = false;
@@ -1449,7 +1473,7 @@ mod tests {
         let shown = |s: &Screen, t: &str| s.texts.iter().any(|(x, r)| x == t && r.left() < 200.0);
         assert!(shown(&s, "Reverb") && shown(&s, "Volume"));
         s.click("EFFECTS");
-        assert!(!shown(&s, "Reverb") && shown(&s, "EFFECTS (7)"));
+        assert!(!shown(&s, "Reverb") && shown(&s, &all));
         // "Track" is also a menu; the title is further down.
         let at = s.texts.iter().filter(|(t, _)| t == "Track").max_by(|a, b| a.1.top().total_cmp(&b.1.top())).unwrap().1.center();
         s.frame(vec![Event::PointerMoved(at)]);
@@ -1682,5 +1706,99 @@ mod tests {
         s.click("Recover");
         assert_eq!(s.app.session.project.bpm, 63.0);
         assert!(s.app.session.unsaved() && s.app.dialog.is_none());
+    }
+
+    #[test]
+    fn automation_is_drawn_with_the_mouse() {
+        let mut s = with_two_tracks();
+        s.app.view.track = Some(s.app.session.project.tracks[0].id);
+        s.key(Key::A, Modifiers::NONE);
+        (0..2).for_each(|_| s.frame(vec![]));
+        let lane = |s: &Screen| s.app.session.project.tracks[0].lanes[0].clone();
+        assert_eq!(lane(&s).target, crate::model::Target::Volume);
+        // The lane is as high as its name and buttons, to the right of them.
+        let y = s.texts.iter().filter(|(t, _)| t == "Volume").map(|(_, r)| r.center()).max_by(|a, b| a.x.total_cmp(&b.x)).unwrap().y;
+        s.app.view.snap = false;
+        for x in [500.0, 700.0] {
+            s.frame(vec![Event::PointerMoved(pos2(x, y))]);
+            s.button(pos2(x, y), true);
+            s.button(pos2(x, y), false);
+        }
+        let before = lane(&s).points;
+        assert_eq!(before.len(), 2);
+        s.drag(pos2(700.0, y), vec2(60.0, 14.0));
+        let after = lane(&s).points;
+        assert!(after.len() == 2 && after[1].time > before[1].time + 0.8 && after[1].value < before[1].value - 0.2, "{after:?}");
+        // Dragging from an empty place adds a point there.
+        s.drag(pos2(600.0, y), vec2(0.0, -10.0));
+        assert_eq!(lane(&s).points.len(), 3);
+        // A lane goes with its effect.
+        let (a, b) = (s.app.session.project.tracks[0].id, s.app.session.project.tracks[1].id);
+        s.app.add_effect(Chain::Track(a), &mixer::Pick::Builtin(crate::fx::Kind::Reverb), None);
+        let uid = s.app.session.project.tracks[0].plugins[0].uid;
+        s.app.add_lane(a, crate::model::Target::Param { uid, id: 0 }, "Reverb: Size".into());
+        s.frame(vec![]);
+        s.find("Reverb: Size");
+        s.app.session.move_effect(uid, Chain::Track(b), 0);
+        s.frame(vec![]);
+        assert_eq!(s.app.session.project.tracks.iter().map(|t| t.lanes.len()).collect::<Vec<_>>(), [1, 1]);
+        s.app.session.project.tracks[1].plugins.clear();
+        s.frame(vec![]);
+        assert!(s.app.session.project.tracks[1].lanes.is_empty());
+    }
+
+    #[test]
+    fn a_moved_fader_is_written_down() {
+        let mut s = with_two_tracks();
+        let id = s.app.session.project.tracks[0].id;
+        s.app.toggle_lanes(id);
+        s.app.session.project.tracks[0].lanes[0].write = true;
+        let shared = s.app.session.shared.clone();
+        let at = |s: &mut Screen, t: f64| {
+            shared.playing.store(true, std::sync::atomic::Ordering::Relaxed);
+            shared.pos.store((t * s.app.session.rate() as f64) as i64, std::sync::atomic::Ordering::Relaxed);
+            s.frame(vec![]);
+        };
+        at(&mut s, 0.0);
+        at(&mut s, 0.5);
+        assert!(s.app.session.project.tracks[0].lanes[0].points.is_empty(), "nothing was touched");
+        s.app.session.project.tracks[0].volume_db = -12.0;
+        at(&mut s, 0.6);
+        at(&mut s, 0.7);
+        at(&mut s, 0.8);
+        let points = &s.app.session.project.tracks[0].lanes[0].points;
+        assert!(!points.is_empty() && points.last().unwrap().time > 0.79);
+        let level = |p: &crate::model::Point| crate::model::volume_at(p.value);
+        assert!((points[0].time - 0.5).abs() < 0.01 && level(&points[0]).abs() < 0.01, "{points:?}");
+        assert!(points.len() == 3 && points[1..].iter().all(|p| (level(p) + 12.0).abs() < 0.01), "{points:?}");
+    }
+
+    #[test]
+    fn presets_chains_and_templates_are_kept() {
+        let mut s = with_two_tracks();
+        let id = s.app.session.project.tracks[0].id;
+        s.app.add_effect(Chain::Track(id), &mixer::Pick::Builtin(crate::fx::Kind::Reverb), None);
+        s.app.open_fx.clear();
+        s.app.session.project.tracks[0].plugins[0].params[0] = 77.0;
+        let uid = s.app.session.project.tracks[0].plugins[0].uid;
+        for what in [Naming::Preset(uid), Naming::Chain(Chain::Track(id)), Naming::Template] {
+            s.app.ask_name(what);
+            s.app.naming = "Big hall".into();
+            (0..2).for_each(|_| s.frame(vec![]));
+            s.click("Save");
+            assert!(s.app.dialog.is_none());
+        }
+        s.app.session.project.tracks[0].plugins[0].params[0] = 10.0;
+        s.app.preset_wish(uid, effects::PresetWish::Use(0));
+        assert_eq!(s.app.session.project.tracks[0].plugins[0].params[0], 77.0);
+        let slots = s.app.presets.chains[0].slots.clone();
+        s.app.session.add_chain(Chain::Master, &slots);
+        assert_eq!(s.app.session.project.master_plugins.len(), 1);
+        s.app.show_start();
+        (0..3).for_each(|_| s.frame(vec![]));
+        s.click("Big hall");
+        let p = &s.app.session.project;
+        assert!(p.tracks.len() == 2 && p.tracks[0].clips.is_empty() && p.tracks[0].plugins[0].params[0] == 77.0);
+        assert!(!s.app.start && s.app.session.path.is_none());
     }
 }

@@ -551,6 +551,8 @@ pub struct Vst3 {
     _handler: ComPtr<IComponentHandler>,
     restart: Arc<AtomicI32>,
     reports: Receiver<ParamEdit>,
+    /// Values from automation: to the sound, and to the plugin's window.
+    moves: [Sender<ParamEdit>; 2],
     pub bypass: AtomicBool,
     latency: AtomicUsize,
     rate: Cell<f64>,
@@ -591,6 +593,7 @@ impl Vst3 {
             let (edit_tx, edits) = bounded(4096);
             let (report_tx, reports) = bounded(1024);
             let restart = Arc::new(AtomicI32::new(0));
+            let moves = [edit_tx.clone(), report_tx.clone()];
             let handler = ComWrapper::new(Handler { edits: edit_tx, restart: restart.clone() })
                 .to_com_ptr::<IComponentHandler>()
                 .unwrap();
@@ -617,6 +620,7 @@ impl Vst3 {
                 _handler: handler,
                 restart,
                 reports,
+                moves,
                 bypass: AtomicBool::new(false),
                 latency: AtomicUsize::new(0),
                 rate: Cell::new(rate),
@@ -712,7 +716,30 @@ impl Vst3 {
         self.latency() != before
     }
 
+    /// Settings that can be automated: id and name.
+    pub fn params(&self) -> Vec<(u32, String)> {
+        let Some(c) = &self.controller else { return vec![] };
+        let mut found = vec![];
+        for i in 0..unsafe { c.getParameterCount() } {
+            unsafe {
+                let mut info = std::mem::zeroed::<ParameterInfo>();
+                if c.getParameterInfo(i, &mut info) == kResultOk && info.flags & ParameterInfo_::ParameterFlags_::kCanAutomate as i32 != 0 {
+                    let end = info.title.iter().position(|c| *c == 0).unwrap_or(info.title.len());
+                    let title: Vec<u16> = info.title[..end].iter().map(|c| *c as u16).collect();
+                    found.push((info.id, String::from_utf16_lossy(&title)));
+                }
+            }
+        }
+        found
+    }
+
+    /// Where a setting stands now, from 0 to 1.
+    pub fn param(&self, id: u32) -> f32 {
+        self.controller.as_ref().map_or(0.0, |c| unsafe { c.getParamNormalized(id) as f32 })
+    }
+
     /// Component and controller state, hex encoded.
+
     pub fn state(&self) -> (String, String) {
         let component = read_state(|s| unsafe { self.component.getState(s) });
         let controller = self.controller.as_ref().and_then(|c| read_state(|s| unsafe { c.getState(s) }));
@@ -774,6 +801,12 @@ impl Drop for Vst3 {
 }
 
 impl Fx for Vst3 {
+    fn set_param(&self, id: u32, place: f32) {
+        for to in &self.moves {
+            let _ = to.try_send((id, place as f64));
+        }
+    }
+
     fn latency(&self) -> usize {
         self.latency.load(Relaxed)
     }

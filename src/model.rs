@@ -93,7 +93,73 @@ pub struct PluginSlot {
     /// Settings of a built-in effect.
     #[serde(default)]
     pub params: Vec<f32>,
+    /// Track whose sound steers this effect, in place of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<u64>,
 }
+
+/// What an automation lane moves.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Target {
+    Volume,
+    Pan,
+    /// Setting `id` of the effect `uid`.
+    Param { uid: u64, id: u32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Point {
+    pub time: f64,
+    /// Place within the range of the target, from 0 to 1.
+    pub value: f32,
+}
+
+/// The course of one value through the song.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Lane {
+    pub id: u64,
+    pub target: Target,
+    /// What it is called, for settings of effects.
+    #[serde(default)]
+    pub name: String,
+    /// In order of time. Without any, the value stays as set by hand.
+    pub points: Vec<Point>,
+    pub on: bool,
+    /// Moving the control while the music plays is written down.
+    #[serde(skip)]
+    pub write: bool,
+}
+
+impl Lane {
+    pub fn at(&self, t: f64) -> Option<f32> {
+        let i = self.points.partition_point(|p| p.time <= t);
+        let (Some(b), Some(a)) = (self.points.get(i), i.checked_sub(1).map(|i| &self.points[i])) else {
+            return if i == 0 { self.points.first() } else { self.points.last() }.map(|p| p.value);
+        };
+        Some(a.value + (b.value - a.value) * ((t - a.time) / (b.time - a.time)) as f32)
+    }
+
+    /// Puts a value down at `t`, over everything since `from`.
+    pub fn draw(&mut self, from: f64, t: f64, value: f32) {
+        self.points.retain(|p| p.time <= from && p.time < t || p.time > t);
+        let i = self.points.partition_point(|p| p.time < t);
+        // A straight run needs only its ends.
+        if i >= 2 && [self.points[i - 1], self.points[i - 2]].iter().all(|p| (p.value - value).abs() < 1e-4) {
+            self.points[i - 1].time = t;
+        } else {
+            self.points.insert(i, Point { time: t, value });
+        }
+    }
+}
+
+/// Volume and pan as places in a range, for automation.
+pub fn volume_place(db: f32) -> f32 {
+    ((db - MIN_DB) / (6.0 - MIN_DB)).clamp(0.0, 1.0)
+}
+pub fn volume_at(place: f32) -> f32 {
+    MIN_DB + (6.0 - MIN_DB) * place
+}
+
 
 impl PluginSlot {
     /// One of the effects that come with the app, with its usual settings.
@@ -107,6 +173,7 @@ impl PluginSlot {
             component_state: String::new(),
             controller_state: String::new(),
             params: kind.defaults(),
+            key: None,
         }
     }
 }
@@ -160,6 +227,10 @@ pub struct Track {
     pub takes: Vec<Clip>,
     #[serde(default)]
     pub show_takes: bool,
+    #[serde(default)]
+    pub lanes: Vec<Lane>,
+    #[serde(default)]
+    pub show_lanes: bool,
     #[serde(default)]
     pub kind: Kind,
     #[serde(default)]
@@ -229,7 +300,34 @@ impl Default for Project {
 }
 
 impl Project {
-    pub fn new_id(&mut self) -> u64 {
+    /// Lanes follow their effect to another track and go away with it.
+    pub fn settle_lanes(&mut self) {
+        let owner = |tracks: &[Track], uid: u64| tracks.iter().position(|t| t.plugins.iter().any(|s| s.uid == uid));
+        let mut moved = vec![];
+        for i in 0..self.tracks.len() {
+            let away = |l: &Lane| match l.target {
+                Target::Param { uid, .. } => !self.tracks[i].plugins.iter().any(|s| s.uid == uid),
+                _ => false,
+            };
+            if !self.tracks[i].lanes.iter().any(away) {
+                continue;
+            }
+            let (gone, stay): (Vec<Lane>, Vec<Lane>) = self.tracks[i].lanes.iter().cloned().partition(away);
+            self.tracks[i].lanes = stay;
+            moved.extend(gone);
+        }
+        for lane in moved {
+            if let Target::Param { uid, .. } = lane.target
+                && let Some(to) = owner(&self.tracks, uid)
+            {
+                self.tracks[to].show_lanes = true;
+                self.tracks[to].lanes.push(lane);
+            }
+        }
+    }
+
+    pub fn new_id(
+&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
     }
@@ -253,6 +351,8 @@ impl Project {
             plugins: vec![],
             takes: vec![],
             show_takes: false,
+            lanes: vec![],
+            show_lanes: false,
             kind: Kind::Audio,
             sends: vec![],
             output: None,
@@ -280,6 +380,9 @@ impl Project {
             t.sends.retain(|s| s.to != id);
             t.output = t.output.filter(|o| *o != id);
         }
+        for s in self.slots_mut() {
+            s.key = s.key.filter(|k| *k != id);
+        }
     }
 
     /// Copies a track below itself. Its effects start as fresh instances.
@@ -289,7 +392,18 @@ impl Project {
         copy.id = self.new_id();
         copy.armed = false;
         copy.clips.iter_mut().chain(&mut copy.takes).for_each(|c| c.id = self.new_id());
-        copy.plugins.iter_mut().for_each(|p| p.uid = self.new_id());
+        for p in &mut copy.plugins {
+            let old = std::mem::replace(&mut p.uid, self.new_id());
+            for lane in &mut copy.lanes {
+                if let Target::Param { uid, .. } = &mut lane.target
+                    && *uid == old
+                {
+                    *uid = p.uid;
+                }
+            }
+        }
+        copy.lanes.iter_mut().for_each(|l| l.id = self.new_id());
+
         let id = copy.id;
         self.tracks.insert(i + 1, copy);
         Some(id)
@@ -525,5 +639,21 @@ mod tests {
         // Beyond the take there is nothing to use.
         p.use_take(id, &take, 9.0, 12.0);
         assert_eq!(p.tracks[0].clips.len(), 3);
+    }
+
+    #[test]
+    fn automation_runs_between_its_points() {
+        let point = |time, value| Point { time, value };
+        let mut l = Lane { id: 1, target: Target::Volume, name: String::new(), points: vec![], on: true, write: false };
+        assert_eq!(l.at(1.0), None);
+        l.points = vec![point(1.0, 0.0), point(3.0, 1.0)];
+        assert_eq!([0.0, 1.0, 2.0, 3.0, 9.0].map(|t| l.at(t).unwrap()), [0.0, 0.0, 0.5, 1.0, 1.0]);
+        // Holding a control still leaves two points, not hundreds.
+        for i in 1..=100 {
+            l.draw(1.0 + (i - 1) as f64 * 0.01, 1.0 + i as f64 * 0.01, 0.7);
+        }
+        assert_eq!(l.points.len(), 4, "{:?}", l.points);
+        assert_eq!(l.at(1.5), Some(0.7));
+        assert_eq!(l.at(3.0), Some(1.0));
     }
 }

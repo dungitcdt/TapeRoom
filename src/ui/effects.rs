@@ -4,7 +4,9 @@ use super::App;
 use super::theme::{Theme, digits};
 use super::widgets::*;
 use crate::fx::{self, Builtin, Kind, Param};
-use crate::i18n::tr;
+use crate::i18n::{tr, trf};
+use crate::model::{Kind as TrackKind, PluginSlot, Project};
+use crate::presets::Presets;
 use eframe::egui::*;
 use std::ops::RangeInclusive;
 
@@ -12,10 +14,12 @@ impl App {
     pub fn effect_windows(&mut self, ctx: &Context) {
         let theme = self.theme.clone();
         let rate = self.session.rate() as f32;
+        let mut wish = None;
         for (i, uid) in self.open_fx.clone().into_iter().enumerate() {
             let on_track = self.session.project.tracks.iter().find(|t| t.plugins.iter().any(|s| s.uid == uid));
             let place = on_track.map_or(tr("Master").to_string(), |t| t.name.clone());
             let live = self.session.builtins.get(&uid).cloned();
+            let keys = key_choices(&self.session.project, uid);
             let slot = self.session.project.slots_mut().find(|s| s.uid == uid);
             let Some((slot, kind)) = slot.and_then(|s| Kind::from_id(&s.cid).map(|k| (s, k))) else {
                 self.open_fx.retain(|u| *u != uid);
@@ -38,7 +42,18 @@ impl App {
                         if ui.button(tr("Reset")).clicked() {
                             slot.params = defaults.clone();
                         }
+                        let r = ui.button(tr("Presets"));
+                        Popup::menu(&r).show(|ui| {
+                            if let Some(w) = preset_menu(ui, &self.presets, slot) {
+                                wish = Some((uid, w));
+                            }
+                        });
+                        if kind.has_key() {
+                            ui.add_space(6.0);
+                            key_picker(ui, &theme, slot, &keys, 150.0);
+                        }
                     });
+
                     ui.add_space(4.0);
                     editor(ui, &theme, kind, &mut slot.params, live.as_deref(), rate, false);
             });
@@ -46,8 +61,79 @@ impl App {
                 self.open_fx.retain(|u| *u != uid);
             }
         }
+        if let Some((uid, wish)) = wish {
+            self.preset_wish(uid, wish);
+        }
+    }
+
+    pub fn preset_wish(&mut self, uid: u64, wish: PresetWish) {
+        match wish {
+            PresetWish::Save => self.ask_name(super::Naming::Preset(uid)),
+            PresetWish::Use(i) => {
+                let slot = self.presets.effects[i].slots[0].clone();
+                self.session.apply_settings(uid, &slot);
+            }
+            PresetWish::Remove(i) => {
+                self.presets.effects.remove(i);
+                self.presets.save();
+            }
+        }
     }
 }
+
+#[derive(Clone, Copy)]
+pub enum PresetWish {
+    Save,
+    Use(usize),
+    Remove(usize),
+}
+
+/// The saved settings for an effect.
+pub fn preset_menu(ui: &mut Ui, presets: &Presets, slot: &PluginSlot) -> Option<PresetWish> {
+    let mut wish = None;
+    for (i, p) in presets.of(&slot.cid) {
+        match saved_row(ui, &p.name) {
+            Some(true) => wish = Some(PresetWish::Use(i)),
+            Some(false) => wish = Some(PresetWish::Remove(i)),
+            None => {}
+        }
+    }
+    if presets.of(&slot.cid).next().is_some() {
+        ui.separator();
+    }
+    if ui.button(tr("Save these settings...")).clicked() {
+        wish = Some(PresetWish::Save);
+    }
+    wish
+}
+
+/// Something saved, in a menu: true to use it, false to remove it.
+pub fn saved_row(ui: &mut Ui, name: &str) -> Option<bool> {
+    ui.horizontal(|ui| {
+        let cross = Button::new(RichText::new(icon::CLOSE).font(super::theme::icons(8.0))).frame_when_inactive(false);
+        let gone = ui.add(cross).on_hover_text(trf("Remove {}", &[&name])).clicked();
+        let used = ui.button(name).clicked();
+        if used { Some(true) } else { gone.then_some(false) }
+    }).inner
+}
+
+/// Tracks whose sound can steer an effect.
+pub fn key_choices(project: &Project, uid: u64) -> Vec<(u64, String)> {
+    let other = |t: &&crate::model::Track| t.kind == TrackKind::Audio && !t.plugins.iter().any(|s| s.uid == uid);
+    project.tracks.iter().filter(other).map(|t| (t.id, t.name.clone())).collect()
+}
+
+pub fn key_picker(ui: &mut Ui, theme: &Theme, slot: &mut PluginSlot, choices: &[(u64, String)], width: f32) {
+    let now = slot.key.and_then(|k| choices.iter().find(|c| c.0 == k));
+    let text = now.map_or(tr("Sidechain: off").to_string(), |(_, name)| trf("Sidechain: {}", &[name]));
+    dropdown(ui, theme, &text, width, tr("React to the sound of another track, for example to turn the music down under a voice"), |ui| {
+        ui.selectable_value(&mut slot.key, None, tr("Off"));
+        for (id, name) in choices {
+            ui.selectable_value(&mut slot.key, Some(*id), name);
+        }
+    });
+}
+
 
 /// The controls of an effect: spread out in a window, or `narrow` for a side panel.
 pub fn editor(ui: &mut Ui, theme: &Theme, kind: Kind, v: &mut [f32], live: Option<&Builtin>, rate: f32, narrow: bool) {
@@ -87,7 +173,7 @@ fn knob_width(p: &Param) -> f32 {
     if p.steps.iter().any(|s| s.len() > 7) { 92.0 } else { 62.0 }
 }
 
-fn value_text(p: &Param, v: f32) -> String {
+pub fn value_text(p: &Param, v: f32) -> String {
     match p.unit {
         _ if !p.steps.is_empty() => p.steps[(v.round() as usize).min(p.steps.len() - 1)].into(),
         "Hz" if v >= 1000.0 => format!("{:.2} kHz", v / 1000.0),

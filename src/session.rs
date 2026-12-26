@@ -8,6 +8,7 @@ use crate::encode;
 use crate::engine::*;
 use crate::fx::{self, Builtin};
 use crate::i18n::{tr, trf};
+use crate::loudness::{self, History, Tap};
 use crate::media::{self, AudioSource, VideoInfo, VideoPlayer};
 use crate::model::*;
 use crate::plugin_window::PluginWindow;
@@ -65,11 +66,11 @@ pub fn config_dir() -> PathBuf {
     base.join("TapeRoom")
 }
 
-fn read_json<T: Default + for<'a> Deserialize<'a>>(name: &str) -> T {
+pub fn read_json<T: Default + for<'a> Deserialize<'a>>(name: &str) -> T {
     std::fs::read(config_dir().join(name)).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default()
 }
 
-fn write_json(name: &str, value: &impl Serialize) {
+pub fn write_json(name: &str, value: &impl Serialize) {
     let _ = std::fs::create_dir_all(config_dir());
     if let Err(e) = std::fs::write(config_dir().join(name), serde_json::to_vec_pretty(value).unwrap_or_default()) {
         eprintln!("cannot save {name}: {e}");
@@ -228,6 +229,11 @@ pub struct Session {
     strips: HashMap<u64, Arc<StripState>>,
     pub master: Arc<StripState>,
     dry: Arc<StripState>,
+    loudness: Arc<Tap>,
+    pub heard: History,
+    was_playing: bool,
+    /// Where writing automation has got to, and the values seen last.
+    writing: Option<(f64, HashMap<u64, f32>)>,
     sent: Option<Project>,
     graph_latency: usize,
     pub recording: Option<Recording>,
@@ -293,6 +299,10 @@ impl Session {
             plugins: HashMap::new(),
             builtins: HashMap::new(),
             dry: StripState::new(),
+            loudness: Arc::new(Tap::new()),
+            heard: History::default(),
+            was_playing: false,
+            writing: None,
             catalog: read_json("plugins.json"),
             scan_failures: vec![],
             scanning: false,
@@ -511,7 +521,7 @@ impl Session {
         let stamp = timestamp();
         let (mut sinks, mut writers, mut shown, mut files) = (vec![], vec![], vec![], vec![]);
         for t in armed {
-            let path = free_path(&dir, &format!("{} {stamp}", file_safe(&t.name)));
+            let path = free_path(&dir, &format!("{} {stamp}", safe_name(&t.name)));
             let channels = if t.input.is_stereo() { 2 } else { 1 };
             let spec = hound::WavSpec {
                 channels,
@@ -552,6 +562,74 @@ impl Session {
         }
         self.recording = Some(Recording { info, tracks: shown, files });
         Ok(())
+    }
+
+    // ---- Automation ----
+
+    /// Where a control stands now, from 0 to 1.
+    pub fn place(&self, track: &Track, target: Target) -> f32 {
+        match target {
+            Target::Volume => volume_place(track.volume_db),
+            Target::Pan => (track.pan + 1.0) / 2.0,
+            Target::Param { uid, id } => {
+                let Some(slot) = track.plugins.iter().find(|s| s.uid == uid) else { return 0.0 };
+                match (fx::Kind::from_id(&slot.cid), self.plugins.get(&uid)) {
+                    (Some(kind), _) => {
+                        let p = kind.params().get(id as usize);
+                        p.map_or(0.0, |p| p.place(slot.params.get(id as usize).copied().unwrap_or(p.default)))
+                    }
+                    (None, Some(Plugin { live: Ok(v), .. })) => v.param(id),
+                    _ => 0.0,
+                }
+            }
+        }
+    }
+
+    /// Whether moved controls are being written down right now.
+    pub fn writing(&self) -> bool {
+        self.writing.is_some()
+    }
+
+    /// Follows the controls of lanes in write mode while the music plays. A
+    /// lane is left alone until its control is touched.
+    fn write_automation(&mut self) {
+        let any = self.project.tracks.iter().flat_map(|t| &t.lanes).any(|l| l.write);
+        if !any || !self.playing() || self.shared.counting_in.load(Relaxed) {
+            self.writing = None;
+            return;
+        }
+        let now = self.position();
+        let mut values = HashMap::new();
+        for t in &self.project.tracks {
+            for l in t.lanes.iter().filter(|l| l.write) {
+                values.insert(l.id, self.place(t, l.target));
+            }
+        }
+        let Some((last, touched)) = &mut self.writing else {
+            // Not a number marks a control that was not touched yet.
+            self.writing = Some((now, values.into_iter().flat_map(|(id, v)| [(id, v), (u64::MAX - id, f32::NAN)]).collect()));
+            return;
+        };
+        // Went round the loop or was moved elsewhere.
+        let from = if now >= *last && now - *last < 1.0 { *last } else { now };
+        for l in self.project.tracks.iter_mut().flat_map(|t| &mut t.lanes) {
+            let Some(value) = values.get(&l.id) else { continue };
+            let old = touched.entry(l.id).or_insert(*value);
+            let moved = (*old - value).abs() > 1e-5;
+            let start = *old;
+            *old = *value;
+            let held = touched.entry(u64::MAX - l.id).or_insert(f32::NAN);
+            if moved && held.is_nan() {
+                // What was there before ends here instead of sloping towards the new.
+                let before = l.at(from).unwrap_or(start);
+                l.draw(from, from, before);
+                *held = 0.0;
+            }
+            if !held.is_nan() {
+                l.draw(from, now, *value);
+            }
+        }
+        *last = now;
     }
 
     /// Ends a recording once its part is complete. The music plays on.
@@ -717,6 +795,7 @@ impl Session {
             component_state: String::new(),
             controller_state: String::new(),
             params: vec![],
+            key: None,
         };
         if let Some(c) = self.chain_mut(chain) {
             c.push(slot);
@@ -742,7 +821,46 @@ impl Session {
         }
     }
 
+    /// An effect with its present settings.
+    pub fn slot_now(&self, uid: u64) -> Option<PluginSlot> {
+        let mut slot = self.project.slots().find(|s| s.uid == uid)?.clone();
+        if let Some(Plugin { live: Ok(v), .. }) = self.plugins.get(&uid) {
+            (slot.component_state, slot.controller_state) = v.state();
+        }
+        Some(slot)
+    }
+
+    /// Gives an effect the settings of another one of its kind.
+    pub fn apply_settings(&mut self, uid: u64, from: &PluginSlot) {
+        if let Some(Plugin { live: Ok(v), .. }) = self.plugins.get(&uid) {
+            v.set_state(&from.component_state, &from.controller_state);
+            vst3_host::EDITED.store(true, Relaxed);
+        }
+        if let Some(slot) = self.project.slots_mut().find(|s| s.uid == uid) {
+            slot.params = from.params.clone();
+        }
+    }
+
+    /// Puts saved effects at the end of a chain.
+    pub fn add_chain(&mut self, chain: Chain, slots: &[PluginSlot]) {
+        for slot in slots {
+            let slot = PluginSlot { uid: self.project.new_id(), key: None, ..slot.clone() };
+            if let Some(c) = self.chain_mut(chain) {
+                c.push(slot);
+            }
+        }
+        self.load_plugins();
+    }
+
+    /// The project with the present settings of its plugins.
+    pub fn snapshot(&self) -> Project {
+        let mut copy = self.project.clone();
+        self.collect_states(&mut copy);
+        copy
+    }
+
     /// Copies a track with the present settings of its plugins.
+
     pub fn duplicate_track(&mut self, id: u64) -> Option<u64> {
         let new = self.project.duplicate_track(id)?;
         let from: Vec<u64> = self.project.track_mut(id)?.plugins.iter().map(|p| p.uid).collect();
@@ -828,7 +946,7 @@ impl Session {
         self.strips.entry(track).or_insert_with(StripState::new).clone()
     }
 
-    fn live_fx(&self, slots: &[PluginSlot], export: bool) -> Vec<Arc<dyn Fx>> {
+    fn live_fx(&self, slots: &[PluginSlot], lanes: &[Lane], keys: &[u64], export: bool) -> Vec<Insert> {
         let live = |s: &PluginSlot| {
             if let (true, Some(kind)) = (export, fx::Kind::from_id(&s.cid)) {
                 // A fresh one, so no tail from playback leaks into the file.
@@ -846,8 +964,26 @@ impl Session {
             v.bypass.store(s.bypass, Relaxed);
             Some(v as Arc<dyn Fx>)
         };
-        slots.iter().filter_map(live).collect()
+        let rate = self.rate() as f64;
+        let insert = |s: &PluginSlot| {
+            let own = lanes.iter().filter(|l| l.on && !l.write && !l.points.is_empty());
+            let lanes = own.filter_map(|l| match l.target {
+                Target::Param { uid, id } if uid == s.uid => Some((id, curve(l, rate))),
+                _ => None,
+            });
+            let key = s.key.and_then(|k| keys.iter().position(|i| *i == k));
+            Some(Insert { fx: live(s)?, key, lanes: lanes.collect() })
+        };
+        slots.iter().filter_map(insert).collect()
     }
+
+    /// Volume and pan of a track that are written down.
+    fn moves(&self, t: &Track, silent: bool) -> Moves {
+        let find = |target| t.lanes.iter().find(|l| l.on && !l.write && !l.points.is_empty() && l.target == target);
+        let rate = self.rate() as f64;
+        Moves { volume: find(Target::Volume).filter(|_| !silent).map(|l| curve(l, rate)), pan: find(Target::Pan).map(|l| curve(l, rate)) }
+    }
+
 
     fn build_graph(&mut self, export: bool) -> Graph {
         let rate = self.rate() as f64;
@@ -858,12 +994,20 @@ impl Session {
         let solo = |kind: Kind| project.tracks.iter().any(|t| t.kind == kind && t.solo);
         let (track_solo, bus_solo) = (solo(Kind::Audio), solo(Kind::Bus));
         let bus_ids: Vec<u64> = project.buses().map(|b| b.id).collect();
+        // Tracks that steer effects elsewhere.
+        let mut keys: Vec<u64> = project.slots().filter_map(|s| s.key).filter(|k| project.tracks.iter().any(|t| t.id == *k && t.kind == Kind::Audio)).collect();
+        keys.sort();
+        keys.dedup();
         let mut buses = vec![];
-        for b in project.buses() {
+        for b
+ in project.buses() {
             let silent = b.mute || bus_solo && !b.solo;
             let gain = if silent { 0.0 } else { db_to_gain(b.volume_db) };
             let state = if export { StripState::new() } else { self.strip(b.id) };
-            buses.push(GBus::new(gain, b.pan, self.live_fx(&b.plugins, export), state));
+            let fx = self.live_fx(&b.plugins, &b.lanes, &keys, export);
+            let mut bus = GBus::new(gain, b.pan, fx, state);
+            bus.moves = self.moves(b, silent);
+            buses.push(bus);
         }
         let bus_index = |id: u64| bus_ids.iter().position(|b| *b == id);
         let mut tracks = vec![];
@@ -891,6 +1035,9 @@ impl Session {
             }
             let silent = t.mute || track_solo && !t.solo;
             tracks.push(GTrack {
+                id: t.id,
+                moves: self.moves(t, silent),
+                key: keys.iter().position(|k| *k == t.id),
                 clips,
                 armed: t.armed,
                 input: t.input,
@@ -898,7 +1045,7 @@ impl Session {
                 trim: db_to_gain(t.gain_db),
                 gain: if silent { 0.0 } else { db_to_gain(t.volume_db) },
                 pan: t.pan,
-                fx: self.live_fx(&t.plugins, export),
+                fx: self.live_fx(&t.plugins, &t.lanes, &keys, export),
                 // Exporting must not disturb the state used for playback.
                 state: if export { StripState::new() } else { self.strip(t.id) },
                 out: match t.output.and_then(bus_index) {
@@ -909,12 +1056,23 @@ impl Session {
                 sends: t.sends.iter().filter_map(|s| Some((bus_index(s.to)?, db_to_gain(s.db)))).take(MAX_SENDS).collect(),
             });
         }
-        let looping = project.looping && project.loop_end - project.loop_start > 0.05 && !export;
+        // Whoever steers has to be heard before who is steered.
+        let steers = |t: &GTrack| project.tracks.iter().any(|o| o.id != t.id && o.plugins.iter().any(|s| s.key == Some(t.id)));
+        let steered = |t: &GTrack| t.fx.iter().any(|f| f.key.is_some());
+        tracks.sort_by_key(|t| match (steers(t), steered(t)) {
+            (true, false) => 0,
+            (true, true) => 1,
+            _ => 2,
+        });
+        let looping = project.looping
+ && project.loop_end - project.loop_start > 0.05 && !export;
         Graph {
             tracks,
             buses,
             dry: if export { StripState::new() } else { self.dry.clone() },
-            master_fx: self.live_fx(&project.master_plugins, export),
+            master_fx: self.live_fx(&project.master_plugins, &[], &keys, export),
+            keys: keys.iter().map(|_| key_buffer()).collect(),
+            loudness: (!export).then(|| self.loudness.clone()),
             master_gain: db_to_gain(project.master_db),
             master: if export { StripState::new() } else { self.master.clone() },
             metronome: project.metronome && !export,
@@ -955,7 +1113,7 @@ impl Session {
         if options.stems {
             for (i, (graph, name)) in self.stem_graphs().into_iter().enumerate() {
                 let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-                let name = format!("{stem} - {:02} {}.{}", i + 1, file_safe(&name), options.format.extension());
+                let name = format!("{stem} - {:02} {}.{}", i + 1, safe_name(&name), options.format.extension());
                 jobs.push((graph, path.with_file_name(name)));
             }
         } else {
@@ -990,13 +1148,16 @@ impl Session {
     /// For every audio track, a graph with only its sound in it: with its own
     /// effects and sends, but without those of the master.
     fn stem_graphs(&mut self) -> Vec<(Graph, String)> {
-        let tracks: Vec<(usize, String)> =
-            self.project.tracks.iter().filter(|t| t.kind == Kind::Audio).enumerate().filter(|(_, t)| !t.mute && !t.clips.is_empty()).map(|(i, t)| (i, t.name.clone())).collect();
+        let tracks: Vec<(u64, String)> = self.project.tracks.iter().filter(|t| t.kind == Kind::Audio && !t.mute && !t.clips.is_empty()).map(|t| (t.id, t.name.clone())).collect();
         let mut graphs = vec![];
-        for (i, name) in tracks {
+        for (id, name) in tracks {
             let mut g = self.build_graph(true);
-            for (_, t) in g.tracks.iter_mut().enumerate().filter(|(n, _)| *n != i) {
-                (t.out, t.sends, t.clips) = (Out::Nowhere, vec![], vec![]);
+            for t in g.tracks.iter_mut().filter(|t| t.id != id) {
+                (t.out, t.sends) = (Out::Nowhere, vec![]);
+                // Those that steer effects have to be there, though unheard.
+                if t.key.is_none() {
+                    (t.clips, t.fx) = (vec![], vec![]);
+                }
             }
             (g.master_fx, g.master_gain) = (vec![], 1.0);
             graphs.push((g, name));
@@ -1097,7 +1258,6 @@ impl Session {
     }
 
     pub fn save(&mut self, path: PathBuf) -> bool {
-
         let mut copy = self.project.clone();
         self.collect_states(&mut copy);
         match copy.save(&path) {
@@ -1244,6 +1404,16 @@ impl Session {
         self.poll_export();
         self.back_up();
         self.punch_out();
+        let playing = self.playing();
+        // Every time through the song is measured on its own.
+        if playing && !self.was_playing {
+            self.heard.clear();
+        }
+        self.was_playing = playing;
+        self.loudness.parts.try_iter().for_each(|p| self.heard.add(p));
+        self.write_automation();
+        self.project.settle_lanes();
+
         while let Ok(done) = self.done.try_recv() {
             match done {
                 Done::Audio(path, rate, result) if rate == self.rate() || self.export.is_some() => {
@@ -1397,13 +1567,21 @@ pub struct ExportOptions {
     pub format: Format,
     /// Every track in a file of its own.
     pub stems: bool,
+    /// Loudness to bring the mix to, in LUFS.
+    pub loudness: Option<f32>,
 }
+
+/// The highest level of a mix that was brought to a loudness.
+const CEILING: f32 = -1.0;
 
 /// Renders the graph and writes it in the wanted format. Returns the peak.
 fn export_file(graph: Graph, rate: u32, total: i64, path: &Path, options: &ExportOptions, progress: &dyn Fn(f64), cancel: &AtomicBool) -> Result<f32> {
     let mix = path.with_extension("mix.tmp");
     let write = || -> Result<f32> {
-        let peak = render(graph, rate, total, &mix, &|p| progress(p * 0.8), cancel)?;
+        let mut peak = render(graph, rate, total, &mix, &|p| progress(p * 0.8), cancel)?;
+        if let Some(target) = options.loudness.filter(|_| !options.stems && !cancel.load(Relaxed)) {
+            peak = bring_to(&mix, target)?;
+        }
         let mut done = 0;
         encode::convert(&mix, path, options.format, |_| {
             done += 1;
@@ -1417,6 +1595,82 @@ fn export_file(graph: Graph, rate: u32, total: i64, path: &Path, options: &Expor
     let result = write();
     let _ = std::fs::remove_file(&mix);
     result
+}
+
+/// Raises or lowers a rendered mix to a loudness. Peaks that would get too
+/// high are held down by a limiter. Returns the new peak.
+fn bring_to(mix: &Path, target: f32) -> Result<f32> {
+    let mut reader = hound::WavReader::open(mix)?;
+    let spec = reader.spec();
+    let rate = spec.sample_rate as f64;
+    let (mut meter, mut heard) = (loudness::Meter::new(rate), History::default());
+    let mut samples = reader.samples::<f32>();
+    while let (Some(l), Some(r)) = (samples.next(), samples.next()) {
+        meter.push([l?, r?]).into_iter().for_each(|p| heard.add(p));
+    }
+    let now = heard.integrated();
+    if now <= loudness::SILENT {
+        return Ok(0.0);
+    }
+    let after = mix.with_extension("level.tmp");
+    let mut boost = target - now;
+    let mut peak = 0.0;
+    // Holding down peaks takes away some loudness, which the next round adds.
+    for _ in 0..4 {
+        let heard;
+        (peak, heard) = limited(mix, &after, db_to_gain(boost.clamp(-40.0, 40.0)))?;
+        let missing = target - heard;
+        if missing.abs() < 0.15 {
+            break;
+        }
+        boost += missing;
+    }
+    std::fs::rename(&after, mix)?;
+    Ok(peak)
+}
+
+/// Writes a mix again at another level and below the ceiling. Returns its peak
+/// and its loudness.
+fn limited(mix: &Path, after: &Path, gain: f32) -> Result<(f32, f32)> {
+    let limiter = Builtin::new(fx::Kind::Limiter);
+    limiter.set(&[0.0, CEILING, 120.0]);
+    let mut reader = hound::WavReader::open(mix)?;
+    let spec = reader.spec();
+    let rate = spec.sample_rate as f64;
+    let (mut meter, mut heard) = (loudness::Meter::new(rate), History::default());
+    let mut writer = hound::WavWriter::create(after, spec)?;
+    let mut samples = reader.samples::<f32>();
+    let ctx = FxContext { playing: true, recording: false, pos: 0, rate, bpm: 120.0, beats_per_bar: 4 };
+    let (mut peak, mut skip, mut ended) = (0f32, limiter.latency(), false);
+    while !ended {
+        let (mut l, mut r) = (vec![0.0; 4096], vec![0.0; 4096]);
+        let mut n = 0;
+        while n < l.len() {
+            let (Some(a), Some(b)) = (samples.next(), samples.next()) else {
+                // The end is still inside the limiter.
+                n = (n + limiter.latency()).min(l.len());
+                ended = true;
+                break;
+            };
+            (l[n], r[n]) = (a? * gain, b? * gain);
+            n += 1;
+        }
+        limiter.process(&mut l[..n], &mut r[..n], &ctx);
+        for (l, r) in l[..n].iter().zip(&r[..n]).skip(skip) {
+            meter.push([*l, *r]).into_iter().for_each(|p| heard.add(p));
+            for s in [*l, *r] {
+                peak = peak.max(s.abs());
+                writer.write_sample(s)?;
+            }
+        }
+        skip = skip.saturating_sub(n);
+    }
+    writer.finalize()?;
+    Ok((peak, heard.integrated()))
+}
+
+fn curve(lane: &Lane, rate: f64) -> Curve {
+    Curve(lane.points.iter().map(|p| ((p.time * rate).round() as i64, p.value)).collect())
 }
 
 /// Renders the graph to a 32-bit float WAV file as fast as possible. Returns
@@ -1458,7 +1712,7 @@ fn timestamp
     format!("{:04}-{:02}-{:02} {:02}.{:02}.{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
 }
 
-fn file_safe(name: &str) -> String {
+pub fn safe_name(name: &str) -> String {
     let s: String = name.chars().map(|c| if c.is_control() || r#"<>:"/|?*"#.contains(c) { '_' } else { c }).take(80).collect();
     let s = s.trim().trim_end_matches('.');
     if s.is_empty() { "Track".into() } else { s.into() }
@@ -1517,8 +1771,8 @@ mod tests {
 
     #[test]
     fn file_names_are_safe() {
-        assert_eq!(file_safe("Giọng: chính/phụ?"), "Giọng_ chính_phụ_");
-        assert_eq!(file_safe(" .. "), "Track");
+        assert_eq!(safe_name("Giọng: chính/phụ?"), "Giọng_ chính_phụ_");
+        assert_eq!(safe_name(" .. "), "Track");
     }
 
     #[test]
@@ -1595,7 +1849,7 @@ mod tests {
         s.mix_peak(vec![0.25; 4800]);
         s.project.tracks[1].volume_db = -20.0;
         s.project.master_db = -40.0;
-        let options = ExportOptions { format: Format::Flac(Depth::Int24), stems: true };
+        let options = ExportOptions { format: Format::Flac(Depth::Int24), stems: true, loudness: None };
         let dir = std::env::temp_dir().join(format!("taperoom-stems-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for ((g, name), level) in s.stem_graphs().into_iter().zip([0.25, 0.025]) {
@@ -1606,5 +1860,50 @@ mod tests {
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_mix_is_brought_to_a_loudness() {
+        let path = std::env::temp_dir().join(format!("taperoom-loud-{}.wav", std::process::id()));
+        for (level, target) in [(0.02f32, -14.0), (0.9, -20.0)] {
+            let spec = hound::WavSpec { channels: 2, sample_rate: 48000, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+            let mut w = hound::WavWriter::create(&path, spec).unwrap();
+            // Short clicks on a tone: far louder once raised than there is room for.
+            for i in 0..48000 * 4 {
+                let s = (i as f32 * 0.13).sin() * level;
+                let s = if i % 24000 < 8 { s.signum() * level * 6.0 } else { s };
+                (0..2).for_each(|_| w.write_sample(s).unwrap());
+            }
+            w.finalize().unwrap();
+            let peak = bring_to(&path, target).unwrap();
+            assert!(peak <= db_to_gain(CEILING) + 1e-4);
+            let a = media::load_audio(&path, 48000).unwrap();
+            assert_eq!(a.channels[0].len(), 48000 * 4);
+            let (mut m, mut h) = (loudness::Meter::new(48000.0), History::default());
+            for (l, r) in a.channels[0].iter().zip(&a.channels[1]) {
+                m.push([*l, *r]).into_iter().for_each(|p| h.add(p));
+            }
+            assert!((h.integrated() - target).abs() < 0.5, "{} for {target}", h.integrated());
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn the_voice_ducks_the_music_wherever_it_is_in_the_list() {
+        let mut s = Session::new(std::ptr::null_mut(), Arc::new(|| {}));
+        s.project.add_track();
+        let (music, voice) = (s.project.tracks[0].id, s.project.tracks[1].id);
+        let uid = s.add_builtin(Chain::Track(music), fx::Kind::Compressor);
+        s.project.tracks[1].volume_db = -30.0;
+        let alone = s.mix_peak(vec![0.5; 48000]);
+        let slot = s.project.slots_mut().find(|p| p.uid == uid).unwrap();
+        (slot.key, slot.params) = (Some(voice), vec![-50.0, 20.0, 0.1, 50.0, 0.0, 0.0, 100.0]);
+        let g = s.build_graph(true);
+        assert_eq!(g.tracks.iter().map(|t| t.id).collect::<Vec<_>>(), [voice, music]);
+        // The first instants are not ducked yet, so look at a faded-in tone.
+        let ducked = s.mix_peak((0..48000).map(|i| 0.5 * (i as f32 / 24000.0).min(1.0)).collect());
+        assert!(ducked < alone * 0.3, "{ducked} {alone}");
+        s.project.remove_track(voice);
+        assert!(s.project.slots().all(|p| p.key.is_none()));
     }
 }

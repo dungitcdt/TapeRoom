@@ -11,7 +11,11 @@ TapeRoom is a digital audio workstation (DAW) for Windows that covers the whole 
 - Editing with select, split, erase and mute tools: move, trim, fade, crossfade, copy and paste, clip gain, normalize, several clips at once, undo and redo
 - Markers, a choice of grid, and tracks that can be resized, reordered and duplicated
 - Mixer with volume, pan, mute, solo, live monitoring, buses and sends
-- Built-in equalizer, compressor, gate, delay, reverb and limiter, and Vocal Tune for pitch correction
+- Automation of volume, pan and every setting of an effect, drawn with the mouse or written down while you move the control
+- Built-in equalizer, compressor, gate, delay, reverb, limiter, de-esser, noise reduction, saturation and chorus, and Vocal Tune for pitch correction
+- Sidechain: the compressor and the gate can react to another track, for example to turn the music down under a voice
+- Presets for effects, saved effect chains and your own project templates
+- Loudness meter (LUFS), and export at the loudness that streaming services expect
 - VST3 effects on tracks and on the master, with latency compensation
 - Sound from another program, such as a browser, as a track input
 - Video import with a preview that follows the playhead
@@ -66,6 +70,7 @@ The sound arrives on its own track, where it can be mixed, given effects or reco
 | Ctrl+A / Ctrl+M | Select all clips, mute clips |
 | X | Crossfade overlapping clips |
 | M | Add a marker |
+| A | Show or hide the automation of the track |
 | , / . | Previous or next marker |
 | Delete | Delete the selected clips |
 | F3 / F4 / F5 | Show the mixer, inspector, effect browser |
@@ -84,6 +89,12 @@ The sound arrives on its own track, where it can be mixed, given effects or reco
 - Click the layers icon on the track to see the takes. Drag over the part of a take you want to hear, or double-click to use all of it.
 - With **P** on, only the part inside the loop is recorded. Beside it you choose how many bars are played first.
 
+### Automation
+
+- Press **A** on the track. The first lane moves the volume; press **+** on a lane to add one for pan or for a setting of an effect.
+- Click to add a point, drag to move it (hold Shift to keep its time), right-click to remove it.
+- To write a movement down, switch on **W** on the lane, play, and move the fader or knob. Switch **W** off again to hear it.
+
 ## Themes and languages
 
 
@@ -100,8 +111,8 @@ The sound arrives on its own track, where it can be mixed, given effects or reco
 
 ## Roadmap
 
-- LUFS loudness metering
-- Automation of volume and effects
+- Key and tempo of a backing track, video export
+- Freezing tracks, tempo changes, groups of tracks
 
 ## How it works
 

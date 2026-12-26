@@ -139,7 +139,7 @@ impl App {
         let mut ui = child(ui, ("strip", key), inner, clip);
         let ui = &mut ui;
         ui.spacing_mut().item_spacing = vec2(3.0, 4.0);
-        let controls = if chain == Chain::Master { 22.0 } else { 22.0 + 21.0 + 32.0 + 20.0 };
+        let controls = if chain == Chain::Master { 22.0 + 60.0 } else { 22.0 + 21.0 + 32.0 + 20.0 };
         let free = inner.height() - controls;
         let tall = (free * if theme.compact { 0.42 } else { 0.5 }).max(118.0).min(free);
         let racks = free - tall - 6.0;
@@ -153,6 +153,9 @@ impl App {
                     self.sends(ui, theme, id, false);
                 }
             });
+        }
+        if chain == Chain::Master {
+            self.loudness(ui, theme, inner.width());
         }
         if let Chain::Track(id) = chain {
             if kind == Kind::Audio {
@@ -206,6 +209,28 @@ impl App {
             self.strip_name(ui, theme, id, label, clip);
         }
         self.drop_effect_on(ui, theme, chain, clip);
+    }
+
+    /// Loudness since the music was started, in LUFS. A click starts over.
+    fn loudness(&mut self, ui: &mut Ui, theme: &Theme, width: f32) {
+        let (rect, r) = ui.allocate_exact_size(vec2(width, 56.0), Sense::click());
+        let p = ui.painter();
+        p.rect_filled(rect, 3, *theme.lcd);
+        let dim = theme.lcd_text.gamma_multiply(0.62);
+        let heard = &self.session.heard;
+        let text = |v: f32| if v <= crate::loudness::SILENT { "-".into() } else { format!("{v:.1}") };
+        p.text(rect.left_top() + vec2(5.0, 9.0), Align2::LEFT_CENTER, "LUFS", FontId::proportional(8.5), dim);
+        let all = text(heard.integrated());
+        p.text(rect.right_top() + vec2(-5.0, 13.0), Align2::RIGHT_CENTER, &all, digits(15.0), *theme.lcd_text);
+        for (i, (name, v)) in [(tr("Short"), heard.short()), (tr("Now"), heard.momentary())].into_iter().enumerate() {
+            let y = rect.top() + 32.0 + i as f32 * 14.0;
+            p.text(pos2(rect.left() + 5.0, y), Align2::LEFT_CENTER, name, FontId::proportional(9.0), dim);
+            p.text(pos2(rect.right() - 5.0, y), Align2::RIGHT_CENTER, text(v), digits(10.0), *theme.lcd_text);
+        }
+        r.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("LUFS {all}")));
+        if r.on_hover_text(tr("Loudness of the whole mix since you pressed play, of the last 3 seconds, and now. Streaming services play music at about -14 LUFS. Click to start over.")).clicked() {
+            self.session.heard.clear();
+        }
     }
 
     /// The name at the foot of a strip. A double-click changes it.
@@ -272,6 +297,7 @@ impl App {
         }
         let slots = self.session.chain_mut(chain).cloned().unwrap_or_default();
         let (mut open, mut remove, mut toggle, mut resize, mut swap) = (None, None, None, None, None);
+        let mut wish = None;
         let top = ui.cursor().top();
         let moving = moving(ui.ctx());
         let mut rows = vec![];
@@ -317,6 +343,11 @@ impl App {
                         resize = Some(slot.uid);
                     }
                 }
+                ui.menu_button(tr("Presets"), |ui| {
+                    if let Some(w) = super::effects::preset_menu(ui, &self.presets, slot) {
+                        wish = Some((slot.uid, w));
+                    }
+                });
                 if i > 0 && ui.button(tr("Move up")).clicked() {
                     swap = Some((i, i - 1));
                 }
@@ -339,6 +370,9 @@ impl App {
             if rows.is_empty() {
                 ui.add_space(3.0);
             }
+        }
+        if let Some((uid, wish)) = wish {
+            self.preset_wish(uid, wish);
         }
         if let Some(uid) = open {
             self.open_effect(uid);
@@ -372,6 +406,30 @@ impl App {
             self.browse_plugins(chain);
             ui.close();
         }
+        ui.menu_button(tr("My chains"), |ui| {
+            let (mut used, mut gone) = (None, None);
+            for (i, p) in self.presets.chains.iter().enumerate() {
+                match super::effects::saved_row(ui, &p.name) {
+                    Some(true) => used = Some(p.slots.clone()),
+                    Some(false) => gone = Some(i),
+                    None => {}
+                }
+            }
+            if !self.presets.chains.is_empty() {
+                ui.separator();
+            }
+            let any = self.session.chain_mut(chain).is_some_and(|c| !c.is_empty());
+            if ui.add_enabled(any, Button::new(tr("Save this chain..."))).clicked() {
+                self.ask_name(super::Naming::Chain(chain));
+            }
+            if let Some(slots) = used {
+                self.session.add_chain(chain, &slots);
+            }
+            if let Some(i) = gone {
+                self.presets.chains.remove(i);
+                self.presets.save();
+            }
+        });
     }
 
     /// Puts an effect at a place in a chain, or at its end.

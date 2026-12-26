@@ -3,7 +3,7 @@
 use super::settings::Page;
 use super::theme::{self, Theme};
 use super::widgets::tool_window;
-use super::{App, Dialog, Pending};
+use super::{App, Dialog, Pending, Naming};
 use crate::applink::{self, LinkState};
 use crate::asio;
 use crate::audio::{self, Backend};
@@ -37,6 +37,9 @@ impl App {
             Dialog::Export => tr("Export"),
             Dialog::Recover => tr("Unsaved work was found"),
             Dialog::Confirm(_) => tr("Unsaved changes"),
+            Dialog::Name(Naming::Preset(_)) => tr("Save preset"),
+            Dialog::Name(Naming::Chain(_)) => tr("Save effect chain"),
+            Dialog::Name(Naming::Template) => tr("Save as template"),
         };
         let theme = self.theme.clone();
         let id = Id::unique("dialog").with(std::mem::discriminant(&dialog));
@@ -53,6 +56,7 @@ impl App {
                 Dialog::Export => self.export_dialog(ui),
                 Dialog::Recover => self.recover_dialog(ui),
                 Dialog::Confirm(next) => self.confirm(ui, next),
+                Dialog::Name(what) => self.name_dialog(ui, what),
             }
         });
         if (!open || ctx.input(|i| i.key_pressed(Key::Escape))) && self.dialog == Some(dialog) {
@@ -350,7 +354,25 @@ impl App {
             }
         });
         ui.checkbox(&mut o.stems, tr("Every track in a file of its own")).on_hover_text(tr("With the effects of the track, but without those of the master"));
-        ui.label(trf("Sample rate: {} Hz", &[&self.session.rate()]));
+        ui.add_enabled_ui(!o.stems, |ui| {
+            ui.horizontal(|ui| {
+                wide(ui);
+                ui.label(tr("Loudness"));
+                let text = |l: Option<f32>| match l {
+                    None => tr("As mixed").to_string(),
+                    Some(v) if v == -14.0 => format!("-14 LUFS ({})", "YouTube, Spotify"),
+                    Some(v) if v == -16.0 => format!("-16 LUFS ({})", "Apple Music, podcast"),
+                    Some(v) => format!("{v} LUFS"),
+                };
+                ComboBox::from_id_salt("loudness").width(210.0).selected_text(text(o.loudness)).show_ui(ui, |ui| {
+                    for l in [None, Some(-23.0), Some(-16.0), Some(-14.0), Some(-11.0), Some(-9.0)] {
+                        ui.selectable_value(&mut o.loudness, l, text(l));
+                    }
+                });
+            }).response.on_hover_text(tr("Brings the finished mix to this loudness. A limiter keeps its peaks below -1 dB."));
+        });
+        ui.label(trf("Sample rate: {} Hz"
+, &[&self.session.rate()]));
         if ui.button(tr("Choose file and export...")).clicked() {
             let (end, name) = (o.format.extension(), self.project_name());
             let file = rfd::FileDialog::new().add_filter(end.to_uppercase(), &[end]).set_file_name(format!("{name}.{end}")).save_file();
@@ -361,7 +383,49 @@ impl App {
         }
     }
 
-    fn recover_dialog(&mut self, ui: &mut Ui) {
+    pub fn ask_name(&mut self, what: Naming) {
+        self.naming = if what == Naming::Template { self.project_name() } else { String::new() };
+        self.dialog = Some(Dialog::Name(what));
+        self.focus_search = true;
+    }
+
+    fn name_dialog(&mut self, ui: &mut Ui, what: Naming) {
+        ui.set_width(340.0);
+        if what == Naming::Template {
+            ui.label(tr("Keeps the tracks, effects and mixer, without the recordings. You find it on the start screen."));
+        }
+        let r = ui.add(TextEdit::singleline(&mut self.naming).hint_text(tr("Name")).desired_width(f32::INFINITY));
+        if std::mem::take(&mut self.focus_search) {
+            r.request_focus();
+        }
+        let name = self.naming.trim().to_string();
+        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let save = ui.add_enabled(!name.is_empty(), Button::new(tr("Save"))).clicked();
+        if name.is_empty() || !save && !enter {
+            return;
+        }
+        self.dialog = None;
+        match what {
+            Naming::Preset(uid) => {
+                if let Some(slot) = self.session.slot_now(uid) {
+                    self.presets.keep(false, &name, vec![slot]);
+                }
+            }
+            Naming::Chain(chain) => {
+                let uids: Vec<u64> = self.session.chain_mut(chain).map(|c| c.iter().map(|s| s.uid).collect()).unwrap_or_default();
+                let slots = uids.into_iter().filter_map(|u| self.session.slot_now(u)).collect();
+                self.presets.keep(true, &name, slots);
+            }
+            Naming::Template => {
+                if let Err(e) = crate::presets::save_template(&name, self.session.snapshot()) {
+                    self.session.messages.push(format!("{e:#}"));
+                }
+            }
+        }
+    }
+
+    fn recover_dialog(
+&mut self, ui: &mut Ui) {
         ui.set_width(460.0);
         ui.label(tr("TapeRoom did not end properly last time. This work was not saved:"));
         let (mut open, mut discard) = (None, None);

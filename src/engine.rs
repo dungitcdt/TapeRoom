@@ -3,6 +3,7 @@
 //! with an immutable `Graph` and swaps it in through a queue; replaced graphs
 //! travel back through a second queue to be freed on the UI thread.
 
+use crate::loudness::Tap;
 use crate::media::AudioSource;
 use crate::model::Input;
 use crossbeam_channel::{Receiver, Sender, bounded};
@@ -28,9 +29,71 @@ pub struct FxContext {
 pub trait Fx: Send + Sync {
     fn process(&self, l: &mut [f32], r: &mut [f32], ctx: &FxContext);
     fn latency(&self) -> usize;
+    /// Like `process`, steered by another sound for effects that know how.
+    fn process_keyed(&self, l: &mut [f32], r: &mut [f32], _key: Option<[&[f32]; 2]>, ctx: &FxContext) {
+        self.process(l, r, ctx);
+    }
+    /// Moves a setting to a place from 0 to 1. Called on the audio thread.
+    fn set_param(&self, _id: u32, _place: f32) {}
+}
+
+
+/// The course of a value: places from 0 to 1 at positions in samples.
+pub struct Curve(pub Vec<(i64, f32)>);
+
+impl Curve {
+    fn at(&self, pos: i64) -> f32 {
+        let i = self.0.partition_point(|p| p.0 <= pos);
+        match (i.checked_sub(1).map(|i| self.0[i]), self.0.get(i)) {
+            (Some(a), Some(b)) => a.1 + (b.1 - a.1) * ((pos - a.0) as f32 / (b.0 - a.0) as f32),
+            (Some(a), None) => a.1,
+            (None, b) => b.map_or(0.0, |b| b.1),
+        }
+    }
+}
+
+/// An effect in its place in a chain.
+pub struct Insert {
+    pub fx: Arc<dyn Fx>,
+    /// Index into `Graph::keys` of the sound that steers it.
+    pub key: Option<usize>,
+    pub lanes: Vec<(u32, Curve)>,
+}
+
+impl Insert {
+    pub fn new(fx: Arc<dyn Fx>) -> Self {
+        Insert { fx, key: None, lanes: vec![] }
+    }
+
+    fn run(&self, l: &mut [f32], r: &mut [f32], keys: &[[Vec<f32>; 2]], ctx: &FxContext) {
+        for (id, curve) in &self.lanes {
+            self.fx.set_param(*id, curve.at(ctx.pos));
+        }
+        let key = self.key.and_then(|k| keys.get(k)).map(|k| [&k[0][..l.len()], &k[1][..l.len()]]);
+        self.fx.process_keyed(l, r, key, ctx);
+    }
+}
+
+/// Volume and pan as they change through the song.
+#[derive(Default)]
+pub struct Moves {
+    pub volume: Option<Curve>,
+    pub pan: Option<Curve>,
+}
+
+impl Moves {
+    /// Gains for the end of a block. A silent track stays silent.
+    fn gains(&self, gain: f32, pan: f32, pos: i64) -> [f32; 2] {
+        let gain = match &self.volume {
+            Some(c) => crate::model::db_to_gain(crate::model::volume_at(c.at(pos))),
+            None => gain,
+        };
+        pan_gains(gain, self.pan.as_ref().map_or(pan, |c| c.at(pos) * 2.0 - 1.0))
+    }
 }
 
 pub struct GClip {
+
     pub source: Arc<AudioSource>,
     pub start: i64,
     pub len: i64,
@@ -99,18 +162,20 @@ pub const MAX_SENDS: usize = 8;
 pub struct GBus {
     pub gain: f32,
     pub pan: f32,
-    pub fx: Vec<Arc<dyn Fx>>,
+    pub moves: Moves,
+    pub fx: Vec<Insert>,
     pub state: Arc<StripState>,
     buf: [Vec<f32>; 2],
 }
 
 impl GBus {
-    pub fn new(gain: f32, pan: f32, fx: Vec<Arc<dyn Fx>>, state: Arc<StripState>) -> Self {
-        GBus { gain, pan, fx, state, buf: [vec![0.0; MAX_BLOCK], vec![0.0; MAX_BLOCK]] }
+    pub fn new(gain: f32, pan: f32, fx: Vec<Insert>, state: Arc<StripState>) -> Self {
+        GBus { gain, pan, moves: Moves::default(), fx, state, buf: [vec![0.0; MAX_BLOCK], vec![0.0; MAX_BLOCK]] }
     }
 }
 
 pub struct GTrack {
+    pub id: u64,
     pub clips: Vec<GClip>,
     /// Its clips are silent where a recording replaces them.
     pub armed: bool,
@@ -120,7 +185,10 @@ pub struct GTrack {
     pub trim: f32,
     pub gain: f32,
     pub pan: f32,
-    pub fx: Vec<Arc<dyn Fx>>,
+    pub moves: Moves,
+    pub fx: Vec<Insert>,
+    /// Index into `Graph::keys` where other effects listen to it.
+    pub key: Option<usize>,
     pub state: Arc<StripState>,
     pub out: Out,
     /// (bus index, gain), after the fader. At most `MAX_SENDS`.
@@ -130,7 +198,7 @@ pub struct GTrack {
 impl GTrack {
     /// An empty track.
     pub fn new(input: Input, state: Arc<StripState>) -> Self {
-        GTrack { clips: vec![], armed: false, input, monitor: false, trim: 1.0, gain: 1.0, pan: 0.0, fx: vec![], state, out: Out::Master, sends: vec![] }
+        GTrack { id: 0, clips: vec![], armed: false, input, monitor: false, trim: 1.0, gain: 1.0, pan: 0.0, moves: Moves::default(), fx: vec![], key: None, state, out: Out::Master, sends: vec![] }
     }
 }
 
@@ -139,7 +207,10 @@ pub struct Graph {
     pub buses: Vec<GBus>,
     /// Delays what goes straight to the master while the buses work.
     pub dry: Arc<StripState>,
-    pub master_fx: Vec<Arc<dyn Fx>>,
+    pub master_fx: Vec<Insert>,
+    /// Sounds that steer effects elsewhere. Tracks that provide one come first.
+    pub keys: Vec<[Vec<f32>; 2]>,
+    pub loudness: Option<Arc<Tap>>,
     pub master_gain: f32,
     pub master: Arc<StripState>,
     pub metronome: bool,
@@ -157,6 +228,8 @@ impl Graph {
             buses: vec![],
             dry: StripState::new(),
             master_fx: vec![],
+            keys: vec![],
+            loudness: None,
             master_gain: 1.0,
             master: StripState::new(),
             metronome: false,
@@ -180,8 +253,13 @@ impl Graph {
     }
 }
 
-fn fx_latency(fx: &[Arc<dyn Fx>]) -> usize {
-    fx.iter().map(|f| f.latency()).sum()
+/// Room for the sound of one track that steers others.
+pub fn key_buffer() -> [Vec<f32>; 2] {
+    [vec![0.0; MAX_BLOCK], vec![0.0; MAX_BLOCK]]
+}
+
+fn fx_latency(fx: &[Insert]) -> usize {
+    fx.iter().map(|f| f.fx.latency()).sum()
 }
 
 /// Sound arriving from another program, on a clock of its own.
@@ -423,6 +501,7 @@ impl Processor {
         let latency = graph.track_latency();
         let bus_latency = graph.bus_latency();
         let total_latency = graph.latency();
+        let end = self.pos + if rolling { n as i64 } else { 0 };
         for bus in &mut graph.buses {
             bus.buf.iter_mut().for_each(|b| b[..n].fill(0.0));
         }
@@ -458,12 +537,19 @@ impl Processor {
                     *r *= g;
                 }
             }
-            for fx in &track.fx {
-                fx.process(l, r, &ctx);
+            for insert in &track.fx {
+                insert.run(l, r, &graph.keys, &ctx);
+            }
+            if let Some(key) = track.key.and_then(|k| graph.keys.get_mut(k)) {
+                // A muted track does not steer anything either.
+                let on = if track.gain > 0.0 || track.moves.volume.is_some() { 1.0 } else { 0.0 };
+                for (to, from) in key.iter_mut().zip([&*l, &*r]) {
+                    to.iter_mut().zip(from).for_each(|(to, from)| *to = from * on);
+                }
             }
             let Ok(mut rt) = track.state.rt.try_lock() else { continue };
             rt.delay(l, r, latency.saturating_sub(fx_latency(&track.fx)));
-            rt.ramp(l, r, pan_gains(track.gain, track.pan));
+            rt.ramp(l, r, track.moves.gains(track.gain, track.pan, end - latency as i64));
             track.state.peak.put(0, l);
             track.state.peak.put(1, r);
             for ((to, gain), now) in track.sends.iter().zip(&mut rt.sends) {
@@ -495,24 +581,27 @@ impl Processor {
         for bus in &mut graph.buses {
             let [l, r] = &mut bus.buf;
             let (l, r) = (&mut l[..n], &mut r[..n]);
-            for fx in &bus.fx {
-                fx.process(l, r, &ctx);
+            for insert in &bus.fx {
+                insert.run(l, r, &graph.keys, &ctx);
             }
             let Ok(mut rt) = bus.state.rt.try_lock() else { continue };
             rt.delay(l, r, bus_latency.saturating_sub(fx_latency(&bus.fx)));
-            rt.ramp(l, r, pan_gains(bus.gain, bus.pan));
+            rt.ramp(l, r, bus.moves.gains(bus.gain, bus.pan, end - (latency + bus_latency) as i64));
             bus.state.peak.put(0, l);
             bus.state.peak.put(1, r);
             add(mix_l, mix_r, l, r);
         }
-        for fx in &graph.master_fx {
-            fx.process(mix_l, mix_r, &ctx);
+        for insert in &graph.master_fx {
+            insert.run(mix_l, mix_r, &graph.keys, &ctx);
         }
         if let Ok(mut rt) = graph.master.rt.try_lock() {
             rt.ramp(mix_l, mix_r, [graph.master_gain; 2]);
         }
         graph.master.peak.put(0, mix_l);
         graph.master.peak.put(1, mix_r);
+        if let Some(tap) = &graph.loudness {
+            tap.feed(mix_l, mix_r, self.rate);
+        }
 
         // The click joins after the master so it is never part of the mix. It
         // is held back by the plugin latency to stay on the beat of the tracks.
@@ -736,7 +825,7 @@ pub mod tests {
         }
         let mut t = track(source(vec![vec![0.1; 20000]]), 0);
         t.trim = 4.0;
-        t.fx.push(Arc::new(Clamp));
+        t.fx.push(Insert::new(Arc::new(Clamp)));
         let (mut p, h) = engine(graph(vec![t]));
         h.cmd.send(Cmd::Play { count_in: 0 }).unwrap();
         let (l, _) = run(&mut p, &[], 20000);
@@ -774,7 +863,7 @@ pub mod tests {
         let mut spike = vec![0.0; 2000];
         spike[10] = 1.0;
         let mut a = track(source(vec![spike.clone()]), 0);
-        a.fx.push(Arc::new(Latent(333, Mutex::new(vec![0.0; 333]))));
+        a.fx.push(Insert::new(Arc::new(Latent(333, Mutex::new(vec![0.0; 333])))));
         let b = track(source(vec![spike]), 0);
         let g = graph(vec![a, b]);
         assert_eq!(g.latency(), 333);
@@ -797,7 +886,7 @@ pub mod tests {
         c.out = Out::Nowhere;
         let mut g = graph(vec![a, b, c]);
         let slow: Arc<dyn Fx> = Arc::new(Latent(200, Mutex::new(vec![0.0; 200])));
-        g.buses = vec![GBus::new(1.0, 0.0, vec![slow], StripState::new()), GBus::new(1.0, 0.0, vec![], StripState::new())];
+        g.buses = vec![GBus::new(1.0, 0.0, vec![Insert::new(slow)], StripState::new()), GBus::new(1.0, 0.0, vec![], StripState::new())];
         assert_eq!(g.latency(), 200);
         let (mut p, h) = engine(g);
         h.cmd.send(Cmd::Play { count_in: 0 }).unwrap();
@@ -869,7 +958,7 @@ pub mod tests {
             }
         }
         let mut g = graph(vec![]);
-        g.master_fx.push(Arc::new(Bad));
+        g.master_fx.push(Insert::new(Arc::new(Bad)));
         let (mut p, _h) = engine(g);
         let (l, _) = run(&mut p, &[], 100);
         assert!(l.iter().all(|s| *s == 0.0));
@@ -898,5 +987,62 @@ pub mod tests {
         // The file has everything, one round after the other.
         assert_eq!(input.slots(), 6000);
         assert_eq!(input.pop(), Ok(1.0 / 10000.0));
+    }
+
+    #[test]
+    fn automation_moves_faders_and_settings() {
+        struct Scale(AtomicU32);
+        impl Fx for Scale {
+            fn latency(&self) -> usize {
+                0
+            }
+            fn set_param(&self, id: u32, place: f32) {
+                assert_eq!(id, 3);
+                self.0.store(place.to_bits(), Relaxed);
+            }
+            fn process(&self, l: &mut [f32], r: &mut [f32], _: &FxContext) {
+                let g = f32::from_bits(self.0.load(Relaxed));
+                l.iter_mut().chain(r).for_each(|s| *s *= g);
+            }
+        }
+        let mut t = track(source(vec![vec![0.5; 40_000]]), 0);
+        // From -60 dB, which is silent, to +6 dB.
+        t.moves.volume = Some(Curve(vec![(10_000, 0.0), (20_000, 1.0)]));
+        let mut fx = Insert::new(Arc::new(Scale(AtomicU32::new(0))));
+        fx.lanes.push((3, Curve(vec![(30_000, 1.0), (30_001, 0.5)])));
+        t.fx.push(fx);
+        let (mut p, h) = engine(graph(vec![t]));
+        h.cmd.send(Cmd::Play { count_in: 0 }).unwrap();
+        let mut out = vec![];
+        for _ in 0..400 {
+            out.extend(run(&mut p, &[], 100).0);
+        }
+        assert_eq!(out[9_000], 0.0);
+        assert!((out[15_000] - 0.5 * 10f32.powf(-27.0 / 20.0)).abs() < 1e-3, "{}", out[15_000]);
+        assert!((out[25_000] - 0.5 * 10f32.powf(0.3)).abs() < 1e-3);
+        assert!((out[31_000] - out[25_000] / 2.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn one_track_steers_another() {
+        struct Copy;
+        impl Fx for Copy {
+            fn latency(&self) -> usize {
+                0
+            }
+            fn process(&self, _: &mut [f32], _: &mut [f32], _: &FxContext) {}
+            fn process_keyed(&self, l: &mut [f32], _: &mut [f32], key: Option<[&[f32]; 2]>, _: &FxContext) {
+                l.copy_from_slice(key.unwrap()[0]);
+            }
+        }
+        let mut voice = track(source(vec![ramp(2000)]), 0);
+        (voice.key, voice.out) = (Some(0), Out::Nowhere);
+        let mut music = track(source(vec![vec![0.1; 2000]]), 0);
+        music.fx.push(Insert { key: Some(0), ..Insert::new(Arc::new(Copy)) });
+        let mut g = graph(vec![voice, music]);
+        g.keys.push(key_buffer());
+        let (mut p, h) = engine(g);
+        h.cmd.send(Cmd::Play { count_in: 0 }).unwrap();
+        close(&run(&mut p, &[], 2000).0, &ramp(2000));
     }
 }

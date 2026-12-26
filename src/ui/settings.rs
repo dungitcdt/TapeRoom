@@ -475,6 +475,7 @@ fn shortcuts(ui: &mut Ui, theme: &Theme) {
             ("P", tr("Record only inside the loop, on or off")),
             (", .", tr("Previous or next marker")),
             ("M", tr("Add marker")),
+            ("A", tr("Show or hide the automation of the track")),
         ]),
         (tr("Edit"), vec![
             ("1 2 3 4", tr("Select, split, erase and mute tools")),
