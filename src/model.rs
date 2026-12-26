@@ -1,0 +1,351 @@
+//! The project document: everything that is saved to disk and covered by undo.
+//! Times are in seconds so a project is independent of the device sample rate.
+
+use crate::i18n::{tr, trf};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Input {
+    None,
+    /// Zero-based device channel.
+    Mono(usize),
+    /// Zero-based first channel of a pair.
+    Stereo(usize),
+    /// Stereo sound of the linked program.
+    App,
+}
+
+impl Input {
+    pub fn is_stereo(self) -> bool {
+        matches!(self, Input::Stereo(_) | Input::App)
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Input::None => tr("No input").into(),
+            Input::Mono(c) => trf("In {}", &[&(c + 1)]),
+            Input::Stereo(c) => trf("In {}+{}", &[&(c + 1), &(c + 2)]),
+            Input::App => tr("App audio").into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Clip {
+    pub id: u64,
+    pub name: String,
+    pub source: PathBuf,
+    pub start: f64,
+    /// Where in the source the clip begins.
+    pub offset: f64,
+    pub len: f64,
+    #[serde(default)]
+    pub fade_in: f64,
+    #[serde(default)]
+    pub fade_out: f64,
+    #[serde(default)]
+    pub gain_db: f32,
+}
+
+impl Clip {
+    pub fn end(&self) -> f64 {
+        self.start + self.len
+    }
+
+    /// Cuts the clip at timeline position `t`, returning the right-hand part.
+    pub fn split(&mut self, t: f64, new_id: u64) -> Option<Clip> {
+        if t <= self.start || t >= self.end() {
+            return None;
+        }
+        let mut right = self.clone();
+        let left_len = t - self.start;
+        right.id = new_id;
+        right.start = t;
+        right.offset += left_len;
+        right.len -= left_len;
+        right.fade_in = 0.0;
+        right.fade_out = right.fade_out.min(right.len);
+        self.len = left_len;
+        self.fade_out = 0.0;
+        self.fade_in = self.fade_in.min(self.len);
+        Some(right)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PluginSlot {
+    /// Identifies the live plugin instance.
+    pub uid: u64,
+    pub path: PathBuf,
+    /// VST3 class id, hex encoded.
+    pub cid: String,
+    pub name: String,
+    pub bypass: bool,
+    /// Plugin state, hex encoded. Only refreshed when the project is saved.
+    #[serde(default)]
+    pub component_state: String,
+    #[serde(default)]
+    pub controller_state: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Track {
+    pub id: u64,
+    pub name: String,
+    pub color: usize,
+    pub volume_db: f32,
+    /// -1 (left) to 1 (right).
+    pub pan: f32,
+    pub mute: bool,
+    pub solo: bool,
+    pub armed: bool,
+    pub monitor: bool,
+    pub input: Input,
+    pub clips: Vec<Clip>,
+    pub plugins: Vec<PluginSlot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VideoClip {
+    pub path: PathBuf,
+    pub start: f64,
+    pub len: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Project {
+    pub version: u32,
+    pub tracks: Vec<Track>,
+    pub video: Option<VideoClip>,
+    pub master_db: f32,
+    pub master_plugins: Vec<PluginSlot>,
+    pub bpm: f64,
+    pub beats_per_bar: u32,
+    pub metronome: bool,
+    pub count_in: bool,
+    pub looping: bool,
+    pub loop_start: f64,
+    pub loop_end: f64,
+    pub next_id: u64,
+}
+
+impl Default for Project {
+    fn default() -> Self {
+        let mut p = Project {
+            version: 1,
+            tracks: vec![],
+            video: None,
+            master_db: 0.0,
+            master_plugins: vec![],
+            bpm: 120.0,
+            beats_per_bar: 4,
+            metronome: false,
+            count_in: false,
+            looping: false,
+            loop_start: 0.0,
+            loop_end: 8.0,
+            next_id: 1,
+        };
+        p.add_track();
+        p
+    }
+}
+
+impl Project {
+    pub fn new_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    pub fn add_track(&mut self) -> &mut Track {
+        let id = self.new_id();
+        let n = self.tracks.len();
+        self.tracks.push(Track {
+            id,
+            name: trf("Track {}", &[&(n + 1)]),
+            color: n,
+            volume_db: 0.0,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+            armed: false,
+            monitor: false,
+            input: Input::Mono(0),
+            clips: vec![],
+            plugins: vec![],
+        });
+        self.tracks.last_mut().unwrap()
+    }
+
+    pub fn track_mut(&mut self, id: u64) -> Option<&mut Track> {
+        self.tracks.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn clip_mut(&mut self, id: u64) -> Option<&mut Clip> {
+        self.tracks.iter_mut().flat_map(|t| &mut t.clips).find(|c| c.id == id)
+    }
+
+    /// Last moment that contains audio or video.
+    pub fn end(&self) -> f64 {
+        let video = self.video.as_ref().map_or(0.0, |v| v.start + v.len);
+        self.tracks.iter().flat_map(|t| &t.clips).map(Clip::end).fold(video, f64::max)
+    }
+
+    pub fn slots(&self) -> impl Iterator<Item = &PluginSlot> {
+        self.tracks.iter().flat_map(|t| &t.plugins).chain(&self.master_plugins)
+    }
+
+    pub fn slots_mut(&mut self) -> impl Iterator<Item = &mut PluginSlot> {
+        self.tracks.iter_mut().flat_map(|t| &mut t.plugins).chain(&mut self.master_plugins)
+    }
+
+    /// Clears `[from, to)` on a track, the way recording onto tape would. The
+    /// audio files are untouched, so undo brings the old take back.
+    pub fn erase_range(&mut self, track_id: u64, from: f64, to: f64) {
+        let mut next = self.next_id;
+        if let Some(track) = self.track_mut(track_id) {
+            let mut kept = vec![];
+            for mut clip in std::mem::take(&mut track.clips) {
+                if clip.end() <= from || clip.start >= to {
+                    kept.push(clip);
+                    continue;
+                }
+                next += 1;
+                let tail = if clip.end() > to {
+                    // `to` is inside the clip or before it is reached, never past it.
+                    clip.split(to, next)
+                } else {
+                    None
+                };
+                if clip.start < from {
+                    clip.split(from, 0);
+                    kept.push(clip);
+                }
+                kept.extend(tail);
+            }
+            track.clips = kept;
+        }
+        self.next_id = next;
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let mut copy = self.clone();
+        let dir = path.parent().unwrap_or(Path::new(""));
+        copy.map_paths(|p| p.strip_prefix(dir).map(Path::to_path_buf).unwrap_or(p.to_path_buf()));
+        // Write beside the target first so a crash cannot destroy the old file.
+        let tmp = path.with_extension("taperoom.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&copy)?)
+            .with_context(|| trf("Cannot write {}", &[&tmp.display()]))?;
+        std::fs::rename(&tmp, path).with_context(|| trf("Cannot write {}", &[&path.display()]))
+    }
+
+    pub fn load(path: &Path) -> Result<Project> {
+        let data = std::fs::read(path).with_context(|| trf("Cannot read {}", &[&path.display()]))?;
+        let mut p: Project = serde_json::from_slice(&data).context(tr("This is not a valid TapeRoom project"))?;
+        anyhow::ensure!(p.version <= 1, "{}", tr("This project was made with a newer version of TapeRoom"));
+        let dir = path.parent().unwrap_or(Path::new(""));
+        p.map_paths(|p| dir.join(p));
+        Ok(p)
+    }
+
+    /// Applies to media only; plugin paths belong to the machine.
+    fn map_paths(&mut self, f: impl Fn(&Path) -> PathBuf) {
+        for clip in self.tracks.iter_mut().flat_map(|t| &mut t.clips) {
+            clip.source = f(&clip.source);
+        }
+        if let Some(v) = &mut self.video {
+            v.path = f(&v.path);
+        }
+    }
+}
+
+pub fn db_to_gain(db: f32) -> f32 {
+    if db <= MIN_DB { 0.0 } else { 10f32.powf(db / 20.0) }
+}
+
+pub fn gain_to_db(g: f32) -> f32 {
+    if g <= 0.001 { MIN_DB } else { 20.0 * g.log10() }
+}
+
+/// Faders at or below this are silent.
+pub const MIN_DB: f32 = -60.0;
+
+pub fn to_hex(data: &[u8]) -> String {
+    use std::fmt::Write;
+    data.iter().fold(String::with_capacity(data.len() * 2), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+pub fn from_hex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || !s.is_ascii() {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clip(start: f64, len: f64) -> Clip {
+        Clip {
+            id: 1,
+            name: "c".into(),
+            source: "a.wav".into(),
+            start,
+            offset: 0.5,
+            len,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            gain_db: 0.0,
+        }
+    }
+
+    #[test]
+    fn split_keeps_audio_in_place() {
+        let mut a = clip(10.0, 4.0);
+        let b = a.split(11.0, 2).unwrap();
+        assert_eq!((a.start, a.offset, a.len), (10.0, 0.5, 1.0));
+        assert_eq!((b.start, b.offset, b.len), (11.0, 1.5, 3.0));
+        assert!(a.split(20.0, 3).is_none());
+    }
+
+    #[test]
+    fn erase_middle_start_end_and_all() {
+        let mut p = Project::default();
+        let id = p.tracks[0].id;
+        p.tracks[0].clips = vec![clip(0.0, 10.0)];
+        p.erase_range(id, 4.0, 6.0);
+        let spans = |p: &Project| p.tracks[0].clips.iter().map(|c| (c.start, c.end(), c.offset)).collect::<Vec<_>>();
+        assert_eq!(spans(&p), [(0.0, 4.0, 0.5), (6.0, 10.0, 6.5)]);
+        p.erase_range(id, 3.0, 7.0);
+        assert_eq!(spans(&p), [(0.0, 3.0, 0.5), (7.0, 10.0, 7.5)]);
+        p.erase_range(id, 0.0, 20.0);
+        assert!(p.tracks[0].clips.is_empty());
+    }
+
+    #[test]
+    fn project_round_trip_with_relative_media() {
+        let dir = std::env::temp_dir().join(format!("taperoom-model-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut p = Project::default();
+        let mut c = clip(1.0, 2.0);
+        c.source = dir.join("Audio/giọng hát.wav");
+        p.tracks[0].clips.push(c);
+        let file = dir.join("x.taperoom");
+        p.save(&file).unwrap();
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("taperoom-model"));
+        assert_eq!(Project::load(&file).unwrap(), p);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn hex_round_trip() {
+        assert_eq!(from_hex(&to_hex(&[0, 255, 16])).unwrap(), [0, 255, 16]);
+        assert!(from_hex("abc").is_none());
+    }
+}
