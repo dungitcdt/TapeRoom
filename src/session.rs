@@ -598,7 +598,7 @@ impl Session {
         }
     }
 
-    pub fn add_plugin(&mut self, chain: Chain, info: &PluginInfo) {
+    pub fn add_plugin(&mut self, chain: Chain, info: &PluginInfo) -> u64 {
         let uid = self.project.new_id();
         let slot = PluginSlot {
             uid,
@@ -615,6 +615,23 @@ impl Session {
         }
         self.load_plugins();
         self.open_editor(uid);
+        uid
+    }
+
+    /// Moves an effect in front of the one at `at`, in its own chain or another.
+    pub fn move_effect(&mut self, uid: u64, to: Chain, at: usize) {
+        let Some(len) = self.chain_mut(to).map(|c| c.len()) else { return };
+        let mut at = at.min(len);
+        let chains: Vec<Chain> = std::iter::once(Chain::Master).chain(self.project.tracks.iter().map(|t| Chain::Track(t.id))).collect();
+        for from in chains {
+            let Some(chain) = self.chain_mut(from) else { continue };
+            if let Some(i) = chain.iter().position(|s| s.uid == uid) {
+                let slot = chain.remove(i);
+                at -= (from == to && i < at) as usize;
+                self.chain_mut(to).unwrap().insert(at, slot);
+                return;
+            }
+        }
     }
 
     /// Copies a track with the present settings of its plugins.
@@ -836,6 +853,26 @@ impl Session {
     }
 
     /// Builds the export graph while no device is open.
+    /// Peak of the mix with the same sound on every track.
+    #[cfg(test)]
+    pub fn mix_peak(&mut self, sound: Vec<f32>) -> f32 {
+        let len = sound.len() as f64 / 48000.0;
+        self.sources.insert("sound".into(), Source::Ready(crate::engine::tests::source(vec![sound])));
+        for i in 0..self.project.tracks.len() {
+            if self.project.tracks[i].kind == Kind::Audio {
+                let id = self.project.new_id();
+                let (name, source) = ("sound".into(), "sound".into());
+                let clip = Clip { id, name, source, start: 0.0, offset: 0.0, len, fade_in: 0.0, fade_out: 0.0, gain_db: 0.0, muted: false };
+                self.project.tracks[i].clips = vec![clip];
+            }
+        }
+        let path = std::env::temp_dir().join(format!("taperoom-mix-{}.wav", std::process::id()));
+        let graph = self.build_graph_at(48000);
+        let peak = render(graph, 48000, (len * 48000.0) as i64, &path, Depth::Float32, &AtomicU64::new(0), &AtomicBool::new(false)).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        peak
+    }
+
     fn build_graph_at(&mut self, rate: u32) -> Graph {
         let mut g = self.build_graph(true);
         let factor = rate as f64 / self.rate() as f64;

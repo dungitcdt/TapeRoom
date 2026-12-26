@@ -666,7 +666,10 @@ impl App {
     /// The effects of a track in a framed box: a switch and the name of each.
     fn effect_chips(&mut self, ui: &mut Ui, theme: &Theme, id: u64, area: Rect, seen: Rect) {
         let slots = self.session.chain_mut(Chain::Track(id)).cloned().unwrap_or_default();
-        if slots.is_empty() || area.height() < 15.0 {
+        // The whole row takes effects, not only the header.
+        let row = seen.with_max_x(self.view.bars[0].right().max(seen.right()));
+        let drop = super::mixer::dragged_effect_at(ui.ctx(), row);
+        if slots.is_empty() && drop.is_none() || area.height() < 15.0 {
             return;
         }
         let mut ui = child(ui, ("effects", id), area, seen);
@@ -699,10 +702,13 @@ impl App {
         p.rect_filled(frame, theme.corner(), mix(*theme.background, *theme.header, 0.35));
         p.rect_stroke(frame, theme.corner(), super::theme::hair(theme.text_dim.gamma_multiply(0.4)), StrokeKind::Inside);
 
+        let moving = super::mixer::moving(ui.ctx());
         let (mut open, mut toggle) = (None, None);
         for (slot, rect) in slots.iter().zip(&places) {
             let failed = self.session.plugins.get(&slot.uid).is_some_and(|p| p.live.is_err());
-            let r = ui.interact(*rect, ui.scope_id().with(("chip", slot.uid)), Sense::click());
+            let r = ui.interact(*rect, ui.scope_id().with(("chip", slot.uid)), Sense::click_and_drag());
+            super::mixer::drag_effect(&r, theme, slot);
+            let fade = if moving == Some(slot.uid) { 0.4 } else { 1.0 };
             r.widget_info(|| WidgetInfo::labeled(Role::Button, true, &slot.name));
             let power = rect.with_max_x(rect.left() + 17.0);
             let pr = ui.interact(power, ui.scope_id().with(("chip power", slot.uid)), Sense::click());
@@ -717,7 +723,7 @@ impl App {
             p.text(power.center(), Align2::CENTER_CENTER, icon::POWER, theme::icons(8.5), dot);
             let text = rect.with_min_x(power.right()).with_max_x(rect.right() - 2.0);
             let ink = if failed { *theme.record } else if lit { *theme.text } else { *theme.text_dim };
-            p.with_clip_rect(text.intersect(seen)).text(text.left_center(), Align2::LEFT_CENTER, &slot.name, FontId::proportional(10.0), ink);
+            p.with_clip_rect(text.intersect(seen)).text(text.left_center(), Align2::LEFT_CENTER, &slot.name, FontId::proportional(10.0), ink.gamma_multiply(fade));
             if pr.clicked() {
                 toggle = Some(slot.uid);
             } else if r.clicked() {
@@ -736,6 +742,21 @@ impl App {
                 self.view.track = Some(id);
                 self.show_inspector = true;
             }
+        }
+        if let Some(at) = drop {
+            // In front of the first effect the pointer has not passed, in reading order.
+            let before = |r: &Rect| at.y < r.top() - GAP / 2.0 || at.y <= r.bottom() + GAP / 2.0 && at.x < r.center().x;
+            let past = places.last().is_none_or(|r| at.x > r.right() + GAP || !frame.contains(at));
+            let after = if past { slots.len() } else { places.len() };
+            let place = places.iter().position(before).filter(|_| frame.contains(at)).unwrap_or(after);
+            let (x, line) = match (places.get(place), places.last()) {
+                (Some(r), _) => (r.left() - GAP / 2.0, *r),
+                (None, Some(r)) if place > places.len() => (inner.right(), *r),
+                (None, Some(r)) => (r.right() + GAP / 2.0, *r),
+                _ => (inner.left(), inner.with_max_y(inner.top() + height)),
+            };
+            super::mixer::insert_mark(&p, theme, [pos2(x, line.top()), pos2(x, line.bottom())]);
+            self.drop_spot = Some((Chain::Track(id), place));
         }
         if let Some(uid) = toggle
             && let Some(slot) = self.session.chain_mut(Chain::Track(id)).and_then(|c| c.iter_mut().find(|s| s.uid == uid))

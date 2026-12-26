@@ -214,8 +214,7 @@ impl App {
 
     fn plugin_browser(&mut self, ui: &mut Ui, chain: Chain) {
         ui.horizontal(|ui| {
-            let field = TextEdit::singleline(&mut self.search).hint_text(tr("Search by name, maker or type")).desired_width(280.0);
-            let r = ui.add(field);
+            let r = super::widgets::search_field(ui, &self.theme, &mut self.search, tr("Search by name, maker or type"), 280.0);
             if std::mem::take(&mut self.focus_search) {
                 r.request_focus();
             }
@@ -261,7 +260,7 @@ impl App {
         }
         if let Some(p) = chosen {
             self.dialog = None;
-            self.session.add_plugin(chain, &p);
+            self.add_effect(chain, &super::mixer::Pick::Vst(p.clone()), None);
         }
     }
 

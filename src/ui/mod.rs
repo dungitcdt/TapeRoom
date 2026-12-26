@@ -60,6 +60,8 @@ pub struct App {
     /// Copied clips with the index of their track.
     clipboard: Vec<(usize, Clip)>,
     find_effect: String,
+    /// Place in a chain where the dragged effect would go, until it is dropped.
+    drop_spot: Option<(Chain, usize)>,
     frame: Option<(TextureHandle, f64)>,
     asked_frame: Option<f64>,
     content_height: f32,
@@ -112,6 +114,7 @@ impl App {
             open_fx: vec![],
             clipboard: vec![],
             find_effect: String::new(),
+            drop_spot: None,
             show_video: true,
             frame: None,
             asked_frame: None,
@@ -338,6 +341,9 @@ impl App {
     fn menus(&mut self, ui: &mut Ui) -> f32 {
         let item = |ui: &mut Ui, enabled: bool, text: &str, keys: &str| ui.add_enabled(enabled, Button::new(text).shortcut_text(keys)).clicked();
         MenuBar::new().ui(ui, |ui| {
+            // Room between the text and the edge of its highlight.
+            ui.spacing_mut().button_padding.x = 8.0;
+            ui.spacing_mut().item_spacing.x = 1.0;
             ui.menu_button(tr("File"), |ui| {
                 if item(ui, true, tr("New project"), "Ctrl+N") {
                     self.request(Pending::New);
@@ -1007,7 +1013,7 @@ mod tests {
         let mut s = with_two_tracks();
         let id = s.app.session.project.tracks[0].id;
         for kind in crate::fx::ALL {
-            s.app.add_effect(Chain::Track(id), &mixer::Pick::Builtin(kind));
+            s.app.add_effect(Chain::Track(id), &mixer::Pick::Builtin(kind), None);
             s.frame(vec![]);
         }
         (0..3).for_each(|_| s.frame(vec![]));
@@ -1165,6 +1171,57 @@ mod tests {
     }
 
     #[test]
+    fn effects_are_dragged_to_a_marked_place() {
+        use crate::fx::Kind::*;
+        let mut s = with_two_tracks();
+        let ids: Vec<u64> = s.app.session.project.tracks.iter().map(|t| t.id).collect();
+        for kind in [Eq, Compressor, Gate] {
+            s.app.session.add_builtin(Chain::Track(ids[0]), kind);
+        }
+        s.app.show_browser = false;
+        (0..3).for_each(|_| s.frame(vec![]));
+        let order = |s: &Screen, i: usize| s.app.session.project.tracks[i].plugins.iter().map(|p| p.name.chars().next().unwrap()).collect::<String>();
+        // Where the name is shown: 0 inspector, 1 track, 2 mixer.
+        let place = |s: &Screen, name: &str, list: usize| {
+            let mut all: Vec<Rect> = s.texts.iter().filter(|(t, _)| t == name).map(|(_, r)| *r).collect();
+            all.sort_by(|a, b| (a.top() > 450.0, a.left() as i32).partial_cmp(&(b.top() > 450.0, b.left() as i32)).unwrap());
+            // The track has no room for the last of three.
+            assert!(all.len() == 3 || list != 1, "{name} {all:?}");
+            all[list.min(all.len() - 1)]
+        };
+        let drag = |s: &mut Screen, from: Pos2, to: Pos2| {
+            s.frame(vec![Event::PointerMoved(from)]);
+            s.button(from, true);
+            s.frame(vec![Event::PointerMoved(from + vec2(0.0, 9.0))]);
+            s.frame(vec![Event::PointerMoved(to)]);
+            s.frame(vec![]);
+            s.button(to, false);
+            (0..3).for_each(|_| s.frame(vec![]));
+        };
+        assert_eq!(order(&s, 0), "ECG");
+        for list in [0, 2] {
+            // Up in front of the first, then back behind the last.
+            let (from, to) = (place(&s, "Gate", list), place(&s, "Equalizer", list));
+            drag(&mut s, from.center(), to.center_top() - vec2(0.0, 3.0));
+            assert_eq!(order(&s, 0), "GEC", "{list}");
+            let (from, to) = (place(&s, "Gate", list), place(&s, "Compressor", list));
+            drag(&mut s, from.center(), to.center_bottom() + vec2(0.0, 3.0));
+            assert_eq!(order(&s, 0), "ECG", "{list}");
+        }
+        // Sideways on the track.
+        let (from, to) = (place(&s, "Equalizer", 1), place(&s, "Compressor", 1));
+        drag(&mut s, from.center(), to.right_center() + vec2(-2.0, 0.0));
+        assert_eq!(order(&s, 0), "CEG");
+        assert!(s.app.session.can_undo() && s.app.open_fx.is_empty());
+        // Onto the other track, which has none yet.
+        let from = place(&s, "Equalizer", 1);
+        let name = s.texts.iter().filter(|(t, _)| t == "Track 2").min_by(|a, b| a.1.top().total_cmp(&b.1.top())).unwrap().1;
+        let to = pos2(s.app.view.bars[0].center().x, name.center().y);
+        drag(&mut s, from.center(), to);
+        assert_eq!((order(&s, 0), order(&s, 1)), ("CG".into(), "E".into()));
+    }
+
+    #[test]
     fn auto_gain_lifts_a_quiet_track() {
         let mut s = with_two_tracks();
         let path = std::env::temp_dir().join(format!("taperoom-quiet-{}.wav", std::process::id()));
@@ -1291,6 +1348,83 @@ mod tests {
         let expected = s.app.view.left + 1.0 + (bars.right() + 40.0 - clip.x) as f64 / s.app.view.zoom;
         assert!(s.app.view.left > 1.0 && (start - expected).abs() < 0.3, "{start} {expected}");
         s.button(clip, false);
+    }
+
+    #[test]
+    fn strip_names_stay_above_the_scroll_bar() {
+        let mut s = Screen::new();
+        s.app.begin(crate::templates::Template::StudioBand.project());
+        (0..5).for_each(|_| s.frame(vec![]));
+        let lowest = |s: &Screen, name: &str| s.texts.iter().filter(|(t, _)| t == name).map(|(_, r)| r.center().y).fold(0.0, f32::max);
+        let (kick, master) = (lowest(&s, "Kick"), lowest(&s, "Master"));
+        let last = s.app.session.project.tracks[1].id;
+        assert!((kick - master).abs() < 0.6, "{kick} {master}");
+        // Few tracks need no bar, and the names go down again.
+        s.app.session.project.tracks.retain(|t| t.id == last);
+        (0..5).for_each(|_| s.frame(vec![]));
+        assert!(lowest(&s, "Snare") > kick + 3.0);
+        s.app.begin(Project::default());
+    }
+
+    #[test]
+    fn live_template_lifts_a_quiet_microphone() {
+        let mut s = Screen::new();
+        let mut peak = |loud: f32| {
+            let mut p = crate::templates::Template::Live.project();
+            p.tracks[0].mute = true;
+            assert_eq!(p.tracks[1].plugins.len(), 3);
+            s.app.begin(p);
+            s.frame(vec![]);
+            s.app.session.mix_peak((0..96_000).map(|i| ((i % 240) as f32 / 120.0 - 1.0) * loud * (i as f32 / 2400.0).min(1.0)).collect())
+        };
+        let (quiet, normal, loud) = (peak(0.05), peak(0.3), peak(0.9));
+        println!("live peaks {quiet} {normal} {loud}");
+        assert!(quiet > 0.25 && normal > quiet && loud < 0.9, "{quiet} {normal} {loud}");
+        s.app.begin(Project::default());
+    }
+
+    #[test]
+    fn a_search_can_be_cleared() {
+        let mut s = with_two_tracks();
+        s.click("Search");
+        s.frame(vec![Event::Text("reverb".into())]);
+        (0..2).for_each(|_| s.frame(vec![]));
+        let listed = |s: &Screen, name: &str| s.texts.iter().any(|(t, r)| t == name && r.left() > 900.0);
+        assert!(listed(&s, "Reverb") && !listed(&s, "Gate"));
+        s.click(icon::CLOSE);
+        (0..2).for_each(|_| s.frame(vec![]));
+        assert_eq!(s.app.find_effect, "");
+        assert!(listed(&s, "Gate"));
+        // The field still has the keyboard.
+        s.frame(vec![Event::Text("gate".into())]);
+        assert_eq!(s.app.find_effect, "gate");
+    }
+
+    #[test]
+    fn studio_templates_mix_without_clipping() {
+        // Two seconds of a buzzing tone in bursts, about as loud as a good take.
+        let voice: Vec<f32> = (0..96_000)
+            .map(|i| if i / 12_000 % 2 == 0 { ((i % 240) as f32 / 120.0 - 1.0) * 0.35 } else { 0.0 })
+            .collect();
+        let mut s = Screen::new();
+        for t in crate::templates::STUDIO {
+            s.app.begin(t.project());
+            s.frame(vec![]);
+            let peak = s.app.session.mix_peak(voice.clone());
+            println!("{t:?} peak {peak}");
+            // The limiter holds the sum at -1 dB.
+            assert!(peak > 0.3 && peak < 0.9, "{t:?} {peak}");
+            // One singer alone does not reach it.
+            let mut alone = t.project();
+            alone.master_plugins.pop();
+            alone.tracks.iter_mut().for_each(|x| x.mute = x.kind == crate::model::Kind::Audio && x.name != "Lead vocal");
+            s.app.begin(alone);
+            s.frame(vec![]);
+            let peak = s.app.session.mix_peak(voice.clone());
+            println!("{t:?} lead peak {peak}");
+            assert!(peak > 0.3 && peak < 0.95, "{t:?} {peak}");
+        }
+        s.app.begin(Project::default());
     }
 
     #[test]

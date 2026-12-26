@@ -17,11 +17,42 @@ const STRIP: f32 = 96.0;
 /// Meter key of the master strip. Track ids start above it.
 pub const MASTER: u64 = 0;
 
-/// An effect on its way from the browser to a track.
+/// An effect being dragged to a place in a chain.
 #[derive(Clone)]
 pub enum Pick {
     Builtin(fx::Kind),
     Vst(PluginInfo),
+    /// One that is in the project already.
+    Move(u64),
+}
+
+/// Id of the effect that is being moved.
+pub fn moving(ctx: &Context) -> Option<u64> {
+    DragAndDrop::payload::<Pick>(ctx).and_then(|p| if let Pick::Move(uid) = *p { Some(uid) } else { None })
+}
+
+/// Where the pointer is, if it holds an effect over `zone`.
+pub fn dragged_effect_at(ctx: &Context, zone: Rect) -> Option<Pos2> {
+    let held = DragAndDrop::has_payload_of_type::<Pick>(ctx);
+    ctx.input(|i| i.pointer.interact_pos()).filter(|at| held && zone.contains(*at))
+}
+
+/// Lets an effect in a list be dragged to another place.
+pub fn drag_effect(r: &Response, theme: &Theme, slot: &crate::model::PluginSlot) {
+    if r.drag_started() {
+        r.dnd_set_drag_payload(Pick::Move(slot.uid));
+    }
+    if r.dragged() && moving(&r.ctx) == Some(slot.uid) {
+        super::side::drag_tag(r, theme, &slot.name);
+    }
+}
+
+/// The line that shows where a dragged effect will go.
+pub fn insert_mark(p: &Painter, theme: &Theme, ends: [Pos2; 2]) {
+    p.line_segment(ends, Stroke::new(super::theme::px(3.0), *theme.accent));
+    for end in ends {
+        p.circle_filled(end, 2.5, *theme.accent);
+    }
 }
 
 impl App {
@@ -31,21 +62,25 @@ impl App {
         // cannot push the panel taller on every frame.
         let area = ui.available_rect_before_wrap();
         ui.allocate_rect(area, Sense::hover());
+        // The scroll bar takes room from every strip, the master too, so faders line up.
+        let bar_id = ui.scope_id().with("scroll bar height");
+        let bar: f32 = ui.data(|d| d.get_temp(bar_id)).unwrap_or(0.0);
+        let height = area.height() - bar;
         let master = area.with_min_x(area.right() - STRIP - 14.0);
         let mut m = child(ui, "master", master, master);
-        self.strip(&mut m, &theme, Chain::Master, master);
+        self.strip(&mut m, &theme, Chain::Master, master.with_max_y(master.top() + height));
         let rest = area.with_max_x(master.left() - 4.0);
         let mut ui = child(ui, "strips", rest, rest);
         let list = |kind: Kind, app: &App| app.session.project.tracks.iter().filter(|t| t.kind == kind).map(|t| t.id).collect::<Vec<_>>();
         let (tracks, buses) = (list(Kind::Audio, self), list(Kind::Bus, self));
-        ScrollArea::horizontal().auto_shrink([false, false]).show(&mut ui, |ui| {
+        let out = ScrollArea::horizontal().auto_shrink([false, false]).show(&mut ui, |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             ui.horizontal_top(|ui| {
                 for id in tracks.iter().chain(&buses) {
                     if buses.first() == Some(id) {
                         ui.add_space(8.0);
                     }
-                    let (rect, _) = ui.allocate_exact_size(vec2(STRIP, rest.height()), Sense::hover());
+                    let (rect, _) = ui.allocate_exact_size(vec2(STRIP, height), Sense::hover());
                     if ui.is_rect_visible(rect) {
                         self.strip(ui, &theme, Chain::Track(*id), rect);
                     }
@@ -60,6 +95,11 @@ impl App {
                 });
             });
         });
+        let taken = rest.height() - out.inner_rect.height();
+        if taken != bar {
+            ui.data_mut(|d| d.insert_temp(bar_id, taken));
+            ui.ctx().request_repaint();
+        }
     }
 
     fn strip(&mut self, ui: &mut Ui, theme: &Theme, chain: Chain, rect: Rect) {
@@ -100,7 +140,7 @@ impl App {
             ui.allocate_rect(area, Sense::hover());
             let mut r = child(ui, "racks", area, area);
             ScrollArea::vertical().auto_shrink([false, false]).show(&mut r, |ui| {
-                self.rack(ui, theme, chain, false);
+                self.rack(ui, theme, chain, false, clip);
                 if let (Chain::Track(id), Kind::Audio) = (chain, kind) {
                     self.sends(ui, theme, id, false);
                 }
@@ -201,7 +241,8 @@ impl App {
     // ---- Effects ----
 
     /// The insert effects of a track or the master.
-    pub fn rack(&mut self, ui: &mut Ui, theme: &Theme, chain: Chain, folds: bool) {
+    /// The effects of a chain. Anything dropped in `zone` goes into it.
+    pub fn rack(&mut self, ui: &mut Ui, theme: &Theme, chain: Chain, folds: bool, zone: Rect) {
         ui.spacing_mut().item_spacing.y = 2.0;
         let width = ui.available_width();
         let count = self.session.chain_mut(chain).map_or(0, |c| c.len());
@@ -223,10 +264,15 @@ impl App {
         }
         let slots = self.session.chain_mut(chain).cloned().unwrap_or_default();
         let (mut open, mut remove, mut toggle, mut resize, mut swap) = (None, None, None, None, None);
+        let top = ui.cursor().top();
+        let moving = moving(ui.ctx());
+        let mut rows = vec![];
         for (i, slot) in slots.iter().enumerate() {
             let error = self.session.plugins.get(&slot.uid).and_then(|p| p.live.as_ref().err());
             let (rect, _) = ui.allocate_exact_size(vec2(width, 17.0), Sense::hover());
-            let r = ui.interact(rect, ui.scope_id().with(("slot", slot.uid)), Sense::click());
+            let r = ui.interact(rect, ui.scope_id().with(("slot", slot.uid)), Sense::click_and_drag());
+            rows.push(rect);
+            drag_effect(&r, theme, slot);
             r.widget_info(|| WidgetInfo::labeled(Role::Button, true, &slot.name));
             let power = rect.with_max_x(rect.left() + 16.0);
             let pr = ui.interact(power, ui.scope_id().with(("power", slot.uid)), Sense::click());
@@ -235,11 +281,12 @@ impl App {
             let lit = !slot.bypass && error.is_none();
             let fill = if r.hovered() { *theme.control_hover } else { *theme.control };
             p.rect_filled(rect, 2, if lit { mix(fill, *theme.accent, 0.16) } else { fill });
+            let fade = if moving == Some(slot.uid) { 0.4 } else { 1.0 };
             let dot = if error.is_some() { *theme.record } else if lit { *theme.accent } else { *theme.text_dim };
             p.text(power.center(), Align2::CENTER_CENTER, icon::POWER, super::theme::icons(8.5), dot);
             let ink = if error.is_some() { *theme.record } else if lit { *theme.text } else { *theme.text_dim };
             let text = rect.with_min_x(power.right() + 1.0).with_max_x(rect.right() - 3.0);
-            p.with_clip_rect(text.intersect(ui.clip_rect())).text(text.left_center(), Align2::LEFT_CENTER, &slot.name, FontId::proportional(10.5), ink);
+            p.with_clip_rect(text.intersect(ui.clip_rect())).text(text.left_center(), Align2::LEFT_CENTER, &slot.name, FontId::proportional(10.5), ink.gamma_multiply(fade));
             if pr.clicked() {
                 toggle = Some(i);
             }
@@ -249,7 +296,7 @@ impl App {
             }
             let r = r.on_hover_text(match error {
                 Some(e) => e.clone(),
-                None => format!("{}\n{}", slot.name, tr("Click to open. Right-click for more.")),
+                None => format!("{}\n{}", slot.name, tr("Click to open, drag to move. Right-click for more.")),
             });
             r.context_menu(|ui| {
                 if ui.button(if slot.bypass { tr("Turn on") } else { tr("Bypass") }).clicked() {
@@ -272,6 +319,18 @@ impl App {
                     remove = Some(i);
                 }
             });
+        }
+        if let Some(at) = dragged_effect_at(ui.ctx(), zone) {
+            let clip = ui.clip_rect();
+            let place = if at.y > clip.bottom() { rows.len() } else { rows.iter().filter(|r| r.center().y < at.y).count() };
+            let y = rows.get(place).map(|r| r.top()).or(rows.last().map(|r| r.bottom() + 2.0)).unwrap_or(top) - 1.0;
+            let y = y.clamp(clip.top() + 1.0, (clip.bottom() - 1.0).max(clip.top() + 1.0));
+            let left = ui.max_rect().left();
+            insert_mark(ui.painter(), theme, [pos2(left, y), pos2(left + width, y)]);
+            self.drop_spot = Some((chain, place));
+            if rows.is_empty() {
+                ui.add_space(3.0);
+            }
         }
         if let Some(uid) = open {
             self.open_effect(uid);
@@ -296,7 +355,7 @@ impl App {
     pub fn effect_menu(&mut self, ui: &mut Ui, chain: Chain) {
         for kind in fx::ALL {
             if ui.button(kind.name()).clicked() {
-                self.add_effect(chain, &Pick::Builtin(kind));
+                self.add_effect(chain, &Pick::Builtin(kind), None);
                 ui.close();
             }
         }
@@ -307,13 +366,18 @@ impl App {
         }
     }
 
-    pub fn add_effect(&mut self, chain: Chain, pick: &Pick) {
-        match pick {
-            Pick::Builtin(kind) => {
-                let uid = self.session.add_builtin(chain, *kind);
-                self.open_effect(uid);
-            }
+    /// Puts an effect at a place in a chain, or at its end.
+    pub fn add_effect(&mut self, chain: Chain, pick: &Pick, at: Option<usize>) {
+        let uid = match pick {
+            Pick::Builtin(kind) => self.session.add_builtin(chain, *kind),
             Pick::Vst(info) => self.session.add_plugin(chain, info),
+            Pick::Move(uid) => *uid,
+        };
+        if let Some(at) = at {
+            self.session.move_effect(uid, chain, at);
+        }
+        if matches!(pick, Pick::Builtin(_)) {
+            self.open_effect(uid);
         }
     }
 
@@ -332,8 +396,9 @@ impl App {
         self.drop_effect_on(ui, theme, Chain::Track(track), rect);
     }
 
-    /// Accepts an effect dragged here from the browser.
+    /// Accepts an effect dragged here, at the place marked by the list of effects.
     fn drop_effect_on(&mut self, ui: &mut Ui, theme: &Theme, chain: Chain, rect: Rect) {
+        let spot = self.drop_spot.take().filter(|(c, _)| *c == chain).map(|(_, at)| at);
         if !DragAndDrop::has_payload_of_type::<Pick>(ui.ctx()) || !ui.rect_contains_pointer(rect) {
             return;
         }
@@ -341,7 +406,7 @@ impl App {
         if ui.input(|i| i.pointer.any_released())
             && let Some(pick) = DragAndDrop::take_payload::<Pick>(ui.ctx())
         {
-            self.add_effect(chain, &pick);
+            self.add_effect(chain, &pick, Some(spot.unwrap_or(usize::MAX)));
         }
     }
 

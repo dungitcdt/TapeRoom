@@ -44,7 +44,9 @@ impl App {
             self.track_controls(ui, theme, id);
         }
         ui.add_space(4.0);
-        self.rack(ui, theme, Chain::Track(id), true);
+        let zone = ui.clip_rect();
+        self.rack(ui, theme, Chain::Track(id), true, zone);
+        self.drop_effect(ui, theme, id, zone);
         if kind == Kind::Audio {
             self.sends(ui, theme, id, true);
         }
@@ -175,8 +177,8 @@ impl App {
         let theme = self.theme.clone();
         heading(ui, &theme, tr("Effects"));
         ui.horizontal(|ui| {
-            let field = TextEdit::singleline(&mut self.find_effect).hint_text(tr("Search")).desired_width(ui.available_width() - 30.0);
-            ui.add(field);
+            let width = ui.available_width() - 30.0;
+            search_field(ui, &theme, &mut self.find_effect, tr("Search"), width);
             if self.session.scanning {
                 ui.spinner().on_hover_text(tr("Scanning..."));
             } else if tool_button(ui, &theme, Glyph::Font(icon::REFRESH), None, vec2(22.0, 20.0), tr("Scan again")).clicked() {
@@ -220,7 +222,7 @@ impl App {
         });
         if let Some(pick) = chosen {
             let chain = self.view.track.map_or(Chain::Master, Chain::Track);
-            self.add_effect(chain, &pick);
+            self.add_effect(chain, &pick, None);
         }
     }
 }
@@ -240,17 +242,23 @@ fn effect_row(ui: &mut Ui, theme: &Theme, name: &str, kind: &str, pick: impl Fn(
     if r.drag_started() {
         r.dnd_set_drag_payload(pick());
     }
-    if r.dragged() && let Some(at) = ui.input(|i| i.pointer.hover_pos()) {
-        ui.set_cursor_icon(CursorIcon::Grabbing);
-        let p = ui.ctx().layer_painter(LayerId::new(Order::Tooltip, r.id));
-        let g = p.layout_no_wrap(name.into(), FontId::proportional(11.5), *theme.text);
-        let tag = Rect::from_min_size(at + vec2(12.0, 6.0), g.size() + vec2(12.0, 6.0));
-        p.rect_filled(tag, 3, *theme.control_hover);
-        p.galley(tag.min + vec2(6.0, 3.0), g, Color32::WHITE);
+    if r.dragged() {
+        drag_tag(&r, theme, name);
     }
     let open = r.double_clicked() || r.has_focus() && ui.input(|i| i.key_pressed(Key::Enter));
     r.on_hover_text(tr("Drag onto a track, or double-click to add to the selected one"));
     open
+}
+
+/// The name of what is being dragged, next to the pointer.
+pub fn drag_tag(r: &Response, theme: &Theme, name: &str) {
+    let Some(at) = r.ctx.input(|i| i.pointer.hover_pos()) else { return };
+    r.ctx.set_cursor_icon(CursorIcon::Grabbing);
+    let p = r.ctx.layer_painter(LayerId::new(Order::Tooltip, r.id));
+    let g = p.layout_no_wrap(name.into(), FontId::proportional(11.5), *theme.text);
+    let tag = Rect::from_min_size(at + vec2(12.0, 6.0), g.size() + vec2(12.0, 6.0));
+    p.rect_filled(tag, 3, *theme.control_hover);
+    p.galley(tag.min + vec2(6.0, 3.0), g, Color32::WHITE);
 }
 
 fn heading(ui: &mut Ui, theme: &Theme, text: &str) {

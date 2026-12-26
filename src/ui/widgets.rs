@@ -3,7 +3,7 @@
 
 use super::theme::{Theme, digits, icons, strong};
 use crate::engine::StripState;
-use crate::i18n::trf;
+use crate::i18n::{tr, trf};
 use crate::model::{MIN_DB, gain_to_db};
 use eframe::egui::*;
 use std::collections::HashMap;
@@ -22,6 +22,7 @@ pub mod icon {
     pub const PALETTE: &str = "\u{E790}";
     pub const GLOBE: &str = "\u{E774}";
     pub const KEYBOARD: &str = "\u{E765}";
+    pub const SETTINGS: &str = "\u{E713}";
     pub const MICROPHONE: &str = "\u{E720}";
     pub const MUSIC: &str = "\u{E8D6}";
     pub const PEOPLE: &str = "\u{E716}";
@@ -182,6 +183,31 @@ pub fn steady_text(p: &Painter, center: Pos2, text: &str, font: FontId, ink: Col
         p.galley(pos2(x + (width - size.x) / 2.0, center.y - size.y / 2.0), g, ink);
         x += width;
     }
+}
+
+/// A field for searching, with a cross that empties it once something is typed.
+pub fn search_field(ui: &mut Ui, theme: &Theme, text: &mut String, hint: &str, width: f32) -> Response {
+    const CROSS: f32 = 18.0;
+    let margin = Margin { left: 8, right: CROSS as i8 + 2, top: 3, bottom: 3 };
+    let r = ui.add(TextEdit::singleline(text).hint_text(hint).desired_width(width).margin(margin));
+    if text.is_empty() {
+        return r;
+    }
+    let rect = Rect::from_center_size(r.rect.right_center() - vec2(CROSS / 2.0 + 1.0, 0.0), Vec2::splat(CROSS - 2.0));
+    let x = ui.interact(rect, r.id.with("clear"), Sense::click());
+    x.widget_info(|| WidgetInfo::labeled(Role::Button, true, tr("Clear search")));
+    let p = ui.painter();
+    if x.hovered() {
+        p.rect_filled(rect, 3, *theme.control_hover);
+    }
+    p.text(rect.center(), Align2::CENTER_CENTER, icon::CLOSE, super::theme::icons(8.0), if x.hovered() { *theme.text } else { *theme.text_dim });
+    focus_ring(p, &x, theme);
+    if x.on_hover_cursor(CursorIcon::Default).on_hover_text(tr("Clear search")).clicked() {
+        text.clear();
+        // Ready for the next words.
+        r.request_focus();
+    }
+    r
 }
 
 /// A scroll bar. `offset`, `shown` and `total` share any unit. True if it was moved.

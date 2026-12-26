@@ -27,6 +27,10 @@ fn glyph(t: Template) -> &'static str {
         Template::Band => icon::PEOPLE,
         Template::Podcast => icon::CHAT,
         Template::Live => icon::LIVE,
+        Template::StudioVocal => icon::MICROPHONE,
+        Template::StudioRap => icon::HEADPHONES,
+        Template::StudioAcoustic => icon::MUSIC,
+        Template::StudioBand => icon::PEOPLE,
     }
 }
 
@@ -82,7 +86,7 @@ impl App {
         p.text(pos2(mark.right() + 14.0, mark.center().y), Align2::LEFT_CENTER, "TapeRoom", strong(22.0), *theme.text);
         let mut right = child(ui, "start settings", head, full);
         right.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button(tr("Settings")).clicked() {
+            if ui.button((RichText::new(icon::SETTINGS).font(icons(11.0)), tr("Settings"))).clicked() {
                 self.open_settings();
             }
         });
@@ -94,28 +98,33 @@ impl App {
     }
 
     fn template_cards(&mut self, ui: &mut Ui, theme: &Theme, area: Rect) {
-        title(ui, theme, area, tr("New project"));
-        let area = area.with_min_y(area.top() + 30.0);
-        let size = vec2((area.width() - GAP) / 2.0, ((area.height() - 2.0 * GAP) / 3.0).min(108.0));
-        for (i, t) in templates::ALL.into_iter().enumerate() {
-            let min = area.min + vec2((i % 2) as f32 * (size.x + GAP), (i / 2) as f32 * (size.y + GAP));
-            let rect = Rect::from_min_size(min, size);
-            let r = ui.interact(rect, ui.scope_id().with(("template", i)), Sense::click());
-            r.widget_info(|| WidgetInfo::labeled(Role::Button, true, t.name()));
-            let p = ui.painter().with_clip_rect(rect);
-            let hot = r.hovered() || r.has_focus();
-            p.rect_filled(rect, 6, if hot { *theme.control_hover } else { *theme.control });
-            p.rect_stroke(rect, 6, super::theme::hair(if hot { *theme.accent } else { theme.text_dim.gamma_multiply(0.35) }), StrokeKind::Inside);
-            p.text(rect.min + vec2(24.0, 25.0), Align2::CENTER_CENTER, glyph(t), icons(17.0), *theme.accent);
-            p.text(rect.min + vec2(44.0, 25.0), Align2::LEFT_CENTER, t.name(), strong(13.0), *theme.text);
-            let about = p.layout(t.about().into(), FontId::proportional(11.5), *theme.text_dim, rect.width() - 28.0);
-            p.galley(rect.min + vec2(14.0, 46.0), about, *theme.text_dim);
-            if r.clicked() {
-                self.begin(t.project());
-                // The template needs a program to listen to.
-                if t == Template::Live && self.session.config.linked_app.is_empty() {
-                    self.open_link();
+        let mut chosen = None;
+        let mut ui = child(ui, "templates", area, area);
+        ScrollArea::vertical().auto_shrink([false, false]).show(&mut ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let mut group = |ui: &mut Ui, text: &str, list: &[Template], columns: usize, height: f32| {
+                let rows = list.len().div_ceil(columns);
+                let tall = 30.0 + rows as f32 * (height + GAP) - GAP;
+                let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), tall), Sense::hover());
+                title(ui, theme, area, text);
+                let width = (area.width() - GAP * (columns - 1) as f32) / columns as f32;
+                for (i, t) in list.iter().enumerate() {
+                    let at = vec2((i % columns) as f32 * (width + GAP), 30.0 + (i / columns) as f32 * (height + GAP));
+                    let rect = Rect::from_min_size(area.min + at, vec2(width, height));
+                    if card(ui, theme, rect, *t, height > 60.0) {
+                        chosen = Some(*t);
+                    }
                 }
+            };
+            group(ui, tr("New project"), &templates::BASIC, 3, 40.0);
+            ui.add_space(20.0);
+            group(ui, tr("Studio sessions"), &templates::STUDIO, 2, 104.0);
+        });
+        if let Some(t) = chosen {
+            self.begin(t.project());
+            // The template needs a program to listen to.
+            if t == Template::Live && self.session.config.linked_app.is_empty() {
+                self.open_link();
             }
         }
     }
@@ -124,7 +133,7 @@ impl App {
         title(ui, theme, area, tr("Recent projects"));
         let mut head = child(ui, "start open", area.with_max_y(area.top() + 22.0), area);
         head.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button(tr("Open...")).clicked() {
+            if ui.button((RichText::new(icon::FOLDER).font(icons(11.0)), tr("Open..."))).clicked() {
                 self.request(Pending::Open);
             }
         });
@@ -178,6 +187,26 @@ impl App {
             self.open_path(path);
         }
     }
+}
+
+/// One template to click. Small ones tell what is in them when pointed at.
+fn card(ui: &mut Ui, theme: &Theme, rect: Rect, t: Template, large: bool) -> bool {
+    let r = ui.interact(rect, ui.scope_id().with(("template", t.name())), Sense::click());
+    r.widget_info(|| WidgetInfo::labeled(Role::Button, true, t.name()));
+    let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let hot = r.hovered() || r.has_focus();
+    p.rect_filled(rect, 6, if hot { *theme.control_hover } else { *theme.control });
+    p.rect_stroke(rect, 6, super::theme::hair(if hot { *theme.accent } else { theme.text_dim.gamma_multiply(0.35) }), StrokeKind::Inside);
+    let middle = if large { 25.0 } else { rect.height() / 2.0 };
+    let (inset, size, text) = if large { (24.0, 17.0, 13.0) } else { (20.0, 14.0, 12.0) };
+    p.text(rect.min + vec2(inset, middle), Align2::CENTER_CENTER, glyph(t), icons(size), *theme.accent);
+    p.text(rect.min + vec2(inset * 1.85, middle), Align2::LEFT_CENTER, t.name(), strong(text), *theme.text);
+    if large {
+        let about = p.layout(t.about().into(), FontId::proportional(11.5), *theme.text_dim, rect.width() - 28.0);
+        p.galley(rect.min + vec2(14.0, 46.0), about, *theme.text_dim);
+        return r.clicked();
+    }
+    r.on_hover_text(t.about()).clicked()
 }
 
 fn title(ui: &Ui, theme: &Theme, area: Rect, text: &str) {

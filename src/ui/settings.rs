@@ -236,9 +236,9 @@ impl App {
         ui.horizontal(|ui| {
             let current = self.session.config.font.clone();
             let search = Id::unique("search font");
-            ComboBox::from_id_salt("font").selected_text(&current).width(260.0).height(280.0).show_ui(ui, |ui| {
+            ComboBox::from_id_salt("font").close_behavior(PopupCloseBehavior::CloseOnClickOutside).selected_text(&current).width(260.0).height(280.0).show_ui(ui, |ui| {
                 let mut text: String = ui.data(|d| d.get_temp(search)).unwrap_or_default();
-                ui.add(TextEdit::singleline(&mut text).hint_text(tr("Search")).desired_width(240.0));
+                search_field(ui, &self.theme, &mut text, tr("Search"), 240.0);
                 let wanted = text.to_lowercase();
                 for name in self.fonts.iter().filter(|n| n.to_lowercase().contains(&wanted)) {
                     if ui.selectable_label(*name == current, name).clicked() {
