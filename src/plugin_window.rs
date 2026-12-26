@@ -5,7 +5,8 @@ use crate::i18n::tr;
 use anyhow::Result;
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::{Arc, Once};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Once, OnceLock};
 use vst3::Steinberg::{
     IPlugFrame, IPlugView, IPlugViewContentScaleSupport, IPlugViewContentScaleSupportTrait, IPlugViewTrait, ViewRect,
     kPlatformTypeHWND, kResultOk, kResultTrue,
@@ -14,7 +15,9 @@ use vst3::{ComPtr, ComWrapper};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_SHIFT, VK_SPACE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, w};
 
@@ -123,6 +126,81 @@ impl Drop for PluginWindow {
             self.inner.view.setFrame(std::ptr::null_mut());
             let _ = DestroyWindow(self.hwnd);
         }
+    }
+}
+
+/// Presses of the space bar in plugin windows that the app has not handled yet.
+static SPACE: AtomicU32 = AtomicU32::new(0);
+static WAKE: OnceLock<Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+/// Lets the space bar start and stop playback while a plugin window has the
+/// keyboard. Call once, on the thread that owns the windows.
+pub fn watch_space(wake: Arc<dyn Fn() + Send + Sync>) {
+    if WAKE.set(wake).is_ok() {
+        unsafe {
+            if let Err(e) = SetWindowsHookExW(WH_GETMESSAGE, Some(read_message), None, GetCurrentThreadId()) {
+                eprintln!("cannot watch the keyboard: {e}");
+            }
+        }
+    }
+}
+
+/// True if the space bar was pressed in a plugin window an odd number of times.
+pub fn space_pressed() -> bool {
+    SPACE.swap(0, Relaxed) % 2 == 1
+}
+
+/// Sees every message before the plugin does.
+extern "system" fn read_message(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let m = lp.0 as *mut MSG;
+        if code == HC_ACTION as i32 && wp.0 as u32 == PM_REMOVE.0 {
+            let key = matches!((*m).message, WM_KEYDOWN | WM_KEYUP) && (*m).wParam.0 == VK_SPACE.0 as usize;
+            let held = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
+            if key && !held(VK_CONTROL) && !held(VK_SHIFT) && in_plugin((*m).hwnd) && !typing((*m).hwnd) {
+                // Holding the key repeats the message; bit 30 says it was down already.
+                if (*m).message == WM_KEYDOWN && (*m).lParam.0 >> 30 & 1 == 0 {
+                    SPACE.fetch_add(1, Relaxed);
+                    if let Some(wake) = WAKE.get() {
+                        wake();
+                    }
+                }
+                (*m).message = WM_NULL;
+            }
+        }
+        CallNextHookEx(None, code, wp, lp)
+    }
+}
+
+unsafe fn class_of(hwnd: HWND) -> String {
+    let mut name = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, &mut name) };
+    String::from_utf16_lossy(&name[..n.max(0) as usize])
+}
+
+/// Is this a plugin window, something in it, or a window it opened?
+unsafe fn in_plugin(hwnd: HWND) -> bool {
+    unsafe {
+        let mut root = GetAncestor(hwnd, GA_ROOT);
+        for _ in 0..8 {
+            if root.is_invalid() {
+                return false;
+            }
+            if class_of(root) == "TapeRoomPlugin" {
+                return true;
+            }
+            root = GetWindow(root, GW_OWNER).unwrap_or_default();
+        }
+        false
+    }
+}
+
+/// Is text being typed? Then a space is a space.
+unsafe fn typing(hwnd: HWND) -> bool {
+    unsafe {
+        let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        let caret = GetGUIThreadInfo(GetCurrentThreadId(), &mut info).is_ok() && !info.hwndCaret.is_invalid();
+        caret || class_of(hwnd).to_lowercase().contains("edit")
     }
 }
 

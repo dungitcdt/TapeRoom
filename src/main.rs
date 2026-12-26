@@ -13,6 +13,7 @@ mod media;
 mod model;
 mod plugin_window;
 mod session;
+mod templates;
 mod ui;
 mod vst3_host;
 

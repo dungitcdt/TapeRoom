@@ -1,6 +1,6 @@
 //! The arrange view: ruler, markers, video lane, track headers and clips.
 
-use super::App;
+use super::{App, Chain};
 use super::theme::{self, Theme, digits, strong};
 use super::widgets::*;
 use crate::i18n::{tr, trf};
@@ -16,6 +16,7 @@ const RULER: f32 = 47.0;
 const VIDEO: f32 = 40.0;
 const CLIP_TITLE: f32 = 14.0;
 const TRACK_HEIGHTS: std::ops::RangeInclusive<f32> = 46.0..=260.0;
+const SCROLL_BAR: f32 = 12.0;
 /// Shortest clip that editing can produce, in seconds.
 const MIN_CLIP: f64 = 0.01;
 
@@ -60,6 +61,14 @@ pub struct View {
     pub clips: Vec<u64>,
     pub track: Option<u64>,
     pub follow: bool,
+    /// Scrolled away from the playhead by hand.
+    away: bool,
+    /// The playhead, the loop or a marker is being dragged.
+    scrubbing: bool,
+    /// Track or bus whose name is being typed in the mixer, with the text so far.
+    pub rename: Option<(u64, String)>,
+    /// Where the scroll bars are: across, down.
+    pub bars: [Rect; 2],
     pub width: f32,
     drag: Option<Drag>,
     /// Where a selection box began: time and height.
@@ -80,6 +89,10 @@ impl Default for View {
             clips: vec![],
             track: None,
             follow: true,
+            away: false,
+            scrubbing: false,
+            rename: None,
+            bars: [Rect::NOTHING; 2],
             width: 800.0,
             drag: None,
             marquee: None,
@@ -177,9 +190,11 @@ impl View {
 impl App {
     pub fn timeline(&mut self, ui: &mut Ui) {
         let theme = self.theme.clone();
-        let full = ui.available_rect_before_wrap();
-        ui.allocate_rect(full, Sense::hover());
-        ui.painter().rect_filled(full, 0, *theme.background);
+        let outer = ui.available_rect_before_wrap();
+        ui.allocate_rect(outer, Sense::hover());
+        ui.painter().rect_filled(outer, 0, *theme.background);
+        // The scroll bars have their own strips to the right and below.
+        let full = Rect::from_min_max(outer.min, outer.max - Vec2::splat(SCROLL_BAR));
         let lanes = Rect::from_min_max(full.min + vec2(HEADER, RULER), full.max);
         self.view.width = lanes.width().max(50.0);
         let position = self.session.position();
@@ -197,7 +212,8 @@ impl App {
             self.view.rows.push(Row { track: t.id, top: y, bottom });
             y = bottom + 1.0;
         }
-        let below = full.with_min_y(lanes.top());
+        // The headers have no bar below them and reach the end of the panel.
+        let below = outer.with_min_y(lanes.top());
         for i in 0..self.view.rows.len() {
             let Row { track, top, bottom } = self.view.rows[i];
             let row = Rect::from_x_y_ranges(full.x_range(), top..=bottom);
@@ -217,7 +233,7 @@ impl App {
         }
         self.ruler(ui, &theme, ruler);
         self.corner(ui, &theme, Rect::from_min_size(full.min, vec2(HEADER - 1.0, RULER)));
-        ui.painter().vline(full.left() + HEADER - 0.5, full.y_range(), super::theme::hair(*theme.outline));
+        ui.painter().vline(full.left() + HEADER - 0.5, outer.y_range(), super::theme::hair(*theme.outline));
 
         // The playhead covers everything but the headers.
         let x = self.view.x(lanes, position);
@@ -233,6 +249,34 @@ impl App {
             self.view.marquee = None;
         }
         self.content_height = y + 60.0 + self.view.top - lanes.top();
+        self.scroll_bars(ui, &theme, outer, lanes, position);
+    }
+
+    fn scroll_bars(&mut self, ui: &mut Ui, theme: &Theme, outer: Rect, lanes: Rect, position: f64) {
+        ui.painter().rect_filled(Rect::from_min_max(lanes.left_bottom(), outer.max), 0, *theme.toolbar);
+        ui.painter().rect_filled(outer.with_min_x(lanes.right()), 0, *theme.toolbar);
+        let below = Rect::from_min_max(lanes.left_bottom(), pos2(lanes.right(), outer.bottom()));
+        let beside = Rect::from_min_max(lanes.right_top(), pos2(outer.right(), lanes.bottom()));
+        self.view.bars = [below, beside];
+        let shown = lanes.width() as f64 / self.view.zoom;
+        // Room for half a screen after the end, and never less than what is on screen.
+        let end = self.session.project.end().max(position);
+        let total = (if end > 0.0 { end + shown * 0.5 } else { 0.0 }).max(self.view.left + shown);
+        if scroll_bar(ui, theme, below, &mut self.view.left, shown, total, tr("Scroll through time")) {
+            self.look_away(lanes, position);
+        }
+        let mut top = self.view.top as f64;
+        if scroll_bar(ui, theme, beside, &mut top, lanes.height() as f64, self.content_height as f64, tr("Scroll through tracks")) {
+            self.view.top = top as f32;
+        }
+        ui.painter().hline(lanes.left()..=outer.right(), lanes.bottom() + 0.5, super::theme::hair(*theme.outline));
+        ui.painter().vline(lanes.right() + 0.5, outer.y_range(), super::theme::hair(*theme.outline));
+    }
+
+    /// The user moved the view by hand: stop turning pages until the playhead is seen again.
+    fn look_away(&mut self, lanes: Rect, position: f64) {
+        let span = lanes.width() as f64 / self.view.zoom;
+        self.view.away = !(self.view.left..self.view.left + span).contains(&position);
     }
 
     fn scroll(&mut self, ui: &Ui, full: Rect, lanes: Rect, position: f64) {
@@ -242,20 +286,52 @@ impl App {
                 let anchor = at.map_or(0.5, |p| ((p.x - lanes.left()) / lanes.width()).clamp(0.0, 1.0));
                 self.view.zoom_by(zoom as f64, anchor as f64);
             }
-            self.view.left = (self.view.left - delta.x as f64 / self.view.zoom).max(0.0);
+            if delta.x != 0.0 {
+                self.view.left = (self.view.left - delta.x as f64 / self.view.zoom).max(0.0);
+                self.look_away(lanes, position);
+            }
             self.view.top -= delta.y;
         }
+        self.edge_scroll(ui, lanes, position);
         let room = (self.content_height - lanes.height()).max(0.0);
         self.view.top = self.view.top.clamp(0.0, room);
         // Turn the page when the playhead reaches the edge.
         let span = lanes.width() as f64 / self.view.zoom;
+        if !self.session.playing() || (self.view.left..self.view.left + span).contains(&position) {
+            self.view.away = false;
+        }
         if self.view.follow
             && self.session.playing()
             && self.view.drag.is_none()
+            && !self.view.away
+            && !self.view.scrubbing
             && !(self.view.left..self.view.left + span * 0.95).contains(&position)
         {
             self.view.left = (position - span * 0.05).max(0.0);
         }
+        self.view.scrubbing = false;
+    }
+
+    /// Scrolls while something is dragged past a side, faster the farther it is.
+    fn edge_scroll(&mut self, ui: &Ui, lanes: Rect, position: f64) {
+        if !(self.view.scrubbing || self.view.drag.is_some() || self.view.marquee.is_some()) {
+            return;
+        }
+        let (at, dt) = ui.input(|i| (i.pointer.interact_pos(), i.stable_dt.min(0.05)));
+        let Some(at) = at else { return };
+        let past = (at.x - lanes.right()).max(0.0) + (at.x - lanes.left()).min(0.0);
+        if past == 0.0 {
+            return;
+        }
+        let speed = past.signum() * (150.0 + 12.0 * past.abs()).min(2400.0);
+        let before = self.view.left;
+        self.view.left = (before + (speed * dt) as f64 / self.view.zoom).max(0.0);
+        if let Some(drag) = &mut self.view.drag {
+            // What is held stays under the pointer.
+            drag.from.x -= ((self.view.left - before) * self.view.zoom) as f32;
+        }
+        self.look_away(lanes, position);
+        ui.ctx().request_repaint();
     }
 
     /// The space above the track headers.
@@ -376,9 +452,10 @@ impl App {
 
         let r = ui.interact(rect, ui.scope_id().with("ruler"), Sense::click_and_drag());
         let (free, shift) = ui.input(|i| (i.modifiers.alt, i.modifiers.shift));
+        self.view.scrubbing |= r.dragged();
         if let Some(at) = r.interact_pointer_pos() {
             let project = &self.session.project;
-            let t = self.view.snapped(self.view.time(rect, at.x), project, free);
+            let t = self.view.snapped(self.view.time(rect, at.x.clamp(rect.left(), rect.right())), project, free);
             let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(at);
             let looping = shift || strip.y_range().contains(origin.y);
             if r.drag_started() && looping {
@@ -427,9 +504,10 @@ impl App {
             if r.clicked() {
                 self.session.seek(m.time);
             }
+            self.view.scrubbing |= r.dragged();
             if r.dragged() && let Some(at) = r.interact_pointer_pos() {
                 let free = ui.input(|i| i.modifiers.alt);
-                self.session.project.markers[i].time = self.view.snapped(self.view.time(strip, at.x), &self.session.project, free);
+                self.session.project.markers[i].time = self.view.snapped(self.view.time(strip, at.x.clamp(strip.left(), strip.right())), &self.session.project, free);
             }
             Popup::context_menu(&r).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                 ui.add(TextEdit::singleline(&mut self.session.project.markers[i].name).desired_width(140.0));
@@ -564,15 +642,8 @@ impl App {
                 link = super::mixer::input_picker(ui, theme, &mut track.input, &inputs, 88.0);
                 fader(ui, theme, &mut track.volume_db, vec2(inner.width() - 91.0, 17.0), &trf("{} volume", &[&name]));
             });
-            if rect.height() >= 64.0 && !track.plugins.is_empty() {
-                let list = track.plugins.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ");
-                let text = RichText::new(list).size(10.0).color(*theme.text_dim);
-                if ui.add(Label::new(text).truncate().selectable(false).sense(Sense::click())).clicked() {
-                    self.view.track = Some(id);
-                    self.show_inspector = true;
-                }
-            }
         }
+        self.effect_chips(ui, theme, id, Rect::from_min_max(pos2(inner.left(), rect.top() + 47.0), pos2(inner.right(), rect.bottom() - 4.0)), seen);
         let meter = Rect::from_min_max(pos2(rect.right() - 11.0, rect.top() + 5.0), pos2(rect.right() - 4.0, rect.bottom() - 5.0));
         let mut m = child(ui, ("meter", id), meter, seen);
         self.meters.show(&mut m, theme, id, meter.size(), false);
@@ -589,6 +660,90 @@ impl App {
         self.drop_effect(ui, theme, id, seen);
         for r in [bg, grab] {
             r.context_menu(|ui| self.track_menu(ui, id));
+        }
+    }
+
+    /// The effects of a track in a framed box: a switch and the name of each.
+    fn effect_chips(&mut self, ui: &mut Ui, theme: &Theme, id: u64, area: Rect, seen: Rect) {
+        let slots = self.session.chain_mut(Chain::Track(id)).cloned().unwrap_or_default();
+        if slots.is_empty() || area.height() < 15.0 {
+            return;
+        }
+        let mut ui = child(ui, ("effects", id), area, seen);
+        let ui = &mut ui;
+        let p = ui.painter().clone();
+        const GAP: f32 = 3.0;
+        let height = 17.0f32.min(area.height() - 4.0);
+        let inner = area.shrink((area.height() - height).min(2.0 * GAP) / 2.0);
+        // Lay out first, so that the frame fits the rows and the last place can say what is left.
+        let mut places: Vec<Rect> = vec![];
+        let mut at = inner.min;
+        for (i, slot) in slots.iter().enumerate() {
+            let text = p.layout_no_wrap(slot.name.clone(), FontId::proportional(10.0), *theme.text).size().x;
+            let width = (text + 24.0).min(inner.width());
+            let more = if i + 1 < slots.len() { 26.0 } else { 0.0 };
+            let last_row = at.y + 2.0 * height + GAP > inner.bottom() + 0.5;
+            if at.x > inner.left() && at.x + width + if last_row { more } else { 0.0 } > inner.right() {
+                if last_row {
+                    break;
+                }
+                at = pos2(inner.left(), at.y + height + GAP);
+            }
+            let last_row = at.y + 2.0 * height + GAP > inner.bottom() + 0.5;
+            let width = if last_row { width.min(inner.right() - at.x - more) } else { width };
+            places.push(Rect::from_min_size(at, vec2(width, height)));
+            at.x += width + GAP;
+        }
+        let bottom = places.last().map_or(inner.bottom(), |r| r.bottom()) + (inner.top() - area.top());
+        let frame = area.with_max_y(bottom);
+        p.rect_filled(frame, theme.corner(), mix(*theme.background, *theme.header, 0.35));
+        p.rect_stroke(frame, theme.corner(), super::theme::hair(theme.text_dim.gamma_multiply(0.4)), StrokeKind::Inside);
+
+        let (mut open, mut toggle) = (None, None);
+        for (slot, rect) in slots.iter().zip(&places) {
+            let failed = self.session.plugins.get(&slot.uid).is_some_and(|p| p.live.is_err());
+            let r = ui.interact(*rect, ui.scope_id().with(("chip", slot.uid)), Sense::click());
+            r.widget_info(|| WidgetInfo::labeled(Role::Button, true, &slot.name));
+            let power = rect.with_max_x(rect.left() + 17.0);
+            let pr = ui.interact(power, ui.scope_id().with(("chip power", slot.uid)), Sense::click());
+            pr.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, !slot.bypass, trf("{} on", &[&slot.name])));
+            let lit = !slot.bypass && !failed;
+            let fill = if r.hovered() { *theme.control_hover } else { *theme.control };
+            p.rect_filled(*rect, 2, if lit { mix(fill, *theme.accent, 0.2) } else { fill });
+            if pr.hovered() {
+                p.rect_filled(power, 2, *theme.control_hover);
+            }
+            let dot = if failed { *theme.record } else if lit { *theme.accent } else { *theme.text_dim };
+            p.text(power.center(), Align2::CENTER_CENTER, icon::POWER, theme::icons(8.5), dot);
+            let text = rect.with_min_x(power.right()).with_max_x(rect.right() - 2.0);
+            let ink = if failed { *theme.record } else if lit { *theme.text } else { *theme.text_dim };
+            p.with_clip_rect(text.intersect(seen)).text(text.left_center(), Align2::LEFT_CENTER, &slot.name, FontId::proportional(10.0), ink);
+            if pr.clicked() {
+                toggle = Some(slot.uid);
+            } else if r.clicked() {
+                open = Some(slot.uid);
+            }
+            pr.on_hover_text(if slot.bypass { tr("Turn on") } else { tr("Bypass") });
+            r.on_hover_text(&slot.name);
+        }
+        let hidden = slots.len() - places.len();
+        if hidden > 0 && let Some(last) = places.last() {
+            let rect = Rect::from_min_max(pos2(last.right() + GAP, last.top()), pos2(inner.right(), last.bottom()));
+            let r = ui.interact(rect, ui.scope_id().with(("more chips", id)), Sense::click());
+            r.widget_info(|| WidgetInfo::labeled(Role::Button, true, trf("{} more effects", &[&hidden])));
+            p.text(rect.center(), Align2::CENTER_CENTER, format!("+{hidden}"), FontId::proportional(10.0), if r.hovered() { *theme.text } else { *theme.text_dim });
+            if r.on_hover_text(trf("{} more effects", &[&hidden])).clicked() {
+                self.view.track = Some(id);
+                self.show_inspector = true;
+            }
+        }
+        if let Some(uid) = toggle
+            && let Some(slot) = self.session.chain_mut(Chain::Track(id)).and_then(|c| c.iter_mut().find(|s| s.uid == uid))
+        {
+            slot.bypass = !slot.bypass;
+        }
+        if let Some(uid) = open {
+            self.open_effect(uid);
         }
     }
 
@@ -617,6 +772,11 @@ impl App {
         });
         ui.separator();
         let audio = track.kind == Kind::Audio;
+        let name = track.name.clone();
+        if ui.button(tr("Rename")).clicked() {
+            self.show_mixer = true;
+            self.view.rename = Some((id, name));
+        }
         ui.menu_button(tr("Add effect"), |ui| self.effect_menu(ui, crate::session::Chain::Track(id)));
         if audio && ui.button(tr("Duplicate track")).clicked() {
             self.view.track = self.session.duplicate_track(id);
@@ -656,7 +816,7 @@ impl App {
             let x = self.view.x(lanes, clip.start)..=self.view.x(lanes, clip.end());
             let rect = Rect::from_x_y_ranges(x, lane.top() + 1.0..=lane.bottom() - 1.0);
             if rect.intersects(lanes) {
-                self.draw_clip(&p, theme, clip, rect, lanes, color, track.mute || clip.muted);
+                self.draw_clip(&p, theme, clip, rect, lanes, color, track.mute || clip.muted, db_to_gain(track.gain_db));
                 self.edit_clip(ui, theme, clip, &track, rect, lanes);
             }
         }
@@ -673,7 +833,7 @@ impl App {
             );
             p.rect_filled(rect, theme.corner(), mix(*theme.lane, *theme.record, 0.3));
             let view = &self.view;
-            waveform(&p, rect.intersect(lanes), mix(*theme.record, Color32::WHITE, 0.35), 1.0, |a, b| {
+            waveform(&p, rect.intersect(lanes), mix(*theme.record, Color32::WHITE, 0.35), db_to_gain(track.gain_db), |a, b| {
                 let at = |x: f32| ((view.time(lanes, x) - start) / rec.seconds_per_peak()).max(0.0) as usize;
                 let (a, b) = (at(a), at(b).max(at(a) + 1).min(peaks.len()));
                 peaks.get(a..b)?.iter().copied().reduce(crate::media::widen)
@@ -695,7 +855,7 @@ impl App {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_clip(&self, p: &Painter, theme: &Theme, clip: &Clip, rect: Rect, lanes: Rect, color: Color32, muted: bool) {
+    fn draw_clip(&self, p: &Painter, theme: &Theme, clip: &Clip, rect: Rect, lanes: Rect, color: Color32, muted: bool, trim: f32) {
         let selected = self.view.clips.contains(&clip.id);
         let color = if muted { mix(color, *theme.control, 0.75) } else { color };
         let fill = mix(*theme.lane, color, if selected { 0.5 } else { 0.36 });
@@ -724,7 +884,7 @@ impl App {
             Some(Source::Ready(s)) => {
                 let view = &self.view;
                 let rate = s.rate as f64;
-                let gain = db_to_gain(clip.gain_db);
+                let gain = db_to_gain(clip.gain_db) * trim;
                 let source: &AudioSource = s;
                 let at = |x: f32| ((view.time(lanes, x) - clip.start + clip.offset) * rate).max(0.0) as usize;
                 waveform(p, body.shrink2(vec2(0.0, 1.0)), wave, gain, |a, b| source.range(at(a), at(b)));
@@ -1035,6 +1195,22 @@ impl App {
             if let Some(c) = self.session.project.clip_mut(id) {
                 c.muted = !muted;
             }
+        }
+    }
+
+    /// Brings the loudest clip of a track to -6 dB.
+    pub fn auto_gain(&mut self, id: u64) {
+        let Some(track) = self.session.project.track_mut(id) else { return };
+        let mut peak = 0f32;
+        for c in track.clips.iter().filter(|c| !c.muted) {
+            let Some(Source::Ready(s)) = self.session.sources.get(&c.source) else { continue };
+            let at = |t: f64| (t * s.rate as f64) as usize;
+            if let Some([lo, hi]) = s.range(at(c.offset), at(c.offset + c.len)) {
+                peak = peak.max(hi.max(-lo) * db_to_gain(c.gain_db));
+            }
+        }
+        if peak > 0.0005 {
+            track.gain_db = (-6.0 - gain_to_db(peak)).clamp(-12.0, 36.0);
         }
     }
 

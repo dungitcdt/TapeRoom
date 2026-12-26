@@ -1,11 +1,13 @@
 //! The interface. `App` holds what is only about the screen; the project and
 //! everything that acts on it live in `Session`.
 
+mod backdrop;
 mod dialogs;
 mod effects;
 mod mixer;
 mod settings;
 mod side;
+mod start;
 pub mod theme;
 mod timeline;
 mod titlebar;
@@ -28,6 +30,7 @@ use widgets::*;
 enum Pending {
     New,
     Open,
+    Start,
     Quit,
 }
 
@@ -70,6 +73,10 @@ pub struct App {
     search: String,
     focus_search: bool,
     depth: Depth,
+    /// The start screen is shown in place of the project.
+    start: bool,
+    recent: Vec<start::Recent>,
+    backdrop: backdrop::Backdrop,
     title: String,
 }
 
@@ -81,9 +88,10 @@ impl App {
         };
         let mut app = Self::with(&cc.egui_ctx, window);
         titlebar::install(window, &cc.egui_ctx);
+        crate::plugin_window::watch_space(app.session.repaint.clone());
         app.session.open_audio();
-        if let Some(path) = open {
-            app.session.open(path);
+        if !open.is_some_and(|path| app.open_path(path)) {
+            app.show_start();
         }
         app
     }
@@ -118,6 +126,9 @@ impl App {
             focus_search: false,
             depth: Depth::Int24,
             title: String::new(),
+            start: false,
+            recent: vec![],
+            backdrop: Default::default(),
         };
         app.install_font(ctx);
         app.load_custom(ctx);
@@ -147,14 +158,38 @@ impl App {
     fn proceed(&mut self, next: Pending) {
         self.dialog = None;
         match next {
-            Pending::New => self.session.replace_project(Project::default(), None),
+            Pending::New => self.begin(Project::default()),
             Pending::Open => {
                 if let Some(path) = rfd::FileDialog::new().add_filter("TapeRoom", &["taperoom"]).pick_file() {
-                    self.session.open(path);
+                    self.open_path(path);
                 }
+            }
+            Pending::Start => {
+                self.begin(Project::default());
+                self.show_start();
             }
             Pending::Quit => self.session.shut_down(),
         }
+    }
+
+    /// Starts a new project with this content.
+    fn begin(&mut self, project: Project) {
+        self.session.replace_project(project, None);
+        self.project_changed();
+    }
+
+    /// Returns false if the file cannot be read; the present project then stays.
+    fn open_path(&mut self, path: PathBuf) -> bool {
+        let ok = self.session.open(path);
+        if ok {
+            self.project_changed();
+        }
+        ok
+    }
+
+    fn project_changed(&mut self) {
+        self.start = false;
+        self.backdrop = Default::default();
         self.view = self.view.for_new_project();
         self.open_fx.clear();
         self.clipboard.clear();
@@ -191,6 +226,15 @@ impl App {
     fn shortcuts(&mut self, ctx: &Context) {
         let ctrl = Modifiers::COMMAND;
         let hit = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        if self.start {
+            if hit(ctrl, Key::O) {
+                self.request(Pending::Open);
+            }
+            if hit(ctrl, Key::N) {
+                self.request(Pending::New);
+            }
+            return;
+        }
         if hit(ctrl | Modifiers::SHIFT, Key::S) {
             self.save(true);
         }
@@ -306,6 +350,9 @@ impl App {
                 }
                 if item(ui, true, tr("Save as..."), "Ctrl+Shift+S") {
                     self.save(true);
+                }
+                if item(ui, true, tr("Start screen"), "") {
+                    self.request(Pending::Start);
                 }
                 ui.separator();
                 if item(ui, true, tr("Import audio or video..."), "Ctrl+I") {
@@ -434,12 +481,15 @@ impl App {
         // Centred on the window by its width of the last frame.
         let key = Id::unique("transport width");
         let width: f32 = ui.data(|d| d.get_temp(key)).unwrap_or(560.0);
-        let from = (rect.center().x - width / 2.0).max(used);
+        let from = (rect.center().x - width / 2.0).max(used).round();
         let area = rect.with_min_x(from);
         let mut mid = timeline::child(ui, "transport", area, area);
         mid.horizontal_centered(|ui| self.transport(ui, &theme));
         let end = mid.min_rect().right();
-        ui.data_mut(|d| d.insert_temp(key, end - from));
+        // Rounding makes the width differ a little with the place. Following that would shake it.
+        if (end - from - width).abs() > 1.0 {
+            ui.data_mut(|d| d.insert_temp(key, (end - from).round()));
+        }
 
         let area = rect.with_min_x((end + 14.0).min(rect.right()));
         let mut right = timeline::child(ui, "levels", area, area);
@@ -527,8 +577,8 @@ impl App {
             p.text(cell.center_bottom() - vec2(0.0, 2.0), Align2::CENTER_BOTTOM, name, FontId::proportional(8.5), dim);
             let value = Rect::from_min_size(cell.min + vec2(2.0, 1.0), vec2(w - 4.0, 19.0));
             match i {
-                0 => drop(p.text(value.center(), Align2::CENTER_CENTER, clock(t), digits(16.5), *theme.lcd_text)),
-                1 => drop(p.text(value.center(), Align2::CENTER_CENTER, &place, digits(16.5), *theme.lcd_text)),
+                0 => steady_text(&p, value.center(), &clock(t), digits(16.5), *theme.lcd_text),
+                1 => steady_text(&p, value.center(), &place, digits(16.5), *theme.lcd_text),
                 _ => {
                     let mut ui = timeline::child(ui, ("lcd", i), value, value);
                     ui.style_mut().override_font_id = Some(digits(14.0));
@@ -561,7 +611,11 @@ impl App {
             self.device_status(ui, &theme);
             if let Some(a) = &self.session.audio {
                 let ms = a.latency().iter().sum::<usize>() as f64 * 1000.0 / a.rate as f64;
-                ui.label(dim(trf("Latency {} ms", &[&format!("{ms:.1}")])));
+                // The value moves a little all the time; what follows it should not.
+                ui.allocate_ui_with_layout(vec2(100.0, 18.0), Layout::left_to_right(Align::Center), |ui| {
+                    ui.set_min_width(100.0);
+                    ui.label(dim(trf("Latency {} ms", &[&format!("{ms:.1}")])));
+                });
                 let load = self.session.shared.load.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0;
                 ui.label(dim("CPU".into()));
                 let (bar, r) = ui.allocate_exact_size(vec2(44.0, 6.0), Sense::hover());
@@ -724,27 +778,67 @@ impl App {
         let exporting = self.session.export.is_some();
         if !exporting {
             self.shortcuts(&ctx);
+            if crate::plugin_window::space_pressed() && !self.start && self.dialog.is_none() {
+                self.session.toggle_play();
+            }
             let at = self.session.position();
             for path in ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>()) {
-                self.session.import(path, at);
+                if self.start && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("taperoom")) {
+                    self.open_path(path);
+                } else {
+                    self.start = false;
+                    self.session.import(path, at);
+                }
             }
         }
 
-        let line = |ui: &Ui, theme: &Theme, y: f32| {
-            ui.painter().hline(ui.max_rect().expand(20.0).x_range(), y, theme::hair(*theme.outline));
-        };
         if theme::set_scale(ctx.pixels_per_point()) {
             self.theme.apply(&ctx);
         }
         let theme = self.theme.clone();
         let bar = |x: i8, y: i8| Frame::new().fill(*theme.toolbar).inner_margin(Margin::symmetric(x, y));
         Panel::top("title").show_separator_line(false).frame(bar(0, 0)).show(ui, |ui| self.title_bar(ui));
+        if self.start {
+            CentralPanel::no_frame().show(ui, |ui| self.start_screen(ui));
+        } else {
+            self.panels(ui, &ctx, &theme);
+        }
+        self.dialogs(&ctx);
+        self.show_toasts(&ctx);
+
+        // One undo step per finished gesture, not per frame of a drag.
+        if !ctx.input(|i| i.pointer.any_down()) && !ctx.egui_wants_keyboard_input() {
+            self.session.commit();
+        }
+        self.session.save_config();
+        let mark = if self.session.unsaved() { "* " } else { "" };
+        let title = if self.start { "TapeRoom".into() } else { trf("{} - TapeRoom", &[&format!("{mark}{}", self.project_name())]) };
+        if title != self.title {
+            ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+        // Idle at a low rate: plugins, meters and devices still need attention.
+        if self.session.playing() || !self.meters.silent() {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
+    }
+}
+
+impl App {
+    /// Everything around and including the timeline.
+    fn panels(&mut self, ui: &mut Ui, ctx: &Context, theme: &Theme) {
+        let line = |ui: &Ui, theme: &Theme, y: f32| {
+            ui.painter().hline(ui.max_rect().expand(20.0).x_range(), y, theme::hair(*theme.outline));
+        };
+        let bar = |x: i8, y: i8| Frame::new().fill(*theme.toolbar).inner_margin(Margin::symmetric(x, y));
         Panel::top("top").show_separator_line(false).frame(bar(8, 2)).show(ui, |ui| {
             self.toolbar(ui);
-            line(ui, &theme, ui.min_rect().bottom() + 1.5);
+            line(ui, theme, ui.min_rect().bottom() + 1.5);
         });
         Panel::bottom("status").show_separator_line(false).frame(bar(6, 2)).show(ui, |ui| {
-            line(ui, &theme, ui.min_rect().top() - 1.5);
+            line(ui, theme, ui.min_rect().top() - 1.5);
             self.status_bar(ui);
         });
         let panel = Frame::new().fill(*theme.panel).inner_margin(Margin::same(9));
@@ -759,28 +853,8 @@ impl App {
             Panel::right("browser").resizable(true).default_size(212.0).size_range(160.0..=420.0).frame(panel).show(ui, |ui| self.browser(ui));
         }
         CentralPanel::no_frame().show(ui, |ui| self.timeline(ui));
-        self.video_window(&ctx);
-        self.effect_windows(&ctx);
-        self.dialogs(&ctx);
-        self.show_toasts(&ctx);
-
-        // One undo step per finished gesture, not per frame of a drag.
-        if !ctx.input(|i| i.pointer.any_down()) && !ctx.egui_wants_keyboard_input() {
-            self.session.commit();
-        }
-        self.session.save_config();
-        let mark = if self.session.unsaved() { "* " } else { "" };
-        let title = trf("{} - TapeRoom", &[&format!("{mark}{}", self.project_name())]);
-        if title != self.title {
-            ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
-            self.title = title;
-        }
-        // Idle at a low rate: plugins, meters and devices still need attention.
-        if self.session.playing() || !self.meters.silent() {
-            ctx.request_repaint();
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(60));
-        }
+        self.video_window(ctx);
+        self.effect_windows(ctx);
     }
 }
 
@@ -798,6 +872,7 @@ mod tests {
         ctx: Context,
         app: App,
         time: f64,
+        size: Vec2,
         texts: Vec<(String, Rect)>,
         _turn: MutexGuard<'static, ()>,
     }
@@ -808,13 +883,13 @@ mod tests {
             crate::i18n::set_language("en");
             let ctx = Context::default();
             let app = App::with(&ctx, std::ptr::null_mut());
-            Screen { ctx, app, time: 0.0, texts: vec![], _turn: turn }
+            Screen { ctx, app, time: 0.0, size: vec2(1360.0, 820.0), texts: vec![], _turn: turn }
         }
 
         fn frame(&mut self, events: Vec<Event>) {
             self.time += 1.0 / 60.0;
             let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 820.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 time: Some(self.time),
                 events,
                 ..Default::default()
@@ -1042,6 +1117,210 @@ mod tests {
         s.app.session.config.font = "No such font".into();
         s.app.install_font(&s.ctx.clone());
         assert_eq!(s.app.session.config.font, theme::SEGOE);
+        s.frame(vec![]);
+    }
+
+    #[test]
+    fn scroll_bars_move_the_view() {
+        let mut s = with_two_tracks();
+        for _ in 0..12 {
+            s.app.session.project.add_track();
+        }
+        s.app.session.project.tracks[0].clips[0].start = 600.0;
+        (0..3).for_each(|_| s.frame(vec![]));
+        let bar = |s: &Screen, wide: bool| s.app.view.bars[usize::from(!wide)];
+        let across = bar(&s, true);
+        s.drag(across.left_center() + vec2(12.0, 0.0), vec2(300.0, 0.0));
+        let left = s.app.view.left;
+        assert!(left > 60.0, "{left}");
+        let down = bar(&s, false);
+        s.drag(down.center_top() + vec2(0.0, 12.0), vec2(0.0, 2000.0));
+        assert!(s.app.view.top > 100.0);
+        assert_eq!(s.app.view.left, left);
+        s.drag(bar(&s, true).left_center() + vec2(2.0, 0.0), vec2(-2000.0, 0.0));
+        assert_eq!(s.app.view.left, 0.0);
+    }
+
+    #[test]
+    fn effects_can_be_switched_on_the_track() {
+        let mut s = with_two_tracks();
+        let id = s.app.session.project.tracks[0].id;
+        for kind in crate::fx::ALL.into_iter().cycle().take(9) {
+            s.app.session.add_builtin(Chain::Track(id), kind);
+        }
+        s.app.show_inspector = false;
+        (0..3).for_each(|_| s.frame(vec![]));
+        let name = s.app.session.project.tracks[0].plugins[0].name.clone();
+        assert!(s.texts.iter().any(|(t, _)| t.starts_with('+') && t.len() == 2), "{:?}", s.texts);
+        let switch = s.find(&name);
+        let left = s.texts.iter().find(|(t, _)| *t == name).unwrap().1.left();
+        let at = pos2(left - 8.0, switch.y);
+        for off in [true, false] {
+            s.frame(vec![Event::PointerMoved(at)]);
+            s.button(at, true);
+            s.button(at, false);
+            s.frame(vec![]);
+            assert_eq!(s.app.session.project.tracks[0].plugins[0].bypass, off);
+        }
+    }
+
+    #[test]
+    fn auto_gain_lifts_a_quiet_track() {
+        let mut s = with_two_tracks();
+        let path = std::env::temp_dir().join(format!("taperoom-quiet-{}.wav", std::process::id()));
+        let spec = hound::WavSpec { channels: 1, sample_rate: 48000, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+        let mut w = hound::WavWriter::create(&path, spec).unwrap();
+        (0..48000).for_each(|i| w.write_sample((i as f32 * 0.05).sin() * 0.1).unwrap());
+        w.finalize().unwrap();
+        s.app.session.import(path.clone(), 0.0);
+        for _ in 0..400 {
+            s.frame(vec![]);
+            if !s.app.session.importing() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let t = s.app.session.project.tracks.iter().find(|t| t.clips.iter().any(|c| c.source == path)).unwrap().id;
+        s.app.auto_gain(t);
+        let _ = std::fs::remove_file(&path);
+        // From -20 dB to -6 dB.
+        let gain = s.app.session.project.track_mut(t).unwrap().gain_db;
+        assert!((gain - 14.0).abs() < 0.1, "{gain}");
+    }
+
+    #[test]
+    fn transport_stands_still() {
+        let mut s = with_two_tracks();
+        for scale in [1.0, 1.25, 1.5, 1.75] {
+            for width in [1360.0, 1361.0, 1707.0, 1706.67, 1501.3] {
+                s.size = vec2(width, 820.0);
+                s.ctx.set_pixels_per_point(scale);
+                (0..4).for_each(|_| s.frame(vec![]));
+                let at = s.find("Tempo");
+                for i in 0..40 {
+                    s.app.session.seek(i as f64 * 1.37);
+                    s.frame(vec![]);
+                    assert_eq!(s.find("Tempo"), at, "scale {scale}, width {width}, frame {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_bus_can_be_renamed() {
+        let mut s = with_two_tracks();
+        s.click("Add bus");
+        // Long enough for the next clicks not to count as the same series.
+        (0..40).for_each(|_| s.frame(vec![]));
+        let id = s.app.session.project.buses().next().unwrap().id;
+        let name = |s: &Screen| s.app.session.project.buses().next().unwrap().name.clone();
+        let old = name(&s);
+        for (end, expected) in [(Key::Escape, old.as_str()), (Key::Enter, "Room")] {
+            // The strip is drawn below everything else that shows the name.
+            let at = s.texts.iter().filter(|(t, _)| *t == old).max_by(|a, b| a.1.top().total_cmp(&b.1.top())).unwrap().1.center();
+            s.frame(vec![Event::PointerMoved(at)]);
+            for _ in 0..2 {
+                s.button(at, true);
+                s.button(at, false);
+            }
+            (0..2).for_each(|_| s.frame(vec![]));
+            assert_eq!(s.app.view.rename.as_ref().unwrap().0, id);
+            s.frame(vec![Event::Text("Room".into())]);
+            s.key(end, Modifiers::NONE);
+            (0..60).for_each(|_| s.frame(vec![]));
+            assert!(s.app.view.rename.is_none());
+            assert_eq!(name(&s), expected);
+        }
+    }
+
+    #[test]
+    fn inspector_sections_fold() {
+        let mut s = with_two_tracks();
+        s.app.show_mixer = false;
+        s.app.show_browser = false;
+        let id = s.app.session.project.tracks[0].id;
+        for kind in crate::fx::ALL {
+            s.app.session.add_builtin(Chain::Track(id), kind);
+        }
+        (0..3).for_each(|_| s.frame(vec![]));
+        let shown = |s: &Screen, t: &str| s.texts.iter().any(|(x, r)| x == t && r.left() < 200.0);
+        assert!(shown(&s, "Reverb") && shown(&s, "Volume"));
+        s.click("EFFECTS");
+        assert!(!shown(&s, "Reverb") && shown(&s, "EFFECTS (6)"));
+        // "Track" is also a menu; the title is further down.
+        let at = s.texts.iter().filter(|(t, _)| t == "Track").max_by(|a, b| a.1.top().total_cmp(&b.1.top())).unwrap().1.center();
+        s.frame(vec![Event::PointerMoved(at)]);
+        s.button(at, true);
+        s.button(at, false);
+        s.frame(vec![]);
+        assert!(!shown(&s, "Volume"));
+        s.app.session.config.folded.clear();
+        s.frame(vec![]);
+        assert!(shown(&s, "Reverb") && shown(&s, "Volume"));
+    }
+
+    #[test]
+    fn dragging_past_the_edge_scrolls() {
+        let mut s = with_two_tracks();
+        s.app.view.snap = false;
+        let bars = s.app.view.bars[0];
+        let ruler = pos2(bars.left() + 300.0, s.find("Tempo").y + 55.0);
+        s.frame(vec![Event::PointerMoved(ruler)]);
+        s.button(ruler, true);
+        s.frame(vec![Event::PointerMoved(ruler + vec2(20.0, 0.0))]);
+        s.frame(vec![Event::PointerMoved(pos2(bars.right() + 60.0, ruler.y))]);
+        (0..60).for_each(|_| s.frame(vec![]));
+        let (left, at) = (s.app.view.left, s.app.session.position());
+        assert!(left > 3.0, "{left}");
+        let edge = left + s.app.view.width as f64 / s.app.view.zoom;
+        assert!((at - edge).abs() < 0.5, "{at} {edge}");
+        // And back to the beginning.
+        s.frame(vec![Event::PointerMoved(pos2(bars.left() - 100.0, ruler.y))]);
+        (0..120).for_each(|_| s.frame(vec![]));
+        assert_eq!((s.app.view.left, s.app.session.position()), (0.0, 0.0));
+        s.button(ruler, false);
+
+        // A clip moves on with the view and does not jump.
+        let clip = s.find("take");
+        s.frame(vec![Event::PointerMoved(clip)]);
+        s.button(clip, true);
+        s.frame(vec![Event::PointerMoved(clip + vec2(30.0, 0.0))]);
+        s.frame(vec![Event::PointerMoved(pos2(bars.right() + 40.0, clip.y))]);
+        (0..30).for_each(|_| s.frame(vec![]));
+        let start = s.clips(0)[0].start;
+        let expected = s.app.view.left + 1.0 + (bars.right() + 40.0 - clip.x) as f64 / s.app.view.zoom;
+        assert!(s.app.view.left > 1.0 && (start - expected).abs() < 0.3, "{start} {expected}");
+        s.button(clip, false);
+    }
+
+    #[test]
+    fn start_screen_opens_templates_and_recent_projects() {
+        let mut s = with_two_tracks();
+        let file = std::env::temp_dir().join(format!("taperoom-recent-{}.taperoom", std::process::id()));
+        assert!(s.app.session.save(file.clone()));
+        s.app.proceed(Pending::Start);
+        (0..3).for_each(|_| s.frame(vec![]));
+        assert!(!s.texts.iter().any(|(t, _)| t == "Tempo" || t == "File"));
+        s.click("Band");
+        (0..3).for_each(|_| s.frame(vec![]));
+        assert!(!s.app.start && !s.app.session.unsaved());
+        assert!(s.app.session.project.tracks.iter().any(|t| t.name == "Kick"));
+        s.find("Tempo");
+        s.app.proceed(Pending::Start);
+        (0..3).for_each(|_| s.frame(vec![]));
+        s.find("Just now");
+        s.click(file.file_stem().unwrap().to_str().unwrap());
+        (0..3).for_each(|_| s.frame(vec![]));
+        assert_eq!(s.app.session.path.as_deref(), Some(file.as_path()));
+        assert_eq!(s.clips(0).len(), 1);
+        // A file that is gone stays on the start screen and can be removed.
+        std::fs::remove_file(&file).unwrap();
+        s.app.proceed(Pending::Start);
+        (0..3).for_each(|_| s.frame(vec![]));
+        s.find("File not found");
+        s.click(file.file_stem().unwrap().to_str().unwrap());
+        assert!(s.app.start);
+        s.app.session.config.recent.clear();
         s.frame(vec![]);
     }
 

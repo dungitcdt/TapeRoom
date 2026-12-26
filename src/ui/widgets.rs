@@ -22,6 +22,11 @@ pub mod icon {
     pub const PALETTE: &str = "\u{E790}";
     pub const GLOBE: &str = "\u{E774}";
     pub const KEYBOARD: &str = "\u{E765}";
+    pub const MICROPHONE: &str = "\u{E720}";
+    pub const MUSIC: &str = "\u{E8D6}";
+    pub const PEOPLE: &str = "\u{E716}";
+    pub const CHAT: &str = "\u{E8F2}";
+    pub const LIVE: &str = "\u{E93E}";
     pub const HOME: &str = "\u{E80F}";
     pub const NEXT: &str = "\u{E76C}";
     pub const ADD: &str = "\u{E710}";
@@ -158,6 +163,64 @@ pub fn letter_toggle(ui: &mut Ui, theme: &Theme, letter: &str, on: &mut bool, co
     }
     focus_ring(p, &r, theme);
     r.on_hover_text(tip);
+}
+
+/// Text whose digits all take the same width, so that a running clock stands still.
+pub fn steady_text(p: &Painter, center: Pos2, text: &str, font: FontId, ink: Color32) {
+    let digit = ('0'..='9').map(|c| p.layout_no_wrap(c.into(), font.clone(), ink).size().x).fold(0.0, f32::max);
+    let parts: Vec<_> = text
+        .chars()
+        .map(|c| {
+            let g = p.layout_no_wrap(c.into(), font.clone(), ink);
+            let width = if c.is_ascii_digit() { digit } else { g.size().x };
+            (g, width)
+        })
+        .collect();
+    let mut x = center.x - parts.iter().map(|(_, w)| w).sum::<f32>() / 2.0;
+    for (g, width) in parts {
+        let size = g.size();
+        p.galley(pos2(x + (width - size.x) / 2.0, center.y - size.y / 2.0), g, ink);
+        x += width;
+    }
+}
+
+/// A scroll bar. `offset`, `shown` and `total` share any unit. True if it was moved.
+pub fn scroll_bar(ui: &mut Ui, theme: &Theme, rect: Rect, offset: &mut f64, shown: f64, total: f64, name: &str) -> bool {
+    let p = ui.painter().with_clip_rect(rect);
+    p.rect_filled(rect, 0, *theme.toolbar);
+    let wide = rect.width() > rect.height();
+    let room = total - shown;
+    if room <= 0.0 {
+        return false;
+    }
+    let along = |v: Vec2| if wide { v.x } else { v.y };
+    let length = along(rect.size()) - 4.0;
+    let handle = (length * (shown / total) as f32).clamp(24.0_f32.min(length), length);
+    let travel = (length - handle).max(1.0);
+    let r = ui.interact(rect, ui.scope_id().with(("scroll bar", name)), Sense::click_and_drag());
+    let before = *offset;
+    let start = |offset: f64| 2.0 + travel * (offset / room).clamp(0.0, 1.0) as f32;
+    if let Some(at) = r.interact_pointer_pos()
+        && (r.drag_started() || r.clicked())
+    {
+        // Pressed beside the handle: bring it there.
+        let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(at);
+        let at = along(origin - rect.min);
+        if !(start(*offset)..=start(*offset) + handle).contains(&at) {
+            *offset = ((at - 2.0 - handle / 2.0) / travel) as f64 * room;
+        }
+    }
+    if r.dragged() {
+        *offset += (along(r.drag_delta()) / travel) as f64 * room;
+    }
+    *offset = offset.clamp(0.0, room);
+    r.widget_info(|| WidgetInfo::slider(true, *offset, name));
+    let from = start(*offset);
+    let size = if wide { vec2(handle, rect.height() - 5.0) } else { vec2(rect.width() - 5.0, handle) };
+    let min = rect.min + if wide { vec2(from, 2.5) } else { vec2(2.5, from) };
+    let ink = theme.text_dim.gamma_multiply(if r.dragged() { 0.85 } else if r.hovered() { 0.65 } else { 0.45 });
+    p.rect_filled(Rect::from_min_size(min, size), 3.5, ink);
+    *offset != before
 }
 
 /// A compact box that opens a menu.

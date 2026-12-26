@@ -34,13 +34,17 @@ pub struct Config {
     pub language: String,
     /// Program whose sound feeds the "App audio" input, such as "chrome.exe".
     pub linked_app: String,
+    /// Project files, the latest first.
+    pub recent: Vec<PathBuf>,
+    /// Parts of the inspector that are folded away.
+    pub folded: Vec<String>,
     /// Class ids of plugins whose windows stay at 100%.
     pub original_size: Vec<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { audio: AudioConfig::default(), theme: "Tape".into(), other_theme: String::new(), font: "Segoe UI".into(), language: "en".into(), linked_app: String::new(), original_size: vec![] }
+        Config { audio: AudioConfig::default(), theme: "Tape".into(), other_theme: String::new(), font: "Segoe UI".into(), language: "en".into(), linked_app: String::new(), recent: vec![], folded: vec![], original_size: vec![] }
     }
 }
 
@@ -87,12 +91,17 @@ enum Done {
     Take { track: u64, path: PathBuf, result: Result<u64>, take: TakeInfo },
 }
 
+/// Takes with a lower peak than this get a hint.
+const QUIET_DB: f32 = -18.0;
+
 #[derive(Clone)]
 struct TakeInfo {
     start: Arc<AtomicI64>,
     overflow: Arc<AtomicBool>,
     rate: u32,
     latency: usize,
+    /// The loudest sample, known at the end.
+    peak: f32,
 }
 
 type LivePeaks = Arc<Mutex<Vec<[f32; 2]>>>;
@@ -427,6 +436,7 @@ impl Session {
             overflow: Arc::default(),
             rate,
             latency: audio.latency().iter().sum::<usize>() + self.graph_latency,
+            peak: 0.0,
         };
         let stamp = timestamp();
         let (mut sinks, mut writers, mut shown) = (vec![], vec![], vec![]);
@@ -484,6 +494,16 @@ impl Session {
         if frames <= 0 {
             let _ = std::fs::remove_file(&path);
             return;
+        }
+        // Too quiet to be heard next to other tracks, and too quiet for many effects.
+        let trim = self.project.track_mut(track).map_or(0.0, |t| t.gain_db);
+        let peak = gain_to_db(take.peak) + trim;
+        if peak < QUIET_DB {
+            self.messages.push(if take.peak < 0.001 {
+                tr("The recording is silent. Check the microphone and the input of the track.").into()
+            } else {
+                trf("The recording is quiet (peak {} dB). Turn up the microphone, or select the track and press Auto next to Gain.", &[&format!("{peak:.0}")])
+            });
         }
         let rate = take.rate as f64;
         let start = take.start.load(Relaxed) as f64 / rate;
@@ -612,16 +632,7 @@ impl Session {
     /// Adds one of the effects that come with TapeRoom and returns its id.
     pub fn add_builtin(&mut self, chain: Chain, kind: fx::Kind) -> u64 {
         let uid = self.project.new_id();
-        let slot = PluginSlot {
-            uid,
-            path: PathBuf::new(),
-            cid: kind.id(),
-            name: kind.name().into(),
-            bypass: false,
-            component_state: String::new(),
-            controller_state: String::new(),
-            params: kind.defaults(),
-        };
+        let slot = PluginSlot::builtin(uid, kind);
         if let Some(c) = self.chain_mut(chain) {
             c.push(slot);
         }
@@ -754,6 +765,7 @@ impl Session {
                 clips,
                 input: t.input,
                 monitor: t.monitor && !export,
+                trim: db_to_gain(t.gain_db),
                 gain: if silent { 0.0 } else { db_to_gain(t.volume_db) },
                 pan: t.pan,
                 fx: self.live_fx(&t.plugins, export),
@@ -915,6 +927,7 @@ impl Session {
         match copy.save(&path) {
             Ok(()) => {
                 self.saved = self.project.clone();
+                self.remember(&path);
                 self.path = Some(path);
                 vst3_host::EDITED.store(false, Relaxed);
                 true
@@ -926,11 +939,28 @@ impl Session {
         }
     }
 
-    pub fn open(&mut self, path: PathBuf) {
+    /// Returns whether the file could be read.
+    pub fn open(&mut self, path: PathBuf) -> bool {
         match Project::load(&path) {
-            Ok(p) => self.replace_project(p, Some(path)),
-            Err(e) => self.messages.push(format!("{e:#}")),
+            Ok(p) => {
+                self.remember(&path);
+                self.replace_project(p, Some(path));
+                true
+            }
+            Err(e) => {
+                self.messages.push(format!("{e:#}"));
+                false
+            }
         }
+    }
+
+    /// Puts a project file at the top of the recent ones.
+    fn remember(&mut self, path: &Path) {
+        let path = std::path::absolute(path).unwrap_or(path.to_path_buf());
+        let list = &mut self.config.recent;
+        list.retain(|p| *p != path);
+        list.insert(0, path);
+        list.truncate(12);
     }
 
     pub fn replace_project(&mut self, project: Project, path: Option<PathBuf>) {
@@ -1116,6 +1146,7 @@ fn write_take(mut writers: Vec<TrackWriter>, tx: Sender<Done>, wake: Arc<dyn Fn(
         std::thread::sleep(Duration::from_millis(15));
     }
     for mut w in writers {
+        w.take.peak = w.peaks.lock().unwrap().iter().fold(0.0, |p: f32, [lo, hi]| p.max(*hi).max(-lo));
         let closed = w.file.take().map_or(Ok(()), |f| f.finalize());
         let result = match w.error.or(closed.err()) {
             Some(e) => Err(e.into()),
@@ -1216,7 +1247,7 @@ mod tests {
         let path = dir.join("a.wav");
         let spec = hound::WavSpec { channels: 1, sample_rate: 48000, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
         let (mut out, input) = rtrb::RingBuffer::new(48000);
-        let take = TakeInfo { start: Arc::default(), overflow: Arc::default(), rate: 48000, latency: 0 };
+        let take = TakeInfo { start: Arc::default(), overflow: Arc::default(), rate: 48000, latency: 0, peak: 0.0 };
         let w = TrackWriter { track: 7, take, path: path.clone(), file: Some(hound::WavWriter::create(&path, spec).unwrap()), input, channels: 1, peaks: LivePeaks::default(), pending: vec![], frames: 0, error: None };
         let peaks = w.peaks.clone();
         let (tx, rx) = unbounded();

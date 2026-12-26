@@ -95,6 +95,22 @@ pub struct PluginSlot {
     pub params: Vec<f32>,
 }
 
+impl PluginSlot {
+    /// One of the effects that come with the app, with its usual settings.
+    pub fn builtin(uid: u64, kind: crate::fx::Kind) -> Self {
+        PluginSlot {
+            uid,
+            path: PathBuf::new(),
+            cid: kind.id(),
+            name: kind.name().into(),
+            bypass: false,
+            component_state: String::new(),
+            controller_state: String::new(),
+            params: kind.defaults(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum Kind {
     #[default]
@@ -118,7 +134,7 @@ pub struct Marker {
 }
 
 fn default_height() -> f32 {
-    68.0
+    74.0
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -133,6 +149,9 @@ pub struct Track {
     pub solo: bool,
     pub armed: bool,
     pub monitor: bool,
+    /// Raises or lowers the sound in front of the effects.
+    #[serde(default)]
+    pub gain_db: f32,
     pub input: Input,
     pub clips: Vec<Clip>,
     pub plugins: Vec<PluginSlot>,
@@ -215,6 +234,7 @@ impl Project {
             solo: false,
             armed: false,
             monitor: false,
+            gain_db: 0.0,
             input: Input::Mono(0),
             clips: vec![],
             plugins: vec![],

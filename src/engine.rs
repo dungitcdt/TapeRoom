@@ -62,6 +62,8 @@ impl Peak {
 /// from the audio thread, and nothing else holds it while audio runs.
 pub struct StripState {
     pub peak: Peak,
+    /// Input gain at the end of the last block, as the bits of an f32.
+    trim: AtomicU32,
     rt: Mutex<StripRt>,
 }
 
@@ -76,6 +78,7 @@ impl StripState {
     pub fn new() -> Arc<Self> {
         Arc::new(StripState {
             peak: Peak::default(),
+            trim: AtomicU32::new(1f32.to_bits()),
             rt: Mutex::new(StripRt { gain: [0.0; 2], sends: [0.0; MAX_SENDS], delay: vec![[0.0; 2]; MAX_DELAY], write: 0 }),
         })
     }
@@ -111,6 +114,8 @@ pub struct GTrack {
     pub clips: Vec<GClip>,
     pub input: Input,
     pub monitor: bool,
+    /// Gain in front of the effects, for clips and live input alike.
+    pub trim: f32,
     pub gain: f32,
     pub pan: f32,
     pub fx: Vec<Arc<dyn Fx>>,
@@ -405,6 +410,15 @@ impl Processor {
                     }
                 }
             }
+            let from = f32::from_bits(track.state.trim.swap(track.trim.to_bits(), Relaxed));
+            if from != 1.0 || track.trim != 1.0 {
+                let step = (track.trim - from) / n as f32;
+                for (i, (l, r)) in l.iter_mut().zip(r.iter_mut()).enumerate() {
+                    let g = from + step * (i + 1) as f32;
+                    *l *= g;
+                    *r *= g;
+                }
+            }
             for fx in &track.fx {
                 fx.process(l, r, &ctx);
             }
@@ -620,6 +634,7 @@ pub mod tests {
             clips: vec![GClip { source, start, len, shift: -start, fade_in: 0, fade_out: 0, gain: 1.0 }],
             input: Input::None,
             monitor: false,
+            trim: 1.0,
             gain: 1.0,
             pan: 0.0,
             fx: vec![],
@@ -689,6 +704,27 @@ pub mod tests {
         let (l, _) = run(&mut p, &[], 700);
         let s = ramp(3000);
         close(&l, &[&s[..300], &s[100..300], &s[100..300]].concat());
+    }
+
+    #[test]
+    fn track_gain_acts_before_the_effects_and_glides() {
+        struct Clamp;
+        impl Fx for Clamp {
+            fn latency(&self) -> usize {
+                0
+            }
+            fn process(&self, l: &mut [f32], r: &mut [f32], _: &FxContext) {
+                l.iter_mut().chain(r).for_each(|s| *s = s.min(0.2));
+            }
+        }
+        let mut t = track(source(vec![vec![0.1; 20000]]), 0);
+        t.trim = 4.0;
+        t.fx.push(Arc::new(Clamp));
+        let (mut p, h) = engine(graph(vec![t]));
+        h.cmd.send(Cmd::Play { count_in: 0 }).unwrap();
+        let (l, _) = run(&mut p, &[], 20000);
+        assert!((l[19000] - 0.2).abs() < 1e-3, "{}", l[19000]);
+        assert!(l.windows(2).all(|w| (w[1] - w[0]).abs() < 0.02));
     }
 
     #[test]

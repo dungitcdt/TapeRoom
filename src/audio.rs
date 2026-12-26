@@ -95,6 +95,11 @@ impl AudioIo {
 
     fn open_asio(cfg: &AudioConfig, window: *mut c_void, shared: Arc<Shared>) -> Result<AudioIo> {
         let mut driver = AsioDriver::open(&cfg.asio_driver, window)?;
+        // Left alone, ASIO4ALL often picks 44100 Hz and converts from the 48000 Hz of the
+        // device, which can crackle.
+        if cfg.rate == 0 && cfg.asio_driver.to_lowercase().contains("asio4all") {
+            let _ = driver.set_rate(48000);
+        }
         let mut warning = None;
         if cfg.rate != 0
             && let Err(e) = driver.set_rate(cfg.rate)

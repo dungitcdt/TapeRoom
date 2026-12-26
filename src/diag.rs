@@ -5,6 +5,7 @@ use crate::*;
 pub fn run(args: &[String]) -> bool {
     match args.get(1).map(String::as_str) {
         Some("--audio-test") => audio_test(args.get(2)),
+        Some("--monitor-test") => monitor_test(&args[2]),
         Some("--plugin-test") => plugin_test(&args[2], &args[3], args.get(4).and_then(|s| s.parse().ok()).unwrap_or(3)),
         Some("--link-test") => link_test(&args[2..]),
         _ => return false,
@@ -28,6 +29,53 @@ fn audio_test(name: Option<&String>) {
             std::thread::sleep(std::time::Duration::from_secs(2));
             println!("rate {} buffer {} latency {:?} inputs {:?} outputs {:?} rates {:?} warning {:?}", io.rate, io.buffer, io.latency(), io.input_names, io.output_names, io.rates, io.warning);
             println!("samples in 2 s: {}", shared.pos.load(std::sync::atomic::Ordering::Relaxed));
+        }
+    }
+}
+
+/// Diagnostic: listens to the inputs through the engine, in silence and while a quiet 1 kHz
+/// tone plays. A tone that shows up at an input proves that the output reaches the room.
+fn monitor_test(name: &str) {
+    use std::time::Duration;
+    use windows::Win32::System::Com::*;
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let backend = if name == "WASAPI" { audio::Backend::Wasapi } else { audio::Backend::Asio };
+    let cfg = audio::AudioConfig { backend, asio_driver: name.into(), ..Default::default() };
+    let io = match audio::AudioIo::open(&cfg, std::ptr::null_mut(), Default::default()) {
+        Ok(io) => io,
+        Err(e) => return println!("FAILED: {e:#}"),
+    };
+    println!("rate {} buffer {} inputs {:?} outputs {:?}", io.rate, io.buffer, io.input_names, io.output_names);
+    struct Tone(f32, std::sync::Mutex<(f32, [f32; 2], f32, usize)>);
+    impl engine::Fx for Tone {
+        fn latency(&self) -> usize {
+            0
+        }
+        fn process(&self, l: &mut [f32], r: &mut [f32], c: &engine::FxContext) {
+            let mut s = self.1.lock().unwrap();
+            for (l, r) in l.iter_mut().zip(r) {
+                let (sin, cos) = s.0.sin_cos();
+                s.0 = (s.0 + 1000.0 * std::f32::consts::TAU / c.rate as f32) % std::f32::consts::TAU;
+                s.1[0] += *l * sin;
+                s.1[1] += *l * cos;
+                s.2 = s.2.max(l.abs());
+                s.3 += 1;
+                (*l, *r) = (sin * self.0, sin * self.0);
+            }
+        }
+    }
+    for input in 0..io.input_names.len().min(2) {
+        for level in [0.0, 0.1, 0.0, 0.1, 0.0, 0.1] {
+            let probe = std::sync::Arc::new(Tone(level, Default::default()));
+            let t = engine::GTrack { clips: vec![], input: model::Input::Mono(input), monitor: true, trim: 1.0, gain: 1.0, pan: 0.0, fx: vec![probe.clone()], out: engine::Out::Master, sends: vec![], state: engine::StripState::new() };
+            let g = engine::Graph { tracks: vec![t], buses: vec![], dry: engine::StripState::new(), master_fx: vec![], master_gain: 1.0, master: engine::StripState::new(), metronome: false, bpm: 120.0, beats_per_bar: 4, loop_range: None };
+            io.engine.cmd.send(engine::Cmd::Graph(Box::new(g))).unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            *probe.1.lock().unwrap() = Default::default();
+            std::thread::sleep(Duration::from_millis(1500));
+            let s = *probe.1.lock().unwrap();
+            let db = |v: f32| 20.0 * (v + 1e-9).log10();
+            println!("input {input}, tone {level}: {} samples, peak {:.1} dB, 1 kHz {:.1} dB", s.3, db(s.2), db(s.1[0].hypot(s.1[1]) * 2.0 / s.3 as f32));
         }
     }
 }
@@ -57,6 +105,10 @@ fn plugin_test(file: &str, filter: &str, secs: u64) {
                     let s = v.state();
                     v.set_state(&s.0, &s.1);
                     println!("    ok latency {} peak {peak} state {}+{} bytes view {:?}", v.latency(), s.0.len() / 2, s.1.len() / 2, v.create_view().map(|_| ()).map_err(|e| e.to_string()));
+                    // 0 seconds: sound only, no window.
+                    if secs == 0 {
+                        continue;
+                    }
                     let t = std::time::Instant::now();
                     match plugin_window::PluginWindow::open(v.clone(), &p.name, std::ptr::null_mut(), false) {
                         Err(e) => println!("    window FAILED {e:#}"),
@@ -110,7 +162,7 @@ fn link_test(args: &[String]) {
         [exe, ..] => {
             let (link, input) = applink::AppLink::new(exe, 48000);
             let (mut p, h) = engine::Processor::new(48000.0, Default::default());
-            let mut t = engine::GTrack { clips: vec![], input: model::Input::App, monitor: true, gain: 1.0, pan: 0.0, fx: vec![], out: engine::Out::Master, sends: vec![], state: engine::StripState::new() };
+            let mut t = engine::GTrack { clips: vec![], input: model::Input::App, monitor: true, trim: 1.0, gain: 1.0, pan: 0.0, fx: vec![], out: engine::Out::Master, sends: vec![], state: engine::StripState::new() };
             t.gain = 1.0;
             let g = engine::Graph { tracks: vec![t], buses: vec![], dry: engine::StripState::new(), master_fx: vec![], master_gain: 1.0, master: engine::StripState::new(), metronome: false, bpm: 120.0, beats_per_bar: 4, loop_range: None };
             h.cmd.send(engine::Cmd::Graph(Box::new(g))).unwrap();

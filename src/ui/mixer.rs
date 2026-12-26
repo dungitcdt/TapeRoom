@@ -100,9 +100,9 @@ impl App {
             ui.allocate_rect(area, Sense::hover());
             let mut r = child(ui, "racks", area, area);
             ScrollArea::vertical().auto_shrink([false, false]).show(&mut r, |ui| {
-                self.rack(ui, theme, chain);
+                self.rack(ui, theme, chain, false);
                 if let (Chain::Track(id), Kind::Audio) = (chain, kind) {
-                    self.sends(ui, theme, id);
+                    self.sends(ui, theme, id, false);
                 }
             });
         }
@@ -154,22 +154,73 @@ impl App {
         if chain != Chain::Master {
             bg.context_menu(|ui| self.track_menu(ui, key));
         }
+        if let Chain::Track(id) = chain {
+            self.strip_name(ui, theme, id, label, clip);
+        }
         self.drop_effect_on(ui, theme, chain, clip);
+    }
+
+    /// The name at the foot of a strip. A double-click changes it.
+    fn strip_name(&mut self, ui: &mut Ui, theme: &Theme, id: u64, label: Rect, clip: Rect) {
+        let salt = ui.scope_id().with(("strip name", id));
+        if let Some((_, text)) = self.view.rename.as_mut().filter(|(r, _)| *r == id) {
+            ui.painter().with_clip_rect(clip).rect_filled(label, 0, *theme.lcd);
+            let mut field = super::timeline::child(ui, ("rename", id), label.shrink2(vec2(4.0, 2.0)), clip);
+            let edit = TextEdit::singleline(text).id(salt).font(strong(11.0)).frame(Frame::NONE).margin(Margin::ZERO).desired_width(label.width() - 8.0);
+            let mut out = edit.show(&mut field);
+            let started = salt.with("started");
+            if !ui.data(|d| d.get_temp(started).unwrap_or(false)) {
+                ui.data_mut(|d| d.insert_temp(started, true));
+                out.response.request_focus();
+                out.response.scroll_to_me(None);
+                let all = text::CCursorRange::two(text::CCursor::new(0), text::CCursor::new(text.chars().count()));
+                out.state.cursor.set_char_range(Some(all));
+                out.state.store(ui.ctx(), out.response.id);
+            } else if !out.response.has_focus() {
+                ui.data_mut(|d| d.remove::<bool>(started));
+                let name = text.trim().to_string();
+                self.view.rename = None;
+                let cancelled = ui.input(|i| i.key_pressed(Key::Escape));
+                if !cancelled && !name.is_empty() && let Some(t) = self.session.project.track_mut(id) {
+                    t.name = name;
+                }
+            }
+            return;
+        }
+        let r = ui.interact(label.intersect(clip), salt.with("label"), Sense::click());
+        if r.clicked() {
+            self.view.track = Some(id);
+        }
+        if r.double_clicked() && let Some(t) = self.session.project.track_mut(id) {
+            self.view.rename = Some((id, t.name.clone()));
+        }
+        let r = r.on_hover_text(tr("Double-click to rename"));
+        r.context_menu(|ui| self.track_menu(ui, id));
     }
 
     // ---- Effects ----
 
     /// The insert effects of a track or the master.
-    pub fn rack(&mut self, ui: &mut Ui, theme: &Theme, chain: Chain) {
+    pub fn rack(&mut self, ui: &mut Ui, theme: &Theme, chain: Chain, folds: bool) {
         ui.spacing_mut().item_spacing.y = 2.0;
         let width = ui.available_width();
+        let count = self.session.chain_mut(chain).map_or(0, |c| c.len());
+        let mut open = true;
         ui.horizontal(|ui| {
-            caption(ui, theme, tr("Effects"));
+            if folds {
+                open = self.fold(ui, theme, "effects", tr("Effects"), count);
+            } else {
+                caption(ui, theme, tr("Effects"));
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let r = tool_button(ui, theme, Glyph::Font(icon::ADD), None, vec2(16.0, 14.0), tr("Add effect"));
                 Popup::menu(&r).show(|ui| self.effect_menu(ui, chain));
             });
         });
+        if !open {
+            ui.add_space(3.0);
+            return;
+        }
         let slots = self.session.chain_mut(chain).cloned().unwrap_or_default();
         let (mut open, mut remove, mut toggle, mut resize, mut swap) = (None, None, None, None, None);
         for (i, slot) in slots.iter().enumerate() {
@@ -296,13 +347,20 @@ impl App {
 
     // ---- Routing ----
 
-    pub fn sends(&mut self, ui: &mut Ui, theme: &Theme, id: u64) {
+    pub fn sends(&mut self, ui: &mut Ui, theme: &Theme, id: u64, folds: bool) {
         ui.spacing_mut().item_spacing.y = 2.0;
         let buses: Vec<(u64, String)> = self.session.project.buses().map(|b| (b.id, b.name.clone())).collect();
         let mut new_bus = false;
         let Some(track) = self.session.project.track_mut(id) else { return };
+        let count = track.sends.len();
+        let mut open = true;
         ui.horizontal(|ui| {
-            caption(ui, theme, tr("Sends"));
+            if folds {
+                open = self.fold(ui, theme, "sends", tr("Sends"), count);
+            } else {
+                caption(ui, theme, tr("Sends"));
+            }
+            let Some(track) = self.session.project.track_mut(id) else { return };
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let r = tool_button(ui, theme, Glyph::Font(icon::ADD), None, vec2(16.0, 14.0), tr("Add send"));
                 Popup::menu(&r).show(|ui| {
@@ -318,8 +376,9 @@ impl App {
                 });
             });
         });
+        let Some(track) = self.session.project.track_mut(id) else { return };
         let mut remove = None;
-        for (i, send) in track.sends.iter_mut().enumerate() {
+        for (i, send) in track.sends.iter_mut().enumerate().filter(|_| open) {
             let Some((_, name)) = buses.iter().find(|(b, _)| *b == send.to) else { continue };
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 17.0), Sense::hover());
             let r = ui.interact(rect, ui.scope_id().with(("send", i)), Sense::click_and_drag());

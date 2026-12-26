@@ -163,7 +163,7 @@ impl App {
 
         let area = rect.with_min_x(mark.right() + 6.0);
         let mut left = child(ui, "menus", area.shrink2(vec2(0.0, 4.0)), area);
-        let menus_end = self.menus(&mut left) + 6.0;
+        let menus_end = if self.start { area.left() } else { self.menus(&mut left) + 6.0 };
 
         let buttons = rect.right() - 3.0 * BUTTON;
         let area = Rect::from_min_max(pos2(buttons - 96.0, rect.top()), pos2(buttons - 6.0, rect.bottom()));
@@ -178,7 +178,8 @@ impl App {
         let free = Rangef::new(menus_end + 8.0, area.left() - 8.0);
         let star = if self.session.unsaved() { "* " } else { "" };
         let ink = if focused { *theme.text } else { *theme.text_dim };
-        let name = p.layout_no_wrap(format!("{star}{}", self.project_name()), FontId::proportional(12.0), ink);
+        let title = if self.start { "TapeRoom".to_string() } else { format!("{star}{}", self.project_name()) };
+        let name = p.layout_no_wrap(title, FontId::proportional(12.0), ink);
         let half = name.size().x / 2.0;
         let x = if free.min + half <= free.max - half { rect.center().x.clamp(free.min + half, free.max - half) } else { free.min + half };
         let clip = Rect::from_x_y_ranges(free, rect.y_range());
