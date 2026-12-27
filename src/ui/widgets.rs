@@ -73,6 +73,7 @@ pub enum Glyph {
     Punch,
     PreRoll,
     Return,
+    SnapPlayhead,
     Font(&'static str),
 }
 
@@ -137,6 +138,14 @@ pub fn draw_glyph(p: &Painter, c: Pos2, glyph: Glyph, size: f32, ink: Color32) {
             });
             p.add(Shape::line(std::iter::once(at(-1.0, -3.6)).chain(turn).chain([at(-3.2, 3.2)]).collect(), line));
             p.add(Shape::line(vec![at(-0.8, 0.6), at(-3.6, 3.2), at(-0.8, 5.8)], line));
+        }
+        Glyph::SnapPlayhead => {
+            // The playhead on the middle one of three lines.
+            p.add(Shape::convex_polygon(vec![at(-3.6, -6.2), at(3.6, -6.2), at(0.0, -1.8)], ink, Stroke::NONE));
+            p.line_segment([at(0.0, -3.0), at(0.0, 6.2)], line);
+            for x in [-5.4, 5.4] {
+                p.line_segment([at(x, 0.4), at(x, 6.2)], line);
+            }
         }
         Glyph::Font(s) => {
 

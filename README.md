@@ -48,7 +48,7 @@ Double-click a sung clip to see its notes. Drag one to where it belongs, or pres
 | | |
 | --- | --- |
 | **Record** | ASIO (including ASIO4ALL) and Windows audio · takes and loop recording · punch in and out · count-in · sound of another program as a track · unsaved work offered again after a crash |
-| **Edit** | Trim, split, fade, crossfade · clip gain and normalize · key and speed apart from each other · cut silence · key detection · markers · tempo changes |
+| **Edit** | Trim, split, fade, crossfade · clip gain and normalize · key and speed apart from each other · cut silence · merge clips · key detection · markers · tempo changes |
 | **Mix** | Buses and sends · track groups · automation of volume, pan and every effect setting · sidechain · presets and effect chains · freezing tracks · VST3 effects with latency compensation |
 | **Finish** | LUFS meter · export at streaming loudness · WAV, FLAC, MP3 · one file per track · video with your mix as its sound |
 | **Look** | Dark, light and gradient themes · compact layout · wallpapers · any installed font · your own themes and languages |
@@ -103,6 +103,8 @@ ASIO takes over the sound card, so other programs go silent. TapeRoom can bring 
 1. Choose **Track > App audio** and pick the program.
 2. In the Windows sound settings, set that program's output to a different device, such as your monitor, and turn that device down. The program needs a working output to play into, and TapeRoom still receives the full sound.
 
+TapeRoom tells you when the program has no output left to play into. With a single sound card, choose Windows (WASAPI) as the driver type instead.
+
 The sound arrives on its own track, where it can be mixed, given effects or recorded.
 
 ### Recording several takes
@@ -120,7 +122,9 @@ The sound arrives on its own track, where it can be mixed, given effects or reco
 
 ### Cutting out silence
 
-Select the clips, right-click and choose **Cut silence**. The parts to be removed are shown dark. What is cut is only hidden: drag the edge of a clip to bring it back.
+Select the clips, right-click and choose **Cut silence**. The parts to be removed are shown dark. What is cut is only hidden: drag the edge of a clip to bring it back. **Fade both ends** lets every part fade in and out.
+
+To turn clips into one again, select them, right-click and choose **Merge into one clip**, or right-click the track and choose **Merge all clips into one**. Fades, volume, key and changed notes become part of the new sound. Muted clips are left alone.
 
 ### Automation
 
@@ -163,6 +167,7 @@ This works for one voice at a time, not for a finished mix or a choir.
 | Ctrl+wheel | Zoom at the pointer |
 | Drag in the strip above the bar numbers | Set the loop |
 | Alt while dragging | Ignore the grid |
+| The playhead button beside the magnet | Snap the playhead to the grid, or let it follow the pointer (at first) |
 | Ctrl+Z / Ctrl+Y | Undo, redo |
 | Ctrl+D | Duplicate the clip |
 | Ctrl+I | Import audio or video |

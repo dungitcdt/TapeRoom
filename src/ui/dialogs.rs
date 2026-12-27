@@ -310,6 +310,11 @@ impl App {
                 LinkState::Connected => ui.colored_label(*self.theme.play, trf("Connected to {}.", &[&name])),
                 LinkState::Waiting => ui.label(trf("Waiting for {} to start.", &[&name])),
                 LinkState::Failed => ui.colored_label(*self.theme.record, format!("{name}: {}", link.error())),
+                LinkState::Blocked => {
+                    let (what, help) = link.advice();
+                    ui.colored_label(*self.theme.record, what);
+                    ui.label(help)
+                }
             };
         }
         ui.separator();

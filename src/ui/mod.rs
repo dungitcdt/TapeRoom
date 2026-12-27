@@ -203,6 +203,10 @@ impl App {
 
 
     fn request(&mut self, next: Pending) {
+        if next == Pending::Quit && let Some(why) = self.session.busy() {
+            self.session.messages.push(why.into());
+            return;
+        }
         if self.session.unsaved() {
             self.dialog = Some(Dialog::Confirm(next));
         } else {
@@ -468,9 +472,6 @@ impl App {
                 if item(ui, true, tr("Save as template..."), "") {
                     self.ask_name(Naming::Template);
                 }
-                if item(ui, true, tr("Start screen"), "") {
-                    self.request(Pending::Start);
-                }
                 ui.separator();
                 if item(ui, true, tr("Import audio or video..."), "Ctrl+I") {
                     self.import();
@@ -479,6 +480,9 @@ impl App {
                     self.dialog = Some(Dialog::Export);
                 }
                 ui.separator();
+                if item(ui, true, tr("Close"), "") {
+                    self.request(Pending::Start);
+                }
                 if item(ui, true, tr("Exit"), "") {
                     self.request(Pending::Quit);
                 }
@@ -574,6 +578,10 @@ impl App {
             let on = self.view.snap.then_some(*theme.accent);
             if tool_button(ui, &theme, Glyph::Magnet, on, size, tr("Snap to grid. Hold Alt to move freely.")).clicked() {
                 self.view.snap = !self.view.snap;
+            }
+            let snap = &mut self.session.config.snap_playhead;
+            if tool_button(ui, &theme, Glyph::SnapPlayhead, snap.then_some(*theme.accent), size, tr("Snap the playhead to the grid too")).clicked() {
+                *snap = !*snap;
             }
             let name = |i: usize| match timeline::GRIDS[i].0 {
                 "Auto" => tr("Auto"),
@@ -1293,6 +1301,15 @@ mod tests {
         (0..3).for_each(|_| s.frame(vec![]));
         s.key(Key::Z, Modifiers::COMMAND);
         assert_eq!((s.clips(0).len(), s.clips(0)[0].id, s.clips(0)[0].fade_out), (1, id, 0.3));
+        // With fades of the wanted length.
+        s.app.view.clips = vec![id];
+        s.app.open_silence();
+        s.app.quiet.fade = 0.25;
+        (0..3).for_each(|_| s.frame(vec![]));
+        s.find("Fade both ends");
+        s.click("Cut");
+        let fades: Vec<_> = s.clips(0).iter().map(|c| (c.fade_in, c.fade_out)).collect();
+        assert_eq!(fades, [(0.25, 0.25); 2]);
     }
 
     #[test]
@@ -1320,6 +1337,42 @@ mod tests {
             }
         }
         crate::i18n::set_language("en");
+    }
+
+    #[test]
+    fn a_track_is_sent_to_a_bus_from_its_menu() {
+        let mut s = with_two_tracks();
+        s.click("Add bus");
+        let bus = s.app.session.project.buses().next().unwrap();
+        let (bus, name) = (bus.id, bus.name.clone());
+        let sends = |s: &Screen| s.app.session.project.tracks[0].sends.iter().map(|t| t.to).collect::<Vec<_>>();
+        // The names of the track in the header and of the bus in the menu, which is drawn last.
+        let choose = |s: &mut Screen, item: &str| {
+            s.app.view.track = None;
+            let track = s.app.session.project.tracks[0].name.clone();
+            let at = s.texts.iter().filter(|(t, _)| *t == track).min_by(|a, b| a.1.top().total_cmp(&b.1.top())).unwrap().1.center();
+            s.frame(vec![Event::PointerMoved(at)]);
+            for pressed in [true, false] {
+                s.frame(vec![Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE }]);
+            }
+            (0..3).for_each(|_| s.frame(vec![]));
+            let at = s.find("Send");
+            s.frame(vec![Event::PointerMoved(at)]);
+            (0..30).for_each(|_| s.frame(vec![]));
+            let at = s.texts.iter().rfind(|(t, _)| t == item).unwrap().1.center();
+            s.frame(vec![Event::PointerMoved(at)]);
+            s.button(at, true);
+            s.button(at, false);
+            s.key(Key::Escape, Modifiers::NONE);
+            (0..30).for_each(|_| s.frame(vec![]));
+        };
+        choose(&mut s, &name);
+        assert_eq!(sends(&s), [bus]);
+        choose(&mut s, &name);
+        assert!(sends(&s).is_empty());
+        choose(&mut s, "New bus");
+        let new = s.app.session.project.buses().last().unwrap().id;
+        assert!(new != bus && sends(&s) == [new]);
     }
 
     #[test]
@@ -1483,6 +1536,31 @@ mod tests {
         assert_eq!(s.app.view.left, left);
         s.drag(bar(&s, true).left_center() + vec2(2.0, 0.0), vec2(-2000.0, 0.0));
         assert_eq!(s.app.view.left, 0.0);
+    }
+
+    #[test]
+    fn an_effect_is_removed_on_the_track() {
+        let mut s = with_two_tracks();
+        let id = s.app.session.project.tracks[0].id;
+        for kind in [crate::fx::Kind::Eq, crate::fx::Kind::Reverb] {
+            s.app.session.add_builtin(Chain::Track(id), kind);
+        }
+        // Then the header of the track is the only place that shows them.
+        (s.app.show_inspector, s.app.show_mixer, s.app.show_browser) = (false, false, false);
+        (0..3).for_each(|_| s.frame(vec![]));
+        let names = |s: &Screen| s.app.session.project.tracks[0].plugins.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        let all = names(&s);
+        let at = s.find(&all[0]);
+        s.frame(vec![Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            s.frame(vec![Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE }]);
+        }
+        (0..3).for_each(|_| s.frame(vec![]));
+        assert!(!s.texts.iter().any(|(t, _)| t == "Rename"), "this is the menu of the effect, not of the track");
+        s.click("Remove");
+        assert_eq!(names(&s), all[1..]);
+        s.key(Key::Z, Modifiers::COMMAND);
+        assert_eq!(names(&s), all);
     }
 
     #[test]
@@ -1961,6 +2039,74 @@ mod tests {
         assert!((s.app.session.position() - 8.0).abs() < 0.01);
         s.app.session.config.return_on_stop = false;
         s.frame(vec![]);
+    }
+
+    #[test]
+    fn the_playhead_follows_the_pointer() {
+        let mut s = with_two_tracks();
+        // Zoomed out so far that only bars have lines, 52 pixels apart.
+        s.app.view.zoom = 26.0;
+        (0..2).for_each(|_| s.frame(vec![]));
+        let bar = s.app.view.bars[0];
+        let y = s.find("0:00").y;
+        let at = |x: f32| pos2(bar.left() + x, y);
+        s.frame(vec![Event::PointerMoved(at(100.0))]);
+        s.button(at(100.0), true);
+        for x in 100..260 {
+            s.frame(vec![Event::PointerMoved(at(x as f32))]);
+            let shown = s.app.session.position() * 26.0;
+            assert!((shown - x as f64).abs() < 0.1, "pointer {x}, playhead {shown}");
+        }
+        s.button(at(259.0), false);
+        // Or only from bar to bar, if wanted.
+        s.app.session.config.snap_playhead = true;
+        s.frame(vec![Event::PointerMoved(at(230.0))]);
+        s.button(at(230.0), true);
+        s.button(at(230.0), false);
+        assert!((s.app.session.position() - 8.0).abs() < 0.01, "{}", s.app.session.position());
+        s.app.session.config.snap_playhead = false;
+        s.frame(vec![]);
+    }
+
+    #[test]
+    fn the_program_stays_open_while_it_plays() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut s = with_two_tracks();
+        s.app.session.project.bpm = 90.0;
+        s.app.session.shared.playing.store(true, Relaxed);
+        s.frame(vec![]);
+        s.app.request(Pending::Quit);
+        (0..3).for_each(|_| s.frame(vec![]));
+        s.find("Stop playing before closing TapeRoom.");
+        assert!(s.app.dialog.is_none());
+        // A driver that hangs must not keep it open for ever.
+        s.app.session.stop();
+        s.frame(vec![]);
+        s.app.request(Pending::Quit);
+        assert!(s.app.dialog == Some(Dialog::Confirm(Pending::Quit)));
+        s.app.session.shared.playing.store(false, Relaxed);
+    }
+
+    #[test]
+    fn close_leads_to_the_start_screen() {
+        let mut s = with_two_tracks();
+        for name in ["File", "Close"] {
+            s.click(name);
+            (0..3).for_each(|_| s.frame(vec![]));
+        }
+        assert!(s.app.start && s.clips(0).is_empty() && s.app.session.path.is_none());
+        // Changes are not thrown away without asking.
+        s.app.begin(Project::default());
+        s.app.session.project.bpm = 90.0;
+        (0..3).for_each(|_| s.frame(vec![]));
+        for name in ["File", "Close"] {
+            s.click(name);
+            (0..3).for_each(|_| s.frame(vec![]));
+        }
+        assert!(!s.app.start && s.app.session.project.bpm == 90.0);
+        s.click("Don't save");
+        (0..3).for_each(|_| s.frame(vec![]));
+        assert!(s.app.start);
     }
 
     #[test]

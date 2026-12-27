@@ -4,12 +4,13 @@
 //! holds the speakers, as long as the program itself has somewhere to play.
 
 use crate::engine::Link;
+use crate::i18n::{tr, trf};
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0};
@@ -19,6 +20,9 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, Ref, implement};
+
+/// Silence after which it is checked whether the program can play at all.
+const PATIENCE: Duration = Duration::from_secs(3);
 
 struct Process {
     parent: u32,
@@ -72,6 +76,48 @@ fn audio_pids() -> Result<Vec<u32>> {
         }
     }
     Ok(pids)
+}
+
+/// What Windows offers a program to play into.
+#[derive(Clone, Default, Debug)]
+struct Outputs {
+    /// The usual output is held by ASIO or an exclusive program.
+    default_taken: bool,
+    /// Names of the outputs that can be used.
+    free: Vec<String>,
+}
+
+fn outputs() -> Result<Outputs> {
+    let mut found = Outputs::default();
+    unsafe {
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        // Opening a stream, without starting it, is the only way to find out.
+        let taken = |d: &IMMDevice| -> windows::core::Result<bool> {
+            let client: IAudioClient = d.Activate(CLSCTX_ALL, None)?;
+            let format = client.GetMixFormat()?;
+            let opened = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 0, 0, format, None);
+            CoTaskMemFree(Some(format as *const _));
+            Ok(opened.is_err_and(|e| e.code() == AUDCLNT_E_DEVICE_IN_USE))
+        };
+        found.default_taken = devices.GetDefaultAudioEndpoint(eRender, eMultimedia).and_then(|d| taken(&d)).unwrap_or(false);
+        let list = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        for i in 0..list.GetCount()? {
+            let device = list.Item(i)?;
+            if !taken(&device).unwrap_or(false) {
+                let name = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
+                found.free.push(device.OpenPropertyStore(STGM_READ)?.GetValue(&name)?.to_string());
+            }
+        }
+    }
+    Ok(found)
+}
+
+impl Outputs {
+    /// Whether a silent program is likely silent because it cannot play. One
+    /// that was heard before has found an output and is merely paused.
+    fn keep_silent(&self, heard: bool) -> bool {
+        self.free.is_empty() || self.default_taken && !heard
+    }
 }
 
 fn window_pids() -> Vec<u32> {
@@ -131,6 +177,8 @@ pub enum LinkState {
     Waiting,
     Connected,
     Failed,
+    /// Connected, but the program seems to have no output to play into.
+    Blocked,
 }
 
 /// Follows a program by name: connects when it starts and reconnects if it is
@@ -139,7 +187,11 @@ pub struct AppLink {
     pub exe: String,
     state: Arc<AtomicU8>,
     error: Arc<Mutex<String>>,
+    /// Outputs the program could use instead.
+    free: Arc<Mutex<Vec<String>>>,
     quit: Arc<AtomicBool>,
+    /// The user has been told that the program cannot play.
+    pub told: bool,
 }
 
 impl AppLink {
@@ -150,15 +202,17 @@ impl AppLink {
             exe: exe.into(),
             state: Arc::default(),
             error: Arc::default(),
+            free: Arc::default(),
             quit: Arc::default(),
+            told: false,
         };
-        let (exe, state, error, quit) = (exe.to_string(), link.state.clone(), link.error.clone(), link.quit.clone());
+        let (exe, state, error, free, quit) = (exe.to_string(), link.state.clone(), link.error.clone(), link.free.clone(), link.quit.clone());
         std::thread::spawn(move || {
             let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             while !quit.load(Relaxed) {
                 let all = processes();
                 if let Some(pid) = all.iter().find(|(_, p)| p.exe.eq_ignore_ascii_case(&exe)).map(|(pid, _)| root(&all, *pid))
-                    && let Err(e) = capture(pid, rate, &mut out, &state, &quit)
+                    && let Err(e) = capture(pid, rate, &mut out, &state, &free, &quit)
                 {
                     *error.lock().unwrap() = format!("{e:#}");
                     state.store(LinkState::Failed as u8, Relaxed);
@@ -179,7 +233,23 @@ impl AppLink {
         match self.state.load(Relaxed) {
             0 => LinkState::Waiting,
             1 => LinkState::Connected,
+            3 => LinkState::Blocked,
             _ => LinkState::Failed,
+        }
+    }
+
+    /// Why the program cannot be heard, and what helps.
+    pub fn advice(&self) -> (String, String) {
+        let name = App::label(&self.exe);
+        match self.free.lock().unwrap().first() {
+            None => (
+                trf("{} has no output to play into, because ASIO has taken your sound card.", &[&name]),
+                tr("Connect another output, such as headphones or a monitor with speakers. Or choose Windows (WASAPI) as the driver type in the audio settings.").into(),
+            ),
+            Some(other) => (
+                trf("No sound from {} yet. It may be trying to play into the sound card that ASIO has taken.", &[&name]),
+                trf("In Windows sound settings, set the output of {} to {}, then start playing again.", &[&name, other]),
+            ),
         }
     }
 
@@ -257,7 +327,7 @@ fn activate(pid: u32) -> Result<IAudioClient> {
 }
 
 /// Copies sound until the program ends or the link is dropped.
-fn capture(pid: u32, rate: u32, out: &mut rtrb::Producer<f32>, state: &AtomicU8, quit: &AtomicBool) -> Result<()> {
+fn capture(pid: u32, rate: u32, out: &mut rtrb::Producer<f32>, state: &AtomicU8, free: &Mutex<Vec<String>>, quit: &AtomicBool) -> Result<()> {
     let client = activate(pid)?;
     let format = WAVEFORMATEX {
         wFormatTag: 3, // 32-bit float
@@ -278,7 +348,16 @@ fn capture(pid: u32, rate: u32, out: &mut rtrb::Producer<f32>, state: &AtomicU8,
         let process = Owned(OpenProcess(PROCESS_SYNCHRONIZE, false, pid)?);
         client.Start()?;
         state.store(LinkState::Connected as u8, Relaxed);
+        let (mut heard, mut quiet_since) = (false, Instant::now());
         while !quit.load(Relaxed) {
+            if quiet_since.elapsed() > PATIENCE {
+                quiet_since = Instant::now();
+                if let Ok(o) = outputs() {
+                    let blocked = o.keep_silent(heard);
+                    *free.lock().unwrap() = o.free;
+                    state.store(if blocked { LinkState::Blocked } else { LinkState::Connected } as u8, Relaxed);
+                }
+            }
             // Time out regularly: a silent program sends nothing at all.
             if WaitForSingleObject(event.0, 200) != WAIT_OBJECT_0 {
                 if WaitForSingleObject(process.0, 0) == WAIT_OBJECT_0 {
@@ -295,8 +374,13 @@ fn capture(pid: u32, rate: u32, out: &mut rtrb::Producer<f32>, state: &AtomicU8,
                         let _ = out.push(0.0);
                     }
                 } else {
+                    let sound = std::slice::from_raw_parts(data.cast::<f32>(), n);
+                    if sound.iter().any(|s| *s != 0.0) {
+                        (heard, quiet_since) = (true, Instant::now());
+                        state.store(LinkState::Connected as u8, Relaxed);
+                    }
                     // If the engine is not reading, newer sound is dropped whole.
-                    let _ = out.push_entire_slice(std::slice::from_raw_parts(data.cast::<f32>(), n));
+                    let _ = out.push_entire_slice(sound);
                 }
                 reader.ReleaseBuffer(frames)?;
             }
@@ -304,4 +388,21 @@ fn capture(pid: u32, rate: u32, out: &mut rtrb::Producer<f32>, state: &AtomicU8,
         let _ = client.Stop();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_program_that_cannot_play_is_reported() {
+        let o = |default_taken, free: &[&str]| Outputs { default_taken, free: free.iter().map(|s| s.to_string()).collect() };
+        // Nothing is left to play into, whatever was heard before.
+        assert!(o(true, &[]).keep_silent(false) && o(true, &[]).keep_silent(true));
+        // Another output is there, but the program was never heard.
+        assert!(o(true, &["Monitor"]).keep_silent(false));
+        // It found the other output and is paused, or nothing is taken.
+        assert!(!o(true, &["Monitor"]).keep_silent(true));
+        assert!(!o(false, &["Speakers"]).keep_silent(false));
+    }
 }

@@ -163,6 +163,7 @@ impl App {
                     LinkState::Connected => (Some(true), trf("Connected to {}.", &[&name])),
                     LinkState::Waiting => (None, trf("Waiting for {} to start.", &[&name])),
                     LinkState::Failed => (Some(false), l.error()),
+                    LinkState::Blocked => (Some(false), l.advice().0),
                 }
             }
             None => (None, tr("Not connected").to_string()),

@@ -282,8 +282,7 @@ impl App {
             return;
         }
         let slots = self.session.chain_mut(chain).cloned().unwrap_or_default();
-        let (mut open, mut remove, mut toggle, mut resize, mut swap) = (None, None, None, None, None);
-        let mut wish = None;
+        let (mut open, mut toggle) = (None, None);
         let top = ui.cursor().top();
         let moving = moving(ui.ctx());
         let mut rows = vec![];
@@ -318,32 +317,7 @@ impl App {
                 Some(e) => e.clone(),
                 None => format!("{}\n{}", slot.name, tr("Click to open, drag to move. Right-click for more.")),
             });
-            context(&r).show(|ui| {
-                if ui.button(if slot.bypass { tr("Turn on") } else { tr("Bypass") }).clicked() {
-                    toggle = Some(i);
-                }
-                if fx::Kind::from_id(&slot.cid).is_none() {
-                    let mut original = self.session.config.original_size.contains(&slot.cid);
-                    let tip = tr("Choose this if the plugin looks blurry on a high-resolution screen.");
-                    if check_item(ui, &mut original, tr("Original window size (sharpest)")).on_hover_text(tip).clicked() {
-                        resize = Some(slot.uid);
-                    }
-                }
-                ui.menu_button(tr("Presets"), |ui| {
-                    if let Some(w) = super::effects::preset_menu(ui, &self.presets, slot) {
-                        wish = Some((slot.uid, w));
-                    }
-                });
-                if i > 0 && ui.button(tr("Move up")).clicked() {
-                    swap = Some((i, i - 1));
-                }
-                if i + 1 < slots.len() && ui.button(tr("Move down")).clicked() {
-                    swap = Some((i, i + 1));
-                }
-                if ui.button(tr("Remove")).clicked() {
-                    remove = Some(i);
-                }
-            });
+            context(&r).show(|ui| self.slot_menu(ui, chain, slot.uid));
         }
         if let Some(at) = dragged_effect_at(ui.ctx(), zone) {
             let clip = ui.clip_rect();
@@ -357,27 +331,43 @@ impl App {
                 ui.add_space(3.0);
             }
         }
-        if let Some((uid, wish)) = wish {
-            self.preset_wish(uid, wish);
-        }
         if let Some(uid) = open {
             self.open_effect(uid);
         }
-        if let Some(uid) = resize {
-            self.session.toggle_original_size(uid);
-        }
-        if let Some(slots) = self.session.chain_mut(chain) {
-            if let Some(i) = toggle {
-                slots[i].bypass = !slots[i].bypass;
-            }
-            if let Some((a, b)) = swap {
-                slots.swap(a, b);
-            }
-            if let Some(i) = remove {
-                slots.remove(i);
-            }
+        if let (Some(i), Some(slots)) = (toggle, self.session.chain_mut(chain)) {
+            slots[i].bypass = !slots[i].bypass;
         }
         ui.add_space(3.0);
+    }
+
+    /// What can be done with one effect, wherever it is shown.
+    pub fn slot_menu(&mut self, ui: &mut Ui, chain: Chain, uid: u64) {
+        let Some(slots) = self.session.chain_mut(chain) else { return };
+        let Some(i) = slots.iter().position(|s| s.uid == uid) else { return };
+        if ui.button(if slots[i].bypass { tr("Turn on") } else { tr("Bypass") }).clicked() {
+            slots[i].bypass = !slots[i].bypass;
+        }
+        let (slot, count) = (slots[i].clone(), slots.len());
+        if fx::Kind::from_id(&slot.cid).is_none() {
+            let mut original = self.session.config.original_size.contains(&slot.cid);
+            let tip = tr("Choose this if the plugin looks blurry on a high-resolution screen.");
+            if check_item(ui, &mut original, tr("Original window size (sharpest)")).on_hover_text(tip).clicked() {
+                self.session.toggle_original_size(uid);
+            }
+        }
+        let wish = ui.menu_button(tr("Presets"), |ui| super::effects::preset_menu(ui, &self.presets, &slot));
+        if let Some(wish) = wish.inner.flatten() {
+            self.preset_wish(uid, wish);
+        }
+        let to = [(i > 0, tr("Move up"), i.wrapping_sub(1)), (i + 1 < count, tr("Move down"), i + 1)];
+        for (_, name, to) in to.into_iter().filter(|(can, ..)| *can) {
+            if ui.button(name).clicked() && let Some(slots) = self.session.chain_mut(chain) {
+                slots.swap(i, to);
+            }
+        }
+        if ui.button(tr("Remove")).clicked() && let Some(slots) = self.session.chain_mut(chain) {
+            slots.retain(|s| s.uid != uid);
+        }
     }
 
     pub fn effect_menu(&mut self, ui: &mut Ui, chain: Chain) {
@@ -464,10 +454,33 @@ impl App {
 
     // ---- Routing ----
 
+    /// The buses a track can feed, those it feeds already with a tick.
+    pub fn send_menu(&mut self, ui: &mut Ui, id: u64) {
+        let project = &mut self.session.project;
+        let buses: Vec<(u64, String)> = project.buses().map(|b| (b.id, b.name.clone())).collect();
+        let Some(track) = project.track_mut(id) else { return };
+        let full = track.sends.len() >= MAX_SENDS;
+        for (bus, name) in buses {
+            let mut on = track.sends.iter().any(|s| s.to == bus);
+            if ui.add_enabled_ui(on || !full, |ui| check_item(ui, &mut on, name)).inner.changed() {
+                if on {
+                    track.sends.push(SendTo { to: bus, db: -12.0 });
+                } else {
+                    track.sends.retain(|s| s.to != bus);
+                }
+            }
+        }
+        if ui.add_enabled(!full, Button::new(tr("New bus"))).clicked() {
+            let to = project.add_bus().id;
+            if let Some(t) = project.track_mut(id) {
+                t.sends.push(SendTo { to, db: -12.0 });
+            }
+        }
+    }
+
     pub fn sends(&mut self, ui: &mut Ui, theme: &Theme, id: u64, folds: bool) {
         ui.spacing_mut().item_spacing.y = 2.0;
         let buses: Vec<(u64, String)> = self.session.project.buses().map(|b| (b.id, b.name.clone())).collect();
-        let mut new_bus = false;
         let Some(track) = self.session.project.track_mut(id) else { return };
         let count = track.sends.len();
         let mut open = true;
@@ -477,20 +490,9 @@ impl App {
             } else {
                 caption(ui, theme, tr("Sends"));
             }
-            let Some(track) = self.session.project.track_mut(id) else { return };
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let r = tool_button(ui, theme, Glyph::Font(icon::ADD), None, vec2(16.0, 14.0), tr("Add send"));
-                menu(&r).show(|ui| {
-                    for (bus, name) in &buses {
-                        let used = track.sends.iter().any(|s| s.to == *bus) || track.sends.len() >= MAX_SENDS;
-                        if ui.add_enabled(!used, Button::new(name)).clicked() {
-                            track.sends.push(SendTo { to: *bus, db: -12.0 });
-                        }
-                    }
-                    if ui.button(tr("New bus")).clicked() {
-                        new_bus = true;
-                    }
-                });
+                menu(&r).show(|ui| self.send_menu(ui, id));
             });
         });
         let Some(track) = self.session.project.track_mut(id) else { return };
@@ -523,12 +525,6 @@ impl App {
         }
         if let Some(i) = remove {
             track.sends.remove(i);
-        }
-        if new_bus {
-            let to = self.session.project.add_bus().id;
-            if let Some(t) = self.session.project.track_mut(id).filter(|t| t.sends.len() < MAX_SENDS) {
-                t.sends.push(SendTo { to, db: -12.0 });
-            }
         }
         ui.add_space(3.0);
     }

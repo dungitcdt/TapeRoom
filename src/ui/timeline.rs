@@ -171,9 +171,10 @@ impl View {
     }
 
     pub fn snapped(&self, t: f64, p: &Project, free: bool) -> f64 {
-        if !self.snap || free {
-            return t.max(0.0);
-        }
+        if self.snap && !free { self.on_grid(t, p) } else { t.max(0.0) }
+    }
+
+    fn on_grid(&self, t: f64, p: &Project) -> f64 {
         let beats = match GRIDS[self.grid].1 {
             None => self.lines(p),
             Some(0.0) => p.beats_per_bar as f64,
@@ -463,6 +464,12 @@ impl App {
         }
     }
 
+    /// Where a click or drag puts the playhead. It has a setting of its own, since
+    /// clips are mostly wanted on the grid and the playhead mostly is not.
+    fn playhead_at(&self, t: f64, free: bool) -> f64 {
+        if self.session.config.snap_playhead && !free { self.view.on_grid(t, &self.session.project) } else { t.max(0.0) }
+    }
+
     fn ruler(&mut self, ui: &mut Ui, theme: &Theme, rect: Rect) {
         let strip = rect.with_max_y(rect.top() + STRIP);
         let p = ui.painter().with_clip_rect(rect);
@@ -508,7 +515,8 @@ impl App {
         self.view.scrubbing |= r.dragged();
         if let Some(at) = r.interact_pointer_pos() {
             let project = &self.session.project;
-            let t = self.view.snapped(self.view.time(rect, at.x.clamp(rect.left(), rect.right())), project, free);
+            let here = self.view.time(rect, at.x.clamp(rect.left(), rect.right()));
+            let (t, playhead) = (self.view.snapped(here, project, free), self.playhead_at(here, free));
             let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(at);
             let looping = shift || strip.y_range().contains(origin.y);
             if r.drag_started() && looping {
@@ -529,7 +537,7 @@ impl App {
                     project.looping = true;
                 }
             } else if r.clicked() || r.is_pointer_button_down_on() && !looping {
-                self.session.seek(t);
+                self.session.seek(playhead);
             }
         }
         if !r.is_pointer_button_down_on() {
@@ -912,7 +920,8 @@ impl App {
                 open = Some(slot.uid);
             }
             pr.on_hover_text(if slot.bypass { tr("Turn on") } else { tr("Bypass") });
-            r.on_hover_text(&slot.name);
+            let r = r.on_hover_text(format!("{}\n{}", slot.name, tr("Click to open, drag to move. Right-click for more.")));
+            context(&r).show(|ui| self.slot_menu(ui, Chain::Track(id), slot.uid));
         }
         let hidden = slots.len() - places.len();
         if hidden > 0 && let Some(last) = places.last() {
@@ -993,6 +1002,11 @@ impl App {
         }
         ui.menu_button(tr("Add effect"), |ui| self.effect_menu(ui, crate::session::Chain::Track(id)));
         if audio {
+            ui.menu_button(tr("Send"), |ui| self.send_menu(ui, id));
+            let clips: Vec<u64> = self.session.project.track_mut(id).iter().flat_map(|t| &t.clips).filter(|c| !c.muted).map(|c| c.id).collect();
+            if ui.add_enabled(clips.len() > 1, Button::new(tr("Merge all clips into one"))).clicked() {
+                self.session.merge_clips(&clips);
+            }
             let frozen = self.session.project.track_mut(id).is_some_and(|t| t.frozen.is_some());
             if frozen && ui.button(tr("Unfreeze")).clicked() {
                 self.session.project.track_mut(id).unwrap().frozen = None;
@@ -1024,7 +1038,7 @@ impl App {
             self.view.track = Some(id);
             if let Some(at) = bg.interact_pointer_pos() {
                 let t = self.view.time(lanes, at.x);
-                self.session.seek(self.view.snapped(t, &self.session.project, free));
+                self.session.seek(self.playhead_at(t, free));
             }
         }
         if self.view.tool == Tool::Select {
@@ -1306,7 +1320,7 @@ impl App {
                 self.view.track = Some(track.id);
                 if let Some(at) = r.interact_pointer_pos().filter(|_| !add) {
                     let t = self.view.time(lanes, at.x);
-                    self.session.seek(self.view.snapped(t, &self.session.project, free));
+                    self.session.seek(self.playhead_at(t, free));
                 }
             }
             if (r.drag_started() || r.secondary_clicked()) && (grip != Grip::Body || !self.view.clips.contains(&clip.id)) {
@@ -1438,6 +1452,10 @@ impl App {
         }
         if item(ui, tr("Crossfade overlaps"), "X") {
             self.crossfade();
+        }
+        let several = self.session.project.tracks.iter().any(|t| t.clips.iter().filter(|c| !c.muted && self.view.clips.contains(&c.id)).count() > 1);
+        if ui.add_enabled(several, Button::new(tr("Merge into one clip"))).clicked() {
+            self.session.merge_clips(&self.view.clips);
         }
         ui.separator();
         if item(ui, tr("Delete clip"), "Delete") {

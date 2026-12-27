@@ -10,6 +10,8 @@ use eframe::egui::*;
 #[derive(Default)]
 pub struct State {
     pub rule: Rule,
+    /// Length of the fades at both ends of each part, in seconds.
+    pub fade: f64,
     /// What the parts below were found with.
     made: Option<(Rule, Vec<Clip>)>,
     /// The parts to keep of each clip, in seconds from its start.
@@ -70,6 +72,9 @@ impl App {
                 ui.add(Slider::new(value, range).fixed_decimals(2).suffix(" s"));
                 ui.end_row();
             }
+            ui.label(tr("Fade both ends")).on_hover_text(tr("Every part fades in and out over this time"));
+            ui.add(Slider::new(&mut self.quiet.fade, 0.0..=1.0).fixed_decimals(2).suffix(" s"));
+            ui.end_row();
         });
         let len = |id: u64| self.quiet.made.iter().flat_map(|(_, c)| c).find(|c| c.id == id).map_or(0.0, |c| c.len);
         // A clip in which nothing is loud enough is left alone.
@@ -104,6 +109,7 @@ impl App {
 
     fn cut_silence(&mut self) {
         let parts = std::mem::take(&mut self.quiet.parts);
+        let fade = self.quiet.fade;
         self.view.clips.clear();
         let project = &mut self.session.project;
         let mut next = project.next_id;
@@ -120,10 +126,10 @@ impl App {
                         c.id = next;
                     }
                     (c.start, c.offset, c.len) = (clip.start + from, clip.offset + from, to - from);
-                    // What was the end of the clip keeps its fade; a cut gets a short one against clicks.
-                    let short = JOIN.min(c.len / 2.0);
-                    c.fade_in = if from <= 0.0 { clip.fade_in.min(c.len) } else { short };
-                    c.fade_out = if to >= clip.len { clip.fade_out.min(c.len - c.fade_in) } else { short.min(c.len - c.fade_in) };
+                    // What was the end of the clip keeps a longer fade; a cut gets at least a short one against clicks.
+                    let (own, cut) = (fade.min(c.len / 2.0), fade.max(JOIN).min(c.len / 2.0));
+                    c.fade_in = if from <= 0.0 { clip.fade_in.max(own).min(c.len) } else { cut };
+                    c.fade_out = if to >= clip.len { clip.fade_out.max(own) } else { cut }.min(c.len - c.fade_in);
                     self.view.clips.push(c.id);
                     track.clips.push(c);
                 }

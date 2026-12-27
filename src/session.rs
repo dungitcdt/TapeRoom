@@ -65,6 +65,8 @@ pub struct Config {
     pub places: Vec<(PathBuf, Look)>,
     /// Stopping returns the playhead to where it started from.
     pub return_on_stop: bool,
+    /// The playhead goes to the lines of the grid only, not to wherever the pointer is.
+    pub snap_playhead: bool,
     /// Parts of the inspector that are folded away.
     pub folded: Vec<String>,
     /// Class ids of plugins whose windows stay at 100%.
@@ -73,7 +75,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { audio: AudioConfig::default(), theme: "Tape".into(), other_theme: String::new(), font: "Segoe UI".into(), compact: false, wallpaper: Default::default(), effects_tab: false, language: "en".into(), linked_app: String::new(), recent: vec![], places: vec![], return_on_stop: false, folded: vec![], original_size: vec![] }
+        Config { audio: AudioConfig::default(), theme: "Tape".into(), other_theme: String::new(), font: "Segoe UI".into(), compact: false, wallpaper: Default::default(), effects_tab: false, language: "en".into(), linked_app: String::new(), recent: vec![], places: vec![], return_on_stop: false, snap_playhead: false, folded: vec![], original_size: vec![] }
     }
 }
 
@@ -122,6 +124,7 @@ enum Done {
     Heard(PathBuf, Arc<AudioSource>, Arc<Heard>),
     /// For a Vocal Tune, or just to be told.
     Key(Option<u64>, Option<stretch::Key>),
+    Merged { track: u64, was: Vec<Clip>, path: PathBuf, result: Result<AudioSource> },
 }
 
 /// The pitch of a recording and the notes in it.
@@ -226,6 +229,8 @@ pub enum Chain {
 }
 
 pub struct Session {
+    /// The driver was told to stop. One that hangs never does.
+    told_to_stop: bool,
     /// Where the playhead was when it began to move, in seconds.
     started: f64,
     pub project: Project,
@@ -332,7 +337,7 @@ impl Session {
             window,
             retry_audio: None,
             sources: HashMap::new(),
-            started: 0.0,
+            told_to_stop: false,            started: 0.0,
             toned: HashMap::new(),
             voices: HashMap::new(),
             hold: false,
@@ -494,6 +499,7 @@ impl Session {
     }
 
     pub fn stop(&mut self) {
+        self.told_to_stop = true;
         let at = self.position();
         let was_recording = self.recording.take().is_some();
         self.send(Cmd::StopRecord);
@@ -501,6 +507,19 @@ impl Session {
         if !was_recording {
             // Stay where the listener heard it stop.
             self.seek(at);
+        }
+    }
+
+    /// Why the program should not be closed now.
+    pub fn busy(&self) -> Option<&'static str> {
+        if self.recording.is_some() {
+            Some(tr("Stop recording before closing TapeRoom."))
+        } else if self.export.is_some() {
+            Some(tr("Wait for the export to finish before closing TapeRoom."))
+        } else if self.playing() && !self.told_to_stop {
+            Some(tr("Stop playing before closing TapeRoom."))
+        } else {
+            None
         }
     }
 
@@ -1206,18 +1225,7 @@ impl Session {
             }
             for c in t.clips.iter().filter(|c| !c.muted && frozen.is_none()) {
                 if let Some(source) = self.sound(c) {
-                    // Both ends are rounded on their own so that the halves of
-                    // a split clip meet without a gap.
-                    let (start, end) = (at(c.start), at(c.end()));
-                    clips.push(GClip {
-                        source,
-                        start,
-                        len: end - start,
-                        shift: at(c.offset - c.start),
-                        fade_in: at(c.fade_in),
-                        fade_out: at(c.fade_out),
-                        gain: db_to_gain(c.gain_db),
-                    });
+                    clips.push(placed(c, source, rate));
                 }
             }
             let soloed = t.solo || in_group(t, |g| g.solo);
@@ -1379,6 +1387,85 @@ impl Session {
         let path = free_path(&dir, &name);
         let options = ExportOptions { format: Format::Wav(Depth::Float32), stems: false, loudness: None, lyrics: false };
         self.run_render(vec![(g, path.clone())], rate, total, options, path, Some((id, imprint)));
+    }
+
+    /// Turns the chosen clips of each track into one, with their fades, volume,
+    /// key and notes in it. Muted ones are left as they are.
+    pub fn merge_clips(&mut self, chosen: &[u64]) {
+        let mut jobs = vec![];
+        for t in &self.project.tracks {
+            let mut was: Vec<Clip> = t.clips.iter().filter(|c| !c.muted && chosen.contains(&c.id)).cloned().collect();
+            was.sort_by(|a, b| a.start.total_cmp(&b.start));
+            if was.len() > 1 {
+                jobs.push((t.id, was));
+            }
+        }
+        let dir = self.recordings_dir().join("Merged");
+        for (track, was) in jobs {
+            let rate = self.rate();
+            let mut parts = vec![];
+            for c in &was {
+                match self.sound(c) {
+                    Some(s) if !self.being_made(c) => parts.push(placed(c, s, rate as f64)),
+                    _ => {
+                        self.messages.push(tr("Files are still loading. Try again in a moment.").into());
+                        return;
+                    }
+                }
+            }
+            let (start, end) = (parts[0].start, parts.iter().map(|p| p.start + p.len).max().unwrap());
+            let (dir, name) = (dir.clone(), safe_name(&was[0].name));
+            let (tx, wake) = (self.done_tx.clone(), self.repaint.clone());
+            std::thread::spawn(move || {
+                let channels = merged(&parts, start, (end - start) as usize);
+                let made = write_new(&dir, &name, &channels, rate);
+                let (path, result) = match made {
+                    Ok(path) => (path, Ok(AudioSource::new(channels, rate))),
+                    Err(e) => (dir, Err(e)),
+                };
+                let _ = tx.send(Done::Merged { track, was, path, result });
+                wake();
+            });
+        }
+    }
+
+    fn finish_merge(&mut self, track: u64, was: Vec<Clip>, path: PathBuf, result: Result<AudioSource>) {
+        let sound = match result {
+            Ok(s) => s,
+            Err(e) => {
+                self.messages.push(format!("{}: {e:#}", path.display()));
+                return;
+            }
+        };
+        let end = was.iter().map(Clip::end).fold(0.0, f64::max);
+        let Some(t) = self.project.track_mut(track).filter(|t| was.iter().all(|c| t.clips.contains(c))) else {
+            // They were edited in the meantime.
+            let _ = std::fs::remove_file(&path);
+            self.messages.push(tr("The clips were changed, so they were not merged.").into());
+            return;
+        };
+        t.clips.retain(|c| !was.contains(c));
+        let first = &was[0];
+        // The first one keeps its number, and so stays selected.
+        t.clips.push(Clip {
+            id: first.id,
+            name: first.name.clone(),
+            source: path.clone(),
+            start: first.start,
+            offset: 0.0,
+            len: end - first.start,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            gain_db: 0.0,
+            muted: false,
+            pitch: 0.0,
+            speed: 1.0,
+            notes: vec![],
+        });
+        if sound.rate == self.rate() {
+            self.sources.insert(path, Source::Ready(Arc::new(sound)));
+        }
+        self.sent = None;
     }
 
     /// A frozen track that was edited plays its clips and effects again.
@@ -1682,6 +1769,7 @@ impl Session {
             self.heard.clear();
         }
         self.was_playing = playing;
+        self.told_to_stop &= playing;
         self.loudness.parts.try_iter().for_each(|p| self.heard.add(p));
         self.write_automation();
         self.project.settle_lanes();
@@ -1746,6 +1834,7 @@ impl Session {
                     self.scan_failures = failed;
                     self.scanning = false;
                 }
+                Done::Merged { track, was, path, result } => self.finish_merge(track, was, path, result),
                 Done::Take { track, path, result, take } => self.finish_take(track, path, result, take),
             }
         }
@@ -1765,6 +1854,11 @@ impl Session {
             self.open_audio();
         }
         self.update_link();
+        if let Some(l) = self.link.as_mut().filter(|l| !l.told && l.state() == crate::applink::LinkState::Blocked) {
+            l.told = true;
+            let (what, help) = l.advice();
+            self.messages.push(format!("{what} {help}"));
+        }
         self.place_imports();
         self.load_plugins();
         let used: HashSet<u64> = self.project.slots().map(|s| s.uid).collect();
@@ -2047,6 +2141,43 @@ pub fn safe_name(name: &str) -> String {
     if s.is_empty() { "Track".into() } else { s.into() }
 }
 
+/// A clip as the engine plays it.
+fn placed(c: &Clip, source: Arc<AudioSource>, rate: f64) -> GClip {
+    let at = |t: f64| (t * rate).round() as i64;
+    // Both ends are rounded on their own so that the halves of a split clip
+    // meet without a gap.
+    let (start, end) = (at(c.start), at(c.end()));
+    GClip { source, start, len: end - start, shift: at(c.offset - c.start), fade_in: at(c.fade_in), fade_out: at(c.fade_out), gain: db_to_gain(c.gain_db) }
+}
+
+/// Writes sound to a new file in a folder that may not exist yet.
+fn write_new(dir: &Path, name: &str, channels: &[Vec<f32>], rate: u32) -> Result<PathBuf> {
+    // Several threads may look for a free name at once.
+    static ONE: Mutex<()> = Mutex::new(());
+    let spec = hound::WavSpec { channels: channels.len() as u16, sample_rate: rate, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+    std::fs::create_dir_all(dir)?;
+    let (path, mut file) = {
+        let _one = ONE.lock();
+        let path = free_path(dir, name);
+        let file = hound::WavWriter::create(&path, spec)?;
+        (path, file)
+    };
+    let mut write = || -> Result<()> {
+        for i in 0..channels[0].len() {
+            for c in channels {
+                file.write_sample(c[i])?;
+            }
+        }
+        Ok(file.flush()?)
+    };
+    if let Err(e) = write() {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
+    Ok(path)
+}
+
 fn free_path(dir: &Path, stem: &str) -> PathBuf {
     let numbered = (2..).map(|n| dir.join(format!("{stem} ({n}).wav")));
     std::iter::once(dir.join(format!("{stem}.wav"))).chain(numbered).find(|p| !p.exists()).unwrap()
@@ -2234,6 +2365,45 @@ mod tests {
         assert!(ducked < alone * 0.3, "{ducked} {alone}");
         s.project.remove_track(voice);
         assert!(s.project.slots().all(|p| p.key.is_none()));
+    }
+
+    #[test]
+    fn clips_become_one_that_sounds_the_same() {
+        let dir = std::env::temp_dir().join(format!("taperoom-merge-{}", std::process::id()));
+        let mut s = Session::new(std::ptr::null_mut(), Arc::new(|| {}));
+        s.path = Some(dir.join("song.taperoom"));
+        s.mix_peak((0..96_000).map(|i| (i as f32 * 0.05).sin() * 0.5).collect());
+        let c = s.project.tracks[0].clips[0].clone();
+        let clip = |id, start, offset, len| Clip { id, start, offset, len, ..c.clone() };
+        // Apart, over one another, and one that is muted.
+        let loud = Clip { gain_db: 6.0, fade_out: 0.2, ..clip(103, 2.2, 0.5, 0.7) };
+        s.project.tracks[0].clips = vec![loud, Clip { fade_in: 0.1, ..clip(101, 0.5, 0.1, 0.5) }, clip(102, 1.7, 1.0, 0.8), Clip { muted: true, ..clip(104, 4.0, 0.0, 1.0) }];
+        let sounds = |s: &mut Session| merged(&s.build_graph(false).tracks[0].clips, 0, 4 * 48_000).remove(0);
+        let wait = |s: &mut Session, len: usize| (0..500).any(|_| {
+            s.update();
+            std::thread::sleep(Duration::from_millis(10));
+            s.project.tracks[0].clips.len() == len || !s.messages.is_empty()
+        });
+        let before = sounds(&mut s);
+        let was = s.project.tracks[0].clips.clone();
+        s.merge_clips(&[101, 102, 103, 104]);
+        assert!(wait(&mut s, 2) && s.messages.is_empty(), "{:?}", s.messages);
+        let one = s.project.tracks[0].clips[1].clone();
+        assert_eq!((one.id, one.start, one.offset, s.project.tracks[0].clips[0].id), (101, 0.5, 0.0, 104));
+        assert!((one.end() - 2.9).abs() < 1e-9 && one.source.starts_with(&dir));
+        let after = sounds(&mut s);
+        assert!(before.iter().any(|v| *v > 0.5) && before.iter().zip(&after).all(|(a, b)| (a - b).abs() < 1e-6));
+        // The file holds the same.
+        let file = media::load_audio(&one.source, 48_000).unwrap();
+        assert!(file.channels.len() == 1 && file.channels[0][..] == before[24_000..][..file.channels[0].len()]);
+
+        // What was changed while the file was made stays as it is.
+        s.project.tracks[0].clips = was;
+        s.merge_clips(&[101, 102]);
+        s.project.tracks[0].clips[1].len = 0.4;
+        assert!(wait(&mut s, 0));
+        assert_eq!((s.project.tracks[0].clips.len(), std::fs::read_dir(dir.join("Audio/Merged")).unwrap().count()), (4, 1));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

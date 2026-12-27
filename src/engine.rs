@@ -711,6 +711,13 @@ fn capture(take: &mut RecTake, ins: &Inputs, pos: i64) {
     }
 }
 
+/// What clips sound like together from `start` on, in mono if all of them are.
+pub fn merged(clips: &[GClip], start: i64, len: usize) -> Vec<Vec<f32>> {
+    let (mut l, mut r) = (vec![0.0; len], vec![0.0; len]);
+    clips.iter().for_each(|c| mix_clip(c, start, &mut l, &mut r));
+    if clips.iter().all(|c| c.source.channels.len() == 1) { vec![l] } else { vec![l, r] }
+}
+
 fn mix_clip(clip: &GClip, pos: i64, l: &mut [f32], r: &mut [f32]) {
     let ch = &clip.source.channels;
     let src_len = ch[0].len() as i64;
