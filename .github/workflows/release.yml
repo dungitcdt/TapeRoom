@@ -44,5 +44,8 @@ jobs:
           cp target/release/taperoom.exe "$name/TapeRoom.exe"
           7z a "$name.zip" "$name" > /dev/null
           sha256sum "$name.zip" > "$name.zip.sha256"
+          # The program installs itself when its name says so. The updater looks for this ending.
+          setup="TapeRoom-$VERSION-Setup.exe"
+          cp target/release/taperoom.exe "$setup"
           # The tag is made together with the release, once the files are up.
-          gh release create "v$VERSION" "$name.zip" "$name.zip.sha256" --target "$GITHUB_SHA" --title "TapeRoom $VERSION" --notes-file "docs/releases/$VERSION.md"
+          gh release create "v$VERSION" "$setup" "$name.zip" "$name.zip.sha256" --target "$GITHUB_SHA" --title "TapeRoom $VERSION" --notes-file "docs/releases/$VERSION.md"

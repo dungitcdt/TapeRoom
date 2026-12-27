@@ -67,6 +67,13 @@ pub struct Config {
     pub return_on_stop: bool,
     /// The playhead goes to the lines of the grid only, not to wherever the pointer is.
     pub snap_playhead: bool,
+    /// Left, top, width and height of the video window, as it was last dragged.
+    pub video_place: Option<[f32; 4]>,
+    pub look_for_updates: bool,
+    /// When that was done last, in seconds since 1970.
+    pub last_look: u64,
+    /// The version whose news were shown.
+    pub version_seen: String,
     /// Parts of the inspector that are folded away.
     pub folded: Vec<String>,
     /// Class ids of plugins whose windows stay at 100%.
@@ -75,7 +82,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { audio: AudioConfig::default(), theme: "Tape".into(), other_theme: String::new(), font: "Segoe UI".into(), compact: false, wallpaper: Default::default(), effects_tab: false, language: "en".into(), linked_app: String::new(), recent: vec![], places: vec![], return_on_stop: false, snap_playhead: false, folded: vec![], original_size: vec![] }
+        Config { audio: AudioConfig::default(), theme: "Tape".into(), other_theme: String::new(), font: "Segoe UI".into(), compact: false, wallpaper: Default::default(), effects_tab: false, language: "en".into(), linked_app: String::new(), recent: vec![], places: vec![], return_on_stop: false, snap_playhead: false, video_place: None, look_for_updates: true, last_look: 0, version_seen: String::new(), folded: vec![], original_size: vec![] }
     }
 }
 

@@ -79,8 +79,12 @@ Change it at any time with the globe in the title bar. Languages other than Engl
 
 ## Install
 
-1. Download the zip from the [latest release](../../releases/latest) and unpack it.
-2. Start `TapeRoom.exe`. The program is not signed, so Windows may show a SmartScreen notice the first time: choose **More info**, then **Run anyway**.
+1. Download the file ending in `Setup.exe` from the [latest release](../../releases/latest) and start it. The program is not signed, so Windows may show a SmartScreen notice the first time: choose **More info**, then **Run anyway**.
+2. Press **Install**. No administrator rights are needed. TapeRoom is then in the Start menu, and project files open on a double-click.
+
+TapeRoom looks for a new version once a day and tells you on the start screen. **Settings > What's new** has the button to install it, the switch to turn this off, and what each version brought. To remove TapeRoom, use the Windows settings like for any other program. Your projects, recordings and settings stay.
+
+To use it without installing, take the zip instead, unpack it and start `TapeRoom.exe`.
 
 It needs 64-bit Windows 11, or Windows 10 version 2004 or later. For singing with effects in real time, an ASIO driver is recommended: the one of your audio interface, or ASIO4ALL.
 

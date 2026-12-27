@@ -10,6 +10,7 @@ mod engine;
 mod fonts;
 mod fx;
 mod i18n;
+mod install;
 mod loudness;
 mod lyrics;
 mod media;
@@ -27,6 +28,7 @@ mod tempo;
 mod templates;
 mod tuner;
 mod ui;
+mod update;
 mod vst3_host;
 
 fn main() -> eframe::Result {
@@ -53,10 +55,14 @@ fn main() -> eframe::Result {
     if diag::run(&args) {
         quit_now();
     }
+    if let Some(job) = install::job(&args) {
+        return set_up(job);
+    }
     let open = args.get(1).map(std::path::PathBuf::from);
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("TapeRoom")
+            .with_icon(ui::window_icon())
             .with_inner_size([1360.0, 820.0])
             .with_min_inner_size([900.0, 560.0]),
         // Windows would otherwise cascade it down behind the taskbar.
@@ -65,6 +71,25 @@ fn main() -> eframe::Result {
     };
     ui::theme::follow_windows_text_smoothing();
     eframe::run_native("TapeRoom", options, Box::new(|cc| Ok(Box::new(ui::App::new(cc, open)))))
+}
+
+fn set_up(job: install::Job) -> eframe::Result {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+    let place = match install::Place::real() {
+        Ok(p) => p,
+        Err(e) => {
+            unsafe { MessageBoxW(None, &windows::core::HSTRING::from(format!("{e:#}")), windows::core::w!("TapeRoom"), MB_ICONERROR) };
+            return Ok(());
+        }
+    };
+    let failed = match &job {
+        install::Job::Update(open) => match install::update(&place, open.as_deref()) {
+            Ok(()) => return Ok(()),
+            Err(e) => Some(format!("{e:#}")),
+        },
+        _ => None,
+    };
+    ui::setup::run(job, place, failed)
 }
 
 /// Ends the process without running DLL clean-up code, where some plugins crash.

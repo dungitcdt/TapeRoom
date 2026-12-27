@@ -8,8 +8,10 @@ mod effects;
 mod groups;
 mod lyrics;
 mod mixer;
+mod news;
 mod notes;
 mod settings;
+pub mod setup;
 mod side;
 mod silence;
 mod start;
@@ -39,6 +41,8 @@ enum Pending {
     Open,
     Start,
     Quit,
+    /// Installs the version that was fetched.
+    Update,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -74,6 +78,8 @@ pub struct App {
     show_inspector: bool,
     show_browser: bool,
     show_video: bool,
+    /// The room in the program and where the video window was in it, one frame ago.
+    video_was: Option<(Rect, Rect)>,
     words: lyrics::State,
     quiet: silence::State,
     notes: notes::State,
@@ -112,6 +118,12 @@ pub struct App {
     /// The Effects tab shows the master as long as this track stays selected.
     master_effects: Option<Option<u64>>,
     title: String,
+    updater: crate::update::Updater,
+}
+
+/// The icon in the taskbar.
+pub fn window_icon() -> IconData {
+    IconData { rgba: include_bytes!(concat!(env!("OUT_DIR"), "/icon.rgba")).to_vec(), width: 64, height: 64 }
 }
 
 impl App {
@@ -120,6 +132,7 @@ impl App {
             Ok(RawWindowHandle::Win32(h)) => h.hwnd.get() as *mut std::ffi::c_void,
             _ => std::ptr::null_mut(),
         };
+        let first_time = !crate::session::config_dir().join("config.json").exists();
         let mut app = Self::with(&cc.egui_ctx, window);
         titlebar::install(window, &cc.egui_ctx);
         crate::plugin_window::watch_space(app.session.repaint.clone());
@@ -128,6 +141,7 @@ impl App {
             app.show_start();
         }
         app.offer_recovery();
+        app.greet(first_time);
         app
     }
 
@@ -149,6 +163,7 @@ impl App {
             find_effect: String::new(),
             drop_spot: None,
             show_video: true,
+            video_was: None,
             words: Default::default(),
             quiet: Default::default(),
             notes: Default::default(),
@@ -166,6 +181,7 @@ impl App {
             export: ExportOptions { format: Format::Wav(Depth::Int24), stems: false, loudness: None, lyrics: false },
             leftovers: vec![],
             title: String::new(),
+            updater: Default::default(),
             start: false,
             recent: vec![],
             own: vec![],
@@ -203,7 +219,7 @@ impl App {
 
 
     fn request(&mut self, next: Pending) {
-        if next == Pending::Quit && let Some(why) = self.session.busy() {
+        if matches!(next, Pending::Quit | Pending::Update) && let Some(why) = self.session.busy() {
             self.session.messages.push(why.into());
             return;
         }
@@ -228,6 +244,7 @@ impl App {
                 self.show_start();
             }
             Pending::Quit => self.session.shut_down(),
+            Pending::Update => self.install_update(),
         }
     }
 
@@ -855,8 +872,18 @@ impl App {
             return;
         }
         let theme = self.theme.clone();
-        let window = Window::new("").default_size(vec2(300.0, 200.0)).default_pos(area.right_bottom() - vec2(560.0, 590.0));
-        tool_window(ctx, &theme, window, Id::unique("video window"), tr("Video"), &mut open, |ui| {
+        let kept = self.session.config.video_place;
+        let size = kept.map_or(vec2(300.0, 200.0), |[_, _, w, h]| vec2(w, h));
+        let mut window = Window::new("").default_size(size).default_pos(area.right_bottom() - vec2(560.0, 590.0));
+        // The last step of a drag comes with letting go.
+        let held = ctx.input(|i| i.pointer.any_down() || i.pointer.any_released());
+        // A small program window pushes it aside and shrinks it. That is undone once there is room.
+        if let Some([x, y, ..]) = kept.filter(|_| !held) {
+            let room = area.size() - vec2(20.0, titlebar::HEIGHT + 20.0);
+            window = window.current_pos(pos2(x, y)).min_size(size.min(room).max(vec2(100.0, 60.0)));
+        }
+        let id = Id::unique("video window");
+        tool_window(ctx, &theme, window, id, tr("Video"), &mut open, |ui| {
                 let space = ui.available_size().max(vec2(160.0, 90.0));
                 let (rect, _) = ui.allocate_exact_size(space, Sense::hover());
                 ui.painter().rect_filled(rect, 0, Color32::BLACK);
@@ -867,6 +894,13 @@ impl App {
                     ui.painter().image(texture.id(), Rect::from_center_size(rect.center(), fit), uv, Color32::WHITE);
                 }
         });
+        if let Some(rect) = ctx.memory(|m| m.area_rect(id)) {
+            // Only what was done by hand is kept.
+            if held && self.video_was.is_some_and(|(a, r)| a == area && r != rect) {
+                self.session.config.video_place = Some([rect.left(), rect.top(), rect.width(), rect.height()]);
+            }
+            self.video_was = Some((area, rect));
+        }
         self.show_video = open;
     }
 
@@ -2085,6 +2119,87 @@ mod tests {
         s.app.request(Pending::Quit);
         assert!(s.app.dialog == Some(Dialog::Confirm(Pending::Quit)));
         s.app.session.shared.playing.store(false, Relaxed);
+    }
+
+    #[test]
+    fn the_video_window_opens_where_it_was_left() {
+        let film = |s: &mut Screen| {
+            let mut p = Project::default();
+            p.video = Some(crate::model::VideoClip { path: "missing.mp4".into(), start: 0.0, len: 10.0 });
+            s.app.begin(p);
+            (0..5).for_each(|_| s.frame(vec![]));
+        };
+        let place = |s: &Screen| s.ctx.memory(|m| m.area_rect(Id::unique("video window"))).unwrap();
+        let mut s = Screen::new();
+        s.app.session.config.video_place = None;
+        film(&mut s);
+        assert!(s.app.session.config.video_place.is_none());
+        let first = place(&s);
+        s.drag(first.left_top() + vec2(100.0, 10.0), vec2(-200.0, -60.0));
+        s.drag(place(&s).right_bottom() - vec2(1.0, 1.0), vec2(150.0, 90.0));
+        let left = place(&s);
+        assert!((left.left() - first.left() + 200.0).abs() < 2.0 && (left.width() - first.width() - 150.0).abs() < 3.0, "{first:?} {left:?}");
+        let kept = s.app.session.config.video_place;
+        drop(s);
+
+        // The next time the program first shows itself in a smaller size.
+        let mut s = Screen::new();
+        s.app.session.config.video_place = kept;
+        let full = std::mem::replace(&mut s.size, vec2(700.0, 500.0));
+        film(&mut s);
+        assert!(place(&s) != left);
+        s.size = full;
+        (0..5).for_each(|_| s.frame(vec![]));
+        let now = place(&s);
+        assert!((now.min - left.min).length() < 1.0 && (now.size() - left.size()).length() < 1.0, "{left:?} {now:?}");
+        assert_eq!(s.app.session.config.video_place, kept);
+        s.app.session.config.video_place = None;
+    }
+
+    #[test]
+    fn an_update_is_offered_and_waits_for_the_music() {
+        use crate::update::State;
+        use std::sync::atomic::Ordering::Relaxed;
+        let answer = |v: &str| crate::update::tests::found(v);
+        let mut s = with_two_tracks();
+        s.app.show_start();
+        s.app.updater.set(State::Found(answer("9.8.7")));
+        (0..3).for_each(|_| s.frame(vec![]));
+        s.click("Update to 9.8.7");
+        (0..3).for_each(|_| s.frame(vec![]));
+        for text in ["TapeRoom 9.8.7 is available.", "Download", "What's new in 9.8.7", "Better", "What's new in 1.1.0"] {
+            s.find(text);
+        }
+        s.app.updater.set(State::Fetching(answer("9.8.7"), 0.5));
+        (0..2).for_each(|_| s.frame(vec![]));
+        s.app.updater.set(State::Ready(answer("9.8.7"), "no such file.exe".into()));
+        (0..2).for_each(|_| s.frame(vec![]));
+        // Playing goes on, whatever is clicked.
+        s.app.session.shared.playing.store(true, Relaxed);
+        s.frame(vec![]);
+        s.click("Install and restart");
+        (0..3).for_each(|_| s.frame(vec![]));
+        s.find("Stop playing before closing TapeRoom.");
+        s.app.session.shared.playing.store(false, Relaxed);
+        s.app.updater.set(State::Failed("no network".into()));
+        (0..2).for_each(|_| s.frame(vec![]));
+        s.find("no network");
+    }
+
+    #[test]
+    fn news_are_shown_once_after_an_update() {
+        let mut s = Screen::new();
+        s.app.session.config.look_for_updates = false;
+        s.app.session.config.version_seen = String::new();
+        s.app.greet(true);
+        assert!(s.app.dialog.is_none());
+        s.app.session.config.version_seen = "1.0.0".into();
+        s.app.greet(false);
+        assert!(s.app.dialog == Some(Dialog::Settings) && s.app.page == settings::Page::Updates);
+        s.app.dialog = None;
+        s.app.greet(false);
+        assert!(s.app.dialog.is_none());
+        s.app.session.config.look_for_updates = true;
     }
 
     #[test]

@@ -97,6 +97,12 @@ impl App {
             if ui.button((RichText::new(icon::SETTINGS).font(icons(11.0)), tr("Settings"))).clicked() {
                 self.open_settings();
             }
+            if let Some(version) = self.newer_version()
+                && ui.button((RichText::new(icon::REFRESH).font(icons(11.0)).color(*theme.accent), trf("Update to {}", &[&version]))).clicked()
+            {
+                self.open_settings();
+                self.page = super::settings::Page::Updates;
+            }
         });
 
         let body = area.with_min_y(head.bottom() + 10.0);

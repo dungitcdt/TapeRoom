@@ -19,11 +19,12 @@ pub enum Page {
     Wallpaper,
     Language,
     Shortcuts,
+    Updates,
     About,
 }
 
 impl Page {
-    pub const ALL: [Page; 9] = [Page::Overview, Page::Audio, Page::AppAudio, Page::Plugins, Page::Themes, Page::Wallpaper, Page::Language, Page::Shortcuts, Page::About];
+    pub const ALL: [Page; 10] = [Page::Overview, Page::Audio, Page::AppAudio, Page::Plugins, Page::Themes, Page::Wallpaper, Page::Language, Page::Shortcuts, Page::Updates, Page::About];
 
     fn look(self) -> (&'static str, &'static str, &'static str) {
         match self {
@@ -35,6 +36,7 @@ impl Page {
             Page::Wallpaper => (icon::PICTURE, tr("Wallpaper"), tr("A picture behind the whole window")),
             Page::Language => (icon::GLOBE, tr("Language"), tr("Changes at once, without a restart")),
             Page::Shortcuts => (icon::KEYBOARD, tr("Shortcuts"), tr("Keys that work anywhere in the main window")),
+            Page::Updates => (icon::REFRESH, tr("What's new"), tr("Updates, and what each version brought")),
             Page::About => (icon::INFO, tr("About"), tr("The program and who made it")),
         }
     }
@@ -143,6 +145,7 @@ impl App {
                 }
             }
             Page::Shortcuts => shortcuts(ui, theme),
+            Page::Updates => self.updates_page(ui, theme),
             Page::About => about(ui, theme),
         }
     }
@@ -469,7 +472,8 @@ fn preview(p: &Painter, t: &Theme, rect: Rect) {
     }
 }
 
-fn about(ui: &mut Ui, theme: &Theme) {
+/// The mark and the name of the program.
+pub fn brand(ui: &mut Ui, theme: &Theme) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
     let p = ui.painter();
     let mark = Rect::from_min_size(rect.min + vec2(2.0, 6.0), vec2(62.0, 44.0));
@@ -480,6 +484,10 @@ fn about(ui: &mut Ui, theme: &Theme) {
     let x = mark.right() + 16.0;
     p.text(pos2(x, mark.center().y - 10.0), Align2::LEFT_CENTER, "TapeRoom", strong(20.0), *theme.text);
     p.text(pos2(x, mark.center().y + 13.0), Align2::LEFT_CENTER, tr("Multitrack recording for Windows"), FontId::proportional(12.0), *theme.text_dim);
+}
+
+fn about(ui: &mut Ui, theme: &Theme) {
+    brand(ui, theme);
     let author = env!("CARGO_PKG_AUTHORS");
     Grid::new("about").num_columns(2).spacing(vec2(28.0, 8.0)).show(ui, |ui| {
         for (name, value) in [(tr("Author"), author.to_string()), (tr("Version"), env!("CARGO_PKG_VERSION").into()), (tr("Copyright"), format!("© 2026 {author}"))] {
