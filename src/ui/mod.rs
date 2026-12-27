@@ -16,6 +16,7 @@ pub mod setup;
 mod side;
 mod silence;
 mod start;
+mod store;
 pub mod theme;
 mod timeline;
 mod titlebar;
@@ -55,6 +56,7 @@ enum Dialog {
     Silence,
     Harmony,
     Split,
+    Store,
     Master,
     /// Work was left behind by a crash.
     Recover,
@@ -124,6 +126,8 @@ pub struct App {
     master_effects: Option<Option<u64>>,
     title: String,
     updater: crate::update::Updater,
+    store: crate::store::Store,
+    licence_key: String,
 }
 
 /// The icon in the taskbar.
@@ -188,6 +192,8 @@ impl App {
             leftovers: vec![],
             title: String::new(),
             updater: Default::default(),
+            store: Default::default(),
+            licence_key: String::new(),
             start: false,
             recent: vec![],
             own: vec![],
@@ -544,6 +550,9 @@ impl App {
                 }
                 if item(ui, true, tr("Master the mix..."), "") {
                     self.dialog = Some(Dialog::Master);
+                }
+                if item(ui, true, tr("Plugin store..."), "") {
+                    self.open_store();
                 }
                 if item(ui, true, tr("Change the tempo at the playhead"), "") {
                     self.session.project.add_tempo(self.session.position());
@@ -1410,7 +1419,7 @@ mod tests {
                 (0..2).for_each(|_| s.frame(vec![]));
             }
             s.app.page = settings::Page::Overview;
-            for dialog in [Dialog::Settings, Dialog::Plugins(Chain::Master), Dialog::LinkApp, Dialog::Export, Dialog::Silence, Dialog::Harmony, Dialog::Split, Dialog::Master, Dialog::Recover, Dialog::Confirm(Pending::New)] {
+            for dialog in [Dialog::Settings, Dialog::Plugins(Chain::Master), Dialog::LinkApp, Dialog::Export, Dialog::Silence, Dialog::Harmony, Dialog::Split, Dialog::Store, Dialog::Master, Dialog::Recover, Dialog::Confirm(Pending::New)] {
                 s.app.dialog = Some(dialog);
                 (0..3).for_each(|_| s.frame(vec![]));
                 match dialog {
@@ -2234,6 +2243,27 @@ mod tests {
         s.app.updater.set(State::Failed("no network".into()));
         (0..2).for_each(|_| s.frame(vec![]));
         s.find("no network");
+    }
+
+    #[test]
+    fn the_store_sells_and_looks_after_an_add_on() {
+        use crate::{stems::About, store::{State, tests::on_sale as offer}};
+        let mut s = with_two_tracks();
+        s.app.dialog = Some(Dialog::Store);
+        let mut show = |here: Option<&str>, version: &str, on_sale: bool, failed: Option<&str>, sees: &[&str], not: &[&str]| {
+            let mut offer = if on_sale { offer() } else { Default::default() };
+            offer.version = version.into();
+            let here = here.map(|l| About { missing: 0, version: "1.0.0".into(), licence: l.into() });
+            s.app.store.set(State { offer, here, work: None, failed: failed.map(Into::into) });
+            (0..3).for_each(|_| s.frame(vec![]));
+            sees.iter().for_each(|t| assert!(s.texts.iter().any(|x| x.0 == *t), "{t} is missing"));
+            not.iter().for_each(|t| assert!(!s.texts.iter().any(|x| x.0 == *t), "{t} is shown"));
+        };
+        show(None, "", false, None, &["Coming soon."], &["Activate", "Remove"]);
+        show(None, "1.0.0", true, Some("no luck"), &["$9", "Buy for $9", "Activate", "no luck"], &["Remove", "Coming soon."]);
+        show(Some("none"), "1.0.0", true, None, &["Buy for $9", "Activate", "Remove"], &["Take the key off", "Update to 1.0.0"]);
+        show(Some("ok"), "1.1.0", true, None, &["Update to 1.1.0", "Take the key off", "Remove"], &["Buy for $9", "Activate"]);
+        show(Some("open"), "", false, None, &["Remove"], &["Coming soon.", "Take the key off", "Activate"]);
     }
 
     #[test]

@@ -366,7 +366,7 @@ impl App {
             if ui.button(tr("Make harmonies...")).clicked() {
                 self.open_harmony();
             }
-            if count == 1 && crate::stems::addon().is_some() && ui.button(tr("Separate the voice...")).clicked() {
+            if count == 1 && self.can_have_split() && ui.button(tr("Separate the voice...")).clicked() {
                 self.open_split();
             }
             if ui.button(tr("Cut silence...")).clicked() {
@@ -427,6 +427,10 @@ impl App {
                 if ui.button(tr("Scan for plugins")).clicked() {
                     self.session.scan_plugins();
                 }
+            }
+            ui.add_space(8.0);
+            if ui.button(tr("Plugin store")).clicked() {
+                self.open_store();
             }
         });
         if let Some(pick) = chosen {

@@ -1450,7 +1450,7 @@ impl App {
         if item(ui, tr("Make harmonies..."), "") {
             self.open_harmony();
         }
-        if let [_] = self.view.clips[..] && crate::stems::addon().is_some() && item(ui, tr("Separate the voice..."), "") {
+        if let [_] = self.view.clips[..] && self.can_have_split() && item(ui, tr("Separate the voice..."), "") {
             self.open_split();
         }
         if item(ui, tr("Cut silence..."), "") {

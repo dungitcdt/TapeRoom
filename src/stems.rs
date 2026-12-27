@@ -15,17 +15,62 @@ use std::time::Instant;
 /// The sample rate the add-on works at.
 const RATE: u32 = 44_100;
 
-/// The add-on, if it is there.
-pub fn addon() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?.parent()?.join("addons").join("stems").join("taperoom-stems.exe");
-    exe.exists().then_some(exe)
+/// Where the add-on belongs.
+pub fn place() -> Result<PathBuf> {
+    Ok(std::env::current_exe()?.parent().context("folder")?.join("addons").join("stems").join("taperoom-stems.exe"))
 }
 
-/// Megabytes that are fetched before the first use.
-pub fn missing(addon: &Path) -> Option<u64> {
-    let mut bytes = None;
-    talk(addon, &["check".as_ref()], &Arc::default(), &mut |line| bytes = line.strip_prefix("missing ").and_then(|b| b.parse::<u64>().ok()).or(bytes)).ok()?;
-    bytes.map(|b| b.div_ceil(1_000_000))
+/// The add-on, if it is there.
+pub fn addon() -> Option<PathBuf> {
+    place().ok().filter(|p| p.exists())
+}
+
+/// What an add-on says about itself.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct About {
+    /// Megabytes that are fetched before the first use.
+    pub missing: u64,
+    pub version: String,
+    /// `open` if it needs no key, `none` if one is missing, `ok` if it has one.
+    pub licence: String,
+}
+
+pub fn about(addon: &Path) -> Option<About> {
+    let mut about = About::default();
+    let mut known = false;
+    talk(addon, &["check".as_ref()], &Arc::default(), &mut |line| match line.split_once(' ') {
+        Some(("missing", b)) => {
+            known = true;
+            about.missing = b.parse::<u64>().unwrap_or(0).div_ceil(1_000_000);
+        }
+        Some(("version", v)) => about.version = v.into(),
+        Some(("licence", l)) => about.licence = l.into(),
+        _ => {}
+    })
+    .ok()?;
+    known.then_some(about)
+}
+
+/// Uses a key on this computer.
+pub fn activate(addon: &Path, key: &str) -> Result<()> {
+    talk(addon, &["activate".as_ref(), key.as_ref()], &Arc::default(), &mut |_| ())
+}
+
+/// Frees the key of this computer for another one.
+pub fn release(addon: &Path) -> Result<()> {
+    talk(addon, &["release".as_ref()], &Arc::default(), &mut |_| ())
+}
+
+/// Puts what went wrong with a key into words.
+fn in_words(error: &str) -> String {
+    match error {
+        "key missing" => tr("Voice separation needs a key. Enter it in the plugin store.").into(),
+        "key unknown" => tr("This key is not known. Look whether all of it was entered.").into(),
+        "key refused" => tr("This key is in use on as many computers as it allows, or it has ended.").into(),
+        "key ended" => tr("This key is no longer valid.").into(),
+        e if e.starts_with("shop") => tr("The shop cannot be reached. Try again later.").into(),
+        e => e.into(),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -101,7 +146,7 @@ impl Job {
                 wake();
             }
         };
-        if missing(&o.addon).is_none_or(|m| m > 0) {
+        if about(&o.addon).is_none_or(|a| a.missing > 0) {
             begin(Step::Fetching);
             talk(&o.addon, &["fetch".as_ref()], &self.running, &mut listen)?;
         }
@@ -158,7 +203,7 @@ fn talk(addon: &Path, args: &[&Path], running: &Arc<Mutex<Running>>, line: &mut 
         match text.trim() {
             "done" => end = Ok(()),
             t => match t.strip_prefix("error ") {
-                Some(e) => end = Err(anyhow!(e.to_string())),
+                Some(e) => end = Err(anyhow!(in_words(e))),
                 None => line(t),
             },
         }

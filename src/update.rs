@@ -106,7 +106,7 @@ fn keep(found: &Found, data: &[u8]) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn sha256(data: &[u8]) -> Result<String> {
+pub fn sha256(data: &[u8]) -> Result<String> {
     let mut out = [0u8; 32];
     unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut out) }.ok()?;
     Ok(out.iter().map(|b| format!("{b:02x}")).collect())
@@ -146,7 +146,7 @@ fn newer(answer: &[u8], than: &str) -> Result<Option<Found>> {
 }
 
 /// 1.10.0 comes after 1.9.2.
-fn numbers(version: &str) -> Option<[u32; 3]> {
+pub fn numbers(version: &str) -> Option<[u32; 3]> {
     let mut parts = version.split('.').map(|p| p.parse().ok());
     let all = [parts.next()??, parts.next()??, parts.next()??];
     parts.next().is_none().then_some(all)
@@ -172,7 +172,7 @@ impl Drop for Handle {
 
 /// Reads an address over HTTPS. Windows checks the certificate and does not
 /// follow a redirection to an address without one.
-fn get(url: &str, most: usize, progress: &dyn Fn(usize)) -> Result<Vec<u8>> {
+pub fn get(url: &str, most: usize, progress: &dyn Fn(usize)) -> Result<Vec<u8>> {
     let (host, path) = url.strip_prefix("https://").and_then(|u| u.split_once('/')).with_context(|| url.to_string())?;
     unsafe {
         let session = Handle::new(WinHttpOpen(w!("TapeRoom"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0))?;

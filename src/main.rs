@@ -25,6 +25,7 @@ mod session;
 mod silence;
 mod spectrum;
 mod stems;
+mod store;
 mod stretch;
 mod subtitles;
 mod tempo;

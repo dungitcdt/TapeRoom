@@ -45,7 +45,12 @@ pub fn step_text(step: Step) -> &'static str {
 impl App {
     pub fn open_split(&mut self) {
         self.polish.splitting = self.session.split.is_some();
-        self.polish.missing = stems::addon().and_then(|a| stems::missing(&a));
+        let about = stems::addon().and_then(|a| stems::about(&a));
+        if !self.polish.splitting && about.as_ref().is_none_or(|a| a.licence == "none") {
+            self.open_store();
+            return;
+        }
+        self.polish.missing = about.map(|a| a.missing);
         self.dialog = Some(Dialog::Split);
     }
 

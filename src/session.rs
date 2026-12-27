@@ -2710,15 +2710,16 @@ mod tests {
         // Stands in for the real one: what it takes for the voice is the whole song.
         let script = |name: &str, split: &str| {
             let path = dir.join(name);
-            std::fs::write(&path, format!("@echo off\r\nif %1==check (echo missing 0& echo done& exit /b)\r\necho progress 0.5\r\n{split}\r\n")).unwrap();
+            std::fs::write(&path, format!("@echo off\r\nif %1==check (echo missing 1500000& echo version 1.2.3& echo licence ok& echo done& exit /b)\r\nif %1==activate (echo error key refused& exit /b)\r\necho progress 0.5\r\n{split}\r\n")).unwrap();
             path
         };
         let good = script("good.cmd", "copy /y %2 %3 >nul\r\ncopy /y %2 %4 >nul\r\necho done");
         let bad = script("bad.cmd", "copy /y %2 %3 >nul\r\necho error no luck");
         let dead = script("dead.cmd", "exit /b 1");
-        let slow = script("slow.cmd", "ping -n 30 127.0.0.1 >nul\r\necho done");
+        let slow = script("slow.cmd", "set /p x=");
         let song = write_new(&dir, "song", &[vec![0.25; 96_000]], 48_000).unwrap();
-        assert_eq!(stems::missing(&good), Some(0));
+        assert_eq!(stems::about(&good), Some(stems::About { missing: 2, version: "1.2.3".into(), licence: "ok".into() }));
+        assert!(stems::activate(&good, "K").unwrap_err().to_string().contains("as many computers"));
 
         let mut s = Session::new(std::ptr::null_mut(), Arc::new(|| {}));
         s.path = Some(dir.join("test.taperoom"));
