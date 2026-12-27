@@ -36,6 +36,9 @@ impl App {
             Dialog::LinkApp => tr("App audio"),
             Dialog::Export => tr("Export"),
             Dialog::Silence => tr("Cut silence"),
+            Dialog::Harmony => tr("Harmonies"),
+            Dialog::Split => tr("Separate the voice"),
+            Dialog::Master => tr("Master the mix"),
             Dialog::Recover => tr("Unsaved work was found"),
             Dialog::Confirm(_) => tr("Unsaved changes"),
             Dialog::Name(Naming::Preset(_)) => tr("Save preset"),
@@ -56,6 +59,9 @@ impl App {
                 },
                 Dialog::Export => self.export_dialog(ui),
                 Dialog::Silence => self.silence_dialog(ui),
+                Dialog::Harmony => self.harmony_dialog(ui),
+                Dialog::Split => self.split_dialog(ui, &theme),
+                Dialog::Master => self.master_dialog(ui, &theme),
                 Dialog::Recover => self.recover_dialog(ui),
                 Dialog::Confirm(next) => self.confirm(ui, next),
                 Dialog::Name(what) => self.name_dialog(ui, what),
@@ -492,7 +498,8 @@ impl App {
 (&self, ctx: &Context) {
         Modal::new(Id::unique("exporting")).show(ctx, |ui| {
             ui.set_width(320.0);
-            ui.heading(tr("Exporting..."));
+            let mastering = self.session.export.as_ref().is_some_and(|e| e.is_mastering());
+            ui.heading(if mastering { tr("Listening to the mix...") } else { tr("Exporting...") });
             if let Some(e) = &self.session.export {
                 ui.add(ProgressBar::new(e.progress()).show_percentage());
                 if ui.button(tr("Cancel")).clicked() {

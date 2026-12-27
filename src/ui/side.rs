@@ -363,6 +363,12 @@ impl App {
             if ui.button(tr("Edit notes...")).on_hover_text(tr("Shows the notes of a sung clip, to move them one by one")).clicked() {
                 self.open_notes(id);
             }
+            if ui.button(tr("Make harmonies...")).clicked() {
+                self.open_harmony();
+            }
+            if count == 1 && crate::stems::addon().is_some() && ui.button(tr("Separate the voice...")).clicked() {
+                self.open_split();
+            }
             if ui.button(tr("Cut silence...")).clicked() {
                 self.open_silence();
             }

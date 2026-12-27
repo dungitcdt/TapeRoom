@@ -354,6 +354,9 @@ pub struct Project {
     pub tempos: Vec<TempoChange>,
     #[serde(default)]
     pub groups: Vec<Group>,
+    /// The effects on the master that were set to finish the mix.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mastering: Vec<u64>,
     pub next_id: u64,
 }
 
@@ -378,6 +381,7 @@ impl Default for Project {
             lyrics: vec![],
             tempos: vec![],
             groups: vec![],
+            mastering: vec![],
             next_id: 1,
         };
         p.add_track();

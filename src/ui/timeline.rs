@@ -1447,6 +1447,12 @@ impl App {
         if let [id] = self.view.clips[..] && item(ui, tr("Edit notes..."), "") {
             self.open_notes(id);
         }
+        if item(ui, tr("Make harmonies..."), "") {
+            self.open_harmony();
+        }
+        if let [_] = self.view.clips[..] && crate::stems::addon().is_some() && item(ui, tr("Separate the voice..."), "") {
+            self.open_split();
+        }
         if item(ui, tr("Cut silence..."), "") {
             self.open_silence();
         }

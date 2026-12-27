@@ -10,6 +10,7 @@ mod lyrics;
 mod mixer;
 mod news;
 mod notes;
+mod polish;
 mod settings;
 pub mod setup;
 mod side;
@@ -52,6 +53,9 @@ enum Dialog {
     LinkApp,
     Export,
     Silence,
+    Harmony,
+    Split,
+    Master,
     /// Work was left behind by a crash.
     Recover,
     Confirm(Pending),
@@ -82,6 +86,7 @@ pub struct App {
     video_was: Option<(Rect, Rect)>,
     words: lyrics::State,
     quiet: silence::State,
+    polish: polish::State,
     notes: notes::State,
     /// Built-in effects whose windows are open.
     open_fx: Vec<u64>,
@@ -166,6 +171,7 @@ impl App {
             video_was: None,
             words: Default::default(),
             quiet: Default::default(),
+            polish: Default::default(),
             notes: Default::default(),
             frame: None,
             asked_frame: None,
@@ -536,6 +542,9 @@ impl App {
                 if item(ui, true, tr("Add marker (M)"), "M") {
                     self.add_marker();
                 }
+                if item(ui, true, tr("Master the mix..."), "") {
+                    self.dialog = Some(Dialog::Master);
+                }
                 if item(ui, true, tr("Change the tempo at the playhead"), "") {
                     self.session.project.add_tempo(self.session.position());
                 }
@@ -795,6 +804,13 @@ impl App {
                 let color = if load > 0.8 { *theme.meter_high } else { *theme.meter_low };
                 ui.painter().rect_filled(bar.with_max_x(bar.left() + bar.width() * load.min(1.0)), 1, color);
                 r.on_hover_text(format!("{:.0}%", load * 100.0));
+            }
+            if let Some(job) = &self.session.split {
+                ui.add_space(8.0);
+                let text = format!("{} {:.0}%", polish::step_text(job.now().0), job.now().1 * 100.0);
+                if ui.add(Label::new(dim(text)).sense(Sense::click())).clicked() {
+                    self.dialog = Some(Dialog::Split);
+                }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
@@ -1313,6 +1329,40 @@ mod tests {
     }
 
     #[test]
+    fn harmonies_sing_along_in_the_key() {
+        let mut s = with_two_tracks();
+        // C E G E, sung in C major.
+        let sound = crate::notes::tests::sing(48000, &[(60.0, 1.0), (64.0, 1.0), (67.0, 1.0), (64.0, 1.0)], 0.0);
+        s.app.session.sources.insert("missing.wav".into(), Source::Ready(Arc::new(sound)));
+        let id = s.clips(0)[0].id;
+        s.app.view.clips = vec![id];
+        let tune = s.app.session.add_builtin(Chain::Track(s.app.session.project.tracks[0].id), crate::fx::Kind::Tune);
+        // The key is taken from the Vocal Tune.
+        s.app.session.project.slots_mut().find(|p| p.uid == tune).unwrap().params[..2].copy_from_slice(&[0.0, 1.0]);
+        s.app.open_harmony();
+        for _ in 0..500 {
+            s.frame(vec![]);
+            if s.app.session.voice(std::path::Path::new("missing.wav")).is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        (0..3).for_each(|_| s.frame(vec![]));
+        s.click("Make the voices");
+        assert!(s.app.dialog.is_none());
+        let p = &s.app.session.project;
+        let names: Vec<_> = p.tracks.iter().map(|t| t.name.clone()).collect();
+        assert_eq!(names.len(), 4, "{names:?}");
+        assert!(names[1].starts_with("Third above") && names[2].starts_with("Third below"), "{names:?}");
+        let sung = |t: usize| p.tracks[t].clips[0].notes.iter().map(|n| n.pitch().round()).collect::<Vec<_>>();
+        assert_eq!((sung(1), sung(2)), (vec![64.0, 67.0, 71.0, 67.0], vec![57.0, 60.0, 64.0, 60.0]));
+        assert!(p.tracks[0].clips[0].notes.is_empty() && p.tracks[1].plugins.len() == 1 && p.tracks[1].pan * p.tracks[2].pan < 0.0);
+        (0..3).for_each(|_| s.frame(vec![]));
+        s.key(Key::Z, Modifiers::COMMAND);
+        assert_eq!(s.app.session.project.tracks.len(), 2);
+    }
+
+    #[test]
     fn silence_is_cut_out_of_a_clip() {
         let mut s = with_two_tracks();
         let sung = |t: f64| (0.5..1.5).contains(&t) || (2.5..3.5).contains(&t);
@@ -1360,7 +1410,7 @@ mod tests {
                 (0..2).for_each(|_| s.frame(vec![]));
             }
             s.app.page = settings::Page::Overview;
-            for dialog in [Dialog::Settings, Dialog::Plugins(Chain::Master), Dialog::LinkApp, Dialog::Export, Dialog::Silence, Dialog::Recover, Dialog::Confirm(Pending::New)] {
+            for dialog in [Dialog::Settings, Dialog::Plugins(Chain::Master), Dialog::LinkApp, Dialog::Export, Dialog::Silence, Dialog::Harmony, Dialog::Split, Dialog::Master, Dialog::Recover, Dialog::Confirm(Pending::New)] {
                 s.app.dialog = Some(dialog);
                 (0..3).for_each(|_| s.frame(vec![]));
                 match dialog {

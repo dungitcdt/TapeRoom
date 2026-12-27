@@ -1,6 +1,7 @@
 //! Everything the app does apart from drawing: owns the open project and keeps
 //! the engine, plugins, media and disk in step with it.
 
+use crate::stems;
 use crate::applink::AppLink;
 use crate::audio::{AudioConfig, AudioIo};
 pub use crate::encode::{Depth, Format};
@@ -8,6 +9,8 @@ use crate::encode;
 use crate::engine::*;
 use crate::fx::{self, Builtin};
 use crate::i18n::{tr, trf};
+use crate::harmony::Part;
+use crate::master;
 use crate::loudness::{self, History, Tap};
 use crate::stretch;
 use crate::subtitles::Words;
@@ -131,6 +134,7 @@ enum Done {
     Heard(PathBuf, Arc<AudioSource>, Arc<Heard>),
     /// For a Vocal Tune, or just to be told.
     Key(Option<u64>, Option<stretch::Key>),
+    Split { clip: Clip, voice: PathBuf, music: PathBuf, result: Option<Result<()>> },
     Merged { track: u64, was: Vec<Clip>, path: PathBuf, result: Result<AudioSource> },
 }
 
@@ -217,9 +221,15 @@ pub struct Export {
     path: PathBuf,
     /// The track that this file replaces, and its imprint.
     freeze: Option<(u64, u64)>,
+    /// How to finish the mix, once that is known.
+    mastering: Option<Receiver<master::Plan>>,
 }
 
 impl Export {
+    pub fn is_mastering(&self) -> bool {
+        self.mastering.is_some()
+    }
+
     pub fn progress(&self) -> f32 {
         f64::from_bits(self.progress.load(Relaxed)) as f32
     }
@@ -238,6 +248,12 @@ pub enum Chain {
 pub struct Session {
     /// The driver was told to stop. One that hangs never does.
     told_to_stop: bool,
+    /// A voice that is being taken out of a song.
+    pub split: Option<stems::Job>,
+    /// The key that was found last, for whoever asked.
+    pub key: Option<stretch::Key>,
+    /// Loudness of the mix before and after it was mastered.
+    pub mastered: Option<(f32, f32)>,
     /// Where the playhead was when it began to move, in seconds.
     started: f64,
     pub project: Project,
@@ -344,7 +360,10 @@ impl Session {
             window,
             retry_audio: None,
             sources: HashMap::new(),
-            told_to_stop: false,            started: 0.0,
+            told_to_stop: false,
+            split: None,
+            key: None,
+            mastered: None,            started: 0.0,
             toned: HashMap::new(),
             voices: HashMap::new(),
             hold: false,
@@ -523,6 +542,8 @@ impl Session {
             Some(tr("Stop recording before closing TapeRoom."))
         } else if self.export.is_some() {
             Some(tr("Wait for the export to finish before closing TapeRoom."))
+        } else if self.split.is_some() {
+            Some(tr("The voice is still being separated. Cancel that before closing TapeRoom."))
         } else if self.playing() && !self.told_to_stop {
             Some(tr("Stop playing before closing TapeRoom."))
         } else {
@@ -1366,7 +1387,119 @@ impl Session {
             let _ = tx.send(loudest);
             wake();
         });
-        self.export = Some(Export { progress, cancel, result, path, freeze });
+        self.export = Some(Export { progress, cancel, result, path, freeze, mastering: None });
+    }
+
+    /// Finds the settings that make the mix sound finished, close to another
+    /// song if one is given. `loudness` in LUFS, or none to take that of the song.
+    pub fn master(&mut self, reference: Option<PathBuf>, loudness: Option<f32>) {
+        let Some((rate, total)) = self.prepare_render(0.0) else { return };
+        // What an earlier run has put there must not be mastered once more.
+        let present = self.project.master_plugins.clone();
+        let ours = self.project.mastering.clone();
+        self.project.master_plugins.retain(|s| !ours.contains(&s.uid));
+        let mut graph = self.build_graph(true);
+        self.project.master_plugins = present;
+        graph.master_gain = 1.0;
+        let fader = self.project.master_db;
+        let progress = Arc::new(AtomicU64::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, result) = unbounded();
+        let (found, plan) = unbounded();
+        let (p, c, wake) = (progress.clone(), cancel.clone(), self.repaint.clone());
+        static NUMBER: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!("taperoom-master-{}-{}.wav", std::process::id(), NUMBER.fetch_add(1, Relaxed)));
+        let file = path.clone();
+        std::thread::spawn(move || {
+            let share = |part: f64| p.store(part.to_bits(), Relaxed);
+            let work = || -> Result<f32> {
+                let peak = render(graph, rate, total, &file, &|x| share(x * 0.5), &c)?;
+                if c.load(Relaxed) {
+                    return Ok(0.0);
+                }
+                let mix = media::load_audio(&file, rate)?;
+                let wanted = match &reference {
+                    Some(r) => {
+                        let song = media::load_audio(r, rate)?;
+                        let (l, r) = (&song.channels[0], song.channels.last().unwrap());
+                        master::Picture::of(l, r, rate).context(tr("There is nothing to hear in that song."))?
+                    }
+                    None => master::Picture::usual(),
+                };
+                share(0.6);
+                let (l, r) = (mix.channels[0].clone(), mix.channels.last().unwrap().clone());
+                drop(mix);
+                let go_on = |x: f64| {
+                    share(0.6 + 0.4 * x);
+                    !c.load(Relaxed)
+                };
+                // Louder than this only squashes a mix.
+                let aim = loudness.unwrap_or(wanted.loudness.clamp(-24.0, -7.0));
+                if let Some(plan) = master::plan(l, r, rate, &wanted, reference.is_some(), aim, fader, &go_on) {
+                    let _ = found.send(plan);
+                }
+                Ok(peak)
+            };
+            let done = work();
+            let _ = std::fs::remove_file(&file);
+            let _ = tx.send(done);
+            wake();
+        });
+        self.export = Some(Export { progress, cancel, result, path, freeze: None, mastering: Some(plan) });
+    }
+
+    fn finish_mix(&mut self, plan: master::Plan) {
+        self.unmaster();
+        let effects = [(fx::Kind::Eq, Some(plan.eq)), (fx::Kind::Compressor, plan.compressor), (fx::Kind::Limiter, Some(plan.limiter))];
+        for (kind, params) in effects {
+            let Some(params) = params else { continue };
+            let uid = self.add_builtin(Chain::Master, kind);
+            self.project.master_plugins.last_mut().unwrap().params = params;
+            self.project.mastering.push(uid);
+        }
+        self.mastered = Some((plan.before, plan.after));
+        self.messages.push(tr("The mix is mastered. The effects are on the master.").into());
+    }
+
+    /// Takes the effects off that were set to finish the mix.
+    pub fn unmaster(&mut self) {
+        let ours = std::mem::take(&mut self.project.mastering);
+        self.project.master_plugins.retain(|s| !ours.contains(&s.uid));
+        self.mastered = None;
+    }
+
+    /// Lets new tracks sing along with the chosen clips.
+    pub fn add_harmony(&mut self, chosen: &[u64], parts: &[Part], key: stretch::Key) {
+        let leads: Vec<(u64, Vec<Clip>)> = self.project.tracks.iter().map(|t| (t.id, t.clips.iter().filter(|c| !c.muted && chosen.contains(&c.id)).cloned().collect())).collect();
+        for (lead, clips) in leads.into_iter().filter(|(_, c): &(u64, Vec<Clip>)| !c.is_empty()) {
+            let mut sung = vec![];
+            for c in clips {
+                let Some(heard) = self.voice(&c.source) else { return };
+                // A little more than is heard, for when its ends are dragged.
+                let (from, to) = (c.offset * c.speed - 1.0, (c.offset + c.len) * c.speed + 1.0);
+                let mut notes = notes::with_changes(&heard.1, &c.notes);
+                notes.retain(|n| n.to > from && n.from < to);
+                sung.push((c, notes));
+            }
+            // Each is put right below the lead, so the lowest comes first.
+            for (i, part) in parts.iter().enumerate().rev() {
+                let Some(id) = self.duplicate_track(lead) else { return };
+                let clips = sung.iter().map(|(c, notes)| Clip {
+                    id: self.project.new_id(),
+                    // No two singers begin at the very same moment.
+                    start: c.start + 0.012 * (i + 1) as f64,
+                    notes: part.sing(notes, c.pitch, key),
+                    ..c.clone()
+                }).collect();
+                let Some(t) = self.project.track_mut(id) else { return };
+                let name = self::name_of_part(&t.name, *part);
+                (t.name, t.clips, t.takes, t.lanes) = (name, clips, vec![], vec![]);
+                (t.show_takes, t.show_lanes, t.monitor, t.solo, t.mute) = (false, false, false, false, false);
+                t.volume_db = (t.volume_db - 8.0).max(-60.0);
+                t.pan = if i % 2 == 0 { -0.35 } else { 0.35 };
+            }
+        }
+        self.load_plugins();
     }
 
     /// Writes what a track sounds like after its effects to a file and plays
@@ -1434,6 +1567,66 @@ impl Session {
                 wake();
             });
         }
+    }
+
+    /// Lets an add-on take the voice out of a clip. This goes on in the background.
+    pub fn split_voice(&mut self, id: u64, addon: PathBuf, best: bool) {
+        let Some(clip) = self.project.clip_mut(id).cloned().filter(|_| self.split.is_none()) else { return };
+        let dir = self.recordings_dir().join("Separated");
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.messages.push(format!("{}: {e}", dir.display()));
+            return;
+        }
+        let name = safe_name(&clip.name);
+        let [voice, music] = ["Voice", "Music"].map(|part| free_path(&dir, &format!("{name} - {part}")));
+        let order = stems::Order {
+            addon,
+            song: clip.source.clone(),
+            from: clip.offset * clip.speed,
+            to: (clip.offset + clip.len) * clip.speed,
+            best,
+            voice: voice.clone(),
+            music: music.clone(),
+        };
+        let tx = self.done_tx.clone();
+        self.split = Some(stems::Job::start(order, self.repaint.clone(), move |result| {
+            let _ = tx.send(Done::Split { clip, voice, music, result });
+        }));
+    }
+
+    fn finish_split(&mut self, was: Clip, voice: PathBuf, music: PathBuf, result: Option<Result<()>>) {
+        self.split = None;
+        match result {
+            None => return,
+            Some(Err(e)) => {
+                self.messages.push(format!("{}: {e:#}", tr("The voice could not be separated")));
+                return;
+            }
+            Some(Ok(())) => {}
+        }
+        // It may have been moved, trimmed or put on another track in the meantime.
+        let track = self.project.tracks.iter().find(|t| t.clips.iter().any(|c| c.id == was.id)).map(|t| t.id);
+        let now = self.project.clip_mut(was.id).filter(|c| c.source == was.source && c.speed == was.speed).cloned();
+        let (Some(track), Some(now)) = (track, now) else {
+            let _ = std::fs::remove_file(&voice);
+            let _ = std::fs::remove_file(&music);
+            self.messages.push(tr("The clip was changed, so its voice was not separated.").into());
+            return;
+        };
+        // Each is put right below the song, so the last comes first.
+        for (path, name) in [(music, tr("Music - {}")), (voice, tr("Voice - {}"))] {
+            let Some(id) = self.duplicate_track(track) else { return };
+            let clip = Clip { id: self.project.new_id(), source: path, offset: now.offset - was.offset, notes: vec![], ..now.clone() };
+            let Some(t) = self.project.track_mut(id) else { return };
+            t.name = name.replacen("{}", &t.name, 1);
+            // Its effects and volume stay, so both together sound like the song.
+            (t.clips, t.takes, t.show_takes, t.monitor) = (vec![clip], vec![], false, false);
+        }
+        if let Some(c) = self.project.clip_mut(was.id) {
+            c.muted = true;
+        }
+        self.load_plugins();
+        self.messages.push(tr("The voice and the music are on tracks of their own.").into());
     }
 
     fn finish_merge(&mut self, track: u64, was: Vec<Clip>, path: PathBuf, result: Result<AudioSource>) {
@@ -1527,7 +1720,19 @@ impl Session {
     fn poll_export(&mut self) {
         let Some(export) = &self.export else { return };
         let Ok(result) = export.result.try_recv() else { return };
-        let export = self.export.take().unwrap();
+        let mut export = self.export.take().unwrap();
+        if let Some(plan) = export.mastering.take() {
+            match result {
+                _ if export.cancel.load(Relaxed) => {}
+                Err(e) => self.messages.push(format!("{e:#}")),
+                Ok(_) => match plan.try_recv() {
+                    Ok(p) => self.finish_mix(p),
+                    Err(_) => self.messages.push(tr("There is nothing to hear in this project.").into()),
+                },
+            }
+            self.after_render();
+            return;
+        }
         let frozen = export.freeze.filter(|_| result.is_ok() && !export.cancel.load(Relaxed));
         if let Some((id, imprint)) = frozen
             && let Some(t) = self.project.track_mut(id)
@@ -1545,6 +1750,11 @@ impl Session {
             ),
             Ok(_) => trf("Exported to {}", &[&export.path.display()]),
         });
+        self.after_render();
+    }
+
+    /// Gives the plugins back to the speakers.
+    fn after_render(&mut self) {
         self.open_audio();
         let rate = self.rate() as f64;
         for p in self.plugins.values() {
@@ -1817,6 +2027,7 @@ impl Session {
                 }
                 Done::Key(_, None) => self.messages.push(tr("No clear key was found.").into()),
                 Done::Key(tune, Some(key)) => {
+                    self.key = Some(key);
                     if let Some(slot) = self.project.slots_mut().find(|s| Some(s.uid) == tune) {
                         let scale = if key.minor { 2.0 } else { 1.0 };
                         slot.params[..2].copy_from_slice(&[key.note as f32, scale]);
@@ -1841,6 +2052,7 @@ impl Session {
                     self.scan_failures = failed;
                     self.scanning = false;
                 }
+                Done::Split { clip, voice, music, result } => self.finish_split(clip, voice, music, result),
                 Done::Merged { track, was, path, result } => self.finish_merge(track, was, path, result),
                 Done::Take { track, path, result, take } => self.finish_take(track, path, result, take),
             }
@@ -2134,6 +2346,10 @@ fn render(graph: Graph, rate: u32, total: i64, path: &Path, progress: &dyn Fn(f6
     }
     file.finalize()?;
     Ok(peak)
+}
+
+fn name_of_part(lead: &str, part: Part) -> String {
+    format!("{} - {lead}", part.name())
 }
 
 fn timestamp
@@ -2485,6 +2701,105 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("no key: {:?}", s.messages);
+    }
+
+    #[test]
+    fn a_voice_is_separated_by_an_addon() {
+        let dir = std::env::temp_dir().join(format!("taperoom-split-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Stands in for the real one: what it takes for the voice is the whole song.
+        let script = |name: &str, split: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("@echo off\r\nif %1==check (echo missing 0& echo done& exit /b)\r\necho progress 0.5\r\n{split}\r\n")).unwrap();
+            path
+        };
+        let good = script("good.cmd", "copy /y %2 %3 >nul\r\ncopy /y %2 %4 >nul\r\necho done");
+        let bad = script("bad.cmd", "copy /y %2 %3 >nul\r\necho error no luck");
+        let dead = script("dead.cmd", "exit /b 1");
+        let slow = script("slow.cmd", "ping -n 30 127.0.0.1 >nul\r\necho done");
+        let song = write_new(&dir, "song", &[vec![0.25; 96_000]], 48_000).unwrap();
+        assert_eq!(stems::missing(&good), Some(0));
+
+        let mut s = Session::new(std::ptr::null_mut(), Arc::new(|| {}));
+        s.path = Some(dir.join("test.taperoom"));
+        let id = s.project.new_id();
+        s.project.tracks[0].clips = vec![Clip { id, name: "Song".into(), source: song, start: 1.0, offset: 0.5, len: 1.0, fade_in: 0.0, fade_out: 0.0, gain_db: -3.0, muted: false, pitch: 0.0, speed: 1.0, notes: vec![] }];
+        let wait = |s: &mut Session| {
+            // Add-ons give way to other programs, so a busy computer takes long.
+            for _ in 0..6000 {
+                s.update();
+                if s.split.is_none() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("still at work");
+        };
+        let files = || std::fs::read_dir(dir.join("Audio").join("Separated")).unwrap().count();
+        for (addon, says) in [(bad, "no luck"), (dead, "unexpectedly")] {
+            s.split_voice(id, addon, false);
+            assert!(s.busy().is_some());
+            wait(&mut s);
+            assert!(s.messages.last().unwrap().contains(says), "{:?}", s.messages);
+            assert_eq!((s.project.tracks.len(), files()), (1, 0));
+        }
+        let told = s.messages.len();
+        s.split_voice(id, slow, false);
+        std::thread::sleep(Duration::from_millis(500));
+        let begun = Instant::now();
+        s.split.as_ref().unwrap().cancel();
+        wait(&mut s);
+        assert!(begun.elapsed() < Duration::from_secs(20) && s.messages.len() == told && files() == 0);
+
+        s.split_voice(id, good, true);
+        // Trimmed and moved while the add-on works.
+        let c = s.project.clip_mut(id).unwrap();
+        (c.start, c.offset, c.len) = (3.0, 0.7, 0.5);
+        wait(&mut s);
+        let t = &s.project.tracks;
+        assert!(t.len() == 3 && t[0].clips[0].muted && t[1].name.starts_with("Voice - ") && t[2].name.starts_with("Music - "), "{:?}", s.messages);
+        for t in &t[1..] {
+            let c = &t.clips[0];
+            assert!(!c.muted && c.start == 3.0 && (c.offset - 0.2).abs() < 1e-9 && c.len == 0.5 && c.gain_db == -3.0);
+            let sound = media::load_audio(&c.source, 44_100).unwrap();
+            assert!((sound.channels[0].len(), sound.channels.len()) == (44_100, 2) && (sound.channels[1][20_000] - 0.25).abs() < 1e-3);
+        }
+        assert_eq!(files(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mastering_reaches_the_loudness_and_can_be_repeated() {
+        let mut s = Session::new(std::ptr::null_mut(), Arc::new(|| {}));
+        (s.config.audio.backend, s.config.audio.asio_driver) = (crate::audio::Backend::Asio, "none".into());
+        let sound: Vec<f32> = (0..48_000 * 5).map(|i| (i as f32 * 0.03).sin() * 0.05 * (1.0 + (i as f32 * 0.31).sin())).collect();
+        s.mix_peak(sound);
+        let own = s.add_builtin(Chain::Master, fx::Kind::Saturation);
+        for round in 0..2 {
+            s.master(None, Some(-16.0));
+            for _ in 0..3000 {
+                s.update();
+                if s.export.is_none() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let (before, after) = s.mastered.unwrap_or_else(|| panic!("{:?}", s.messages));
+            assert!(before < -20.0 && (after + 16.0).abs() < 0.5, "{round}: {before} {after}");
+            let left = &s.project.master_plugins;
+            assert!(left[0].uid == own && left.len() == s.project.mastering.len() + 1 && left.last().unwrap().name == "Limiter");
+        }
+        // The mix as it is exported now is as loud as was said.
+        let path = std::env::temp_dir().join(format!("taperoom-mastered-{}.wav", std::process::id()));
+        let g = s.build_graph(true);
+        let total = 48_000 * 5;
+        render(g, 48000, total, &path, &|_| (), &AtomicBool::new(false)).unwrap();
+        let mix = media::load_audio(&path, 48000).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let heard = master::measure(&mix.channels[0], &mix.channels[1], 48000);
+        assert!((heard + 16.0).abs() < 0.6, "{heard}");
+        s.unmaster();
+        assert_eq!(s.project.master_plugins.len(), 1);
     }
 
     #[test]

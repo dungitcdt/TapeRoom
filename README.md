@@ -43,6 +43,11 @@ Double-click a sung clip to see its notes. Drag one to where it belongs, or pres
 </tr>
 </table>
 
+### Sing with yourself, and finish the song
+
+- **Harmonies:** TapeRoom hears the notes and the key of a lead vocal and makes thirds, fifths, sixths or octaves that fit. Each voice is a track of its own that you can mix and correct.
+- **Mastering:** one click sets an equalizer, a compressor and a limiter for a balanced sound at the loudness you want, or close to a song you pick. Every setting stays open to change.
+
 ### Everything else
 
 | | |
@@ -143,6 +148,22 @@ To turn clips into one again, select them, right-click and choose **Merge into o
 3. **Correct** moves the selected notes, or all of them, to the closest note of the chosen scale. **Steady** takes the wavering out, **Split** divides a note at the playhead, and **As sung** takes changes back.
 
 This works for one voice at a time, not for a finished mix or a choir.
+
+### Harmonies
+
+1. Select the clips of the lead vocal, right-click and choose **Make harmonies**. The button is also in the panel on the left.
+2. Check the key that was found, and choose the voices.
+3. **Make the voices** adds a quieter track to the left or right for each. Double-click its clips to change single notes.
+
+This needs a recording of one voice at a time, like changing notes does.
+
+### Mastering
+
+1. Mix the song, then choose **Track > Master the mix**, or click the lightning on the master strip of the mixer.
+2. Choose a loudness, and a finished song to come close to if you like.
+3. Switch **Hear the mastered mix** off and on while the song plays to compare. **Take it off** removes the effects again.
+
+After you change the mix, choose **Master again**. Effects of your own on the master are left alone.
 
 ## Shortcuts
 

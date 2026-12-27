@@ -202,7 +202,13 @@ impl App {
         let ink = if hold > 0.0 { *theme.meter_high } else { theme.lcd_text.gamma_multiply(0.7) };
         p.text(r.right_center() - vec2(5.0, 0.0), Align2::RIGHT_CENTER, db_short(hold), digits(10.0), ink);
 
-        if chain != Chain::Master {
+        if chain == Chain::Master {
+            context(&bg).show(|ui| {
+                if ui.button(tr("Master the mix...")).clicked() {
+                    self.dialog = Some(super::Dialog::Master);
+                }
+            });
+        } else {
             context(&bg).show(|ui| self.track_menu(ui, key, Place::Strip));
         }
         if let Chain::Track(id) = chain {
@@ -275,6 +281,9 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let r = tool_button(ui, theme, Glyph::Font(icon::ADD), None, vec2(16.0, 14.0), tr("Add effect"));
                 menu(&r).show(|ui| self.effect_menu(ui, chain));
+                if chain == Chain::Master && tool_button(ui, theme, Glyph::Font(icon::FINISH), None, vec2(16.0, 14.0), tr("Master the mix...")).clicked() {
+                    self.dialog = Some(super::Dialog::Master);
+                }
             });
         });
         if !open {

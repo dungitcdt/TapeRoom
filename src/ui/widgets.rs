@@ -11,6 +11,7 @@ use std::time::Instant;
 
 /// Symbols from the icon font of Windows.
 pub mod icon {
+    pub const FINISH: &str = "\u{E945}";
     pub const START: &str = "\u{E892}";
     pub const UNDO: &str = "\u{E7A7}";
     pub const REDO: &str = "\u{E7A6}";

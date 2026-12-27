@@ -128,6 +128,7 @@ impl Place {
         }
         remove(&self.menu.join(LINK))?;
         remove(&self.desktop.join(LINK))?;
+        let _ = std::fs::remove_dir_all(self.dir.join("addons"));
         // Only if nothing else was put there.
         let _ = std::fs::remove_dir(&self.dir);
         let ending = format!(r"{}\.taperoom", self.classes);
