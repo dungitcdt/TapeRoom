@@ -56,7 +56,7 @@ Takes the vocals out of a finished song and puts voice and music on two tracks o
 
 - **Private:** it runs on your own computer. Your songs are never uploaded.
 - **Pay once:** TapeRoom itself is free. The plugin is sold separately, with a key for two computers and no subscription.
-- **Good to know:** it needs 3 GB of free memory and 480 MB on the disk, and works on the processor. A song of 4 minutes takes about 12 minutes on a four-core i3 from 2019.
+- **Good to know:** it needs 4 GB of free memory and 480 MB on the disk. A song of 4 minutes takes about 12 minutes on a four-core i3 from 2019. A graphics card with DirectX 12 helps on Windows 11: with a GTX 750 Ti from 2014, the same computer needs about 5 to 6 minutes.
 
 It does not make music or copy voices. **Coming soon** in the plugin store inside TapeRoom.
 
