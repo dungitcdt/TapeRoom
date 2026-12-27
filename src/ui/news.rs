@@ -9,8 +9,14 @@ use eframe::egui::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The latest version first.
-fn news() -> [(&'static str, Vec<&'static str>); 2] {
+fn news() -> [(&'static str, Vec<&'static str>); 3] {
     [
+        ("1.2.0", vec![
+            tr("Harmonies are made from a lead vocal, in the key of the song"),
+            tr("One click masters the mix, at the loudness you want or close to another song"),
+            tr("A plugin store. Its first plugin, voice separation, is coming soon"),
+            tr("Muted clips show their sound again after a project is opened"),
+        ]),
         ("1.1.0", vec![
             tr("TapeRoom installs like any other program and keeps itself up to date"),
             tr("Clips can be merged into one, for chosen clips or a whole track"),

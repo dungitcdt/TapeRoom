@@ -4,7 +4,7 @@
 
 **A recording studio for Windows: record, edit, mix and master in one small program.**
 
-![Version](https://img.shields.io/badge/version-1.0.0-8b7cf6)
+![Version](https://img.shields.io/badge/version-1.2.0-8b7cf6)
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078d4)
 ![Rust](https://img.shields.io/badge/made%20with-Rust-b7410e)
 ![Plugins](https://img.shields.io/badge/plugins-VST3-3fd2b4)
@@ -47,6 +47,18 @@ Double-click a sung clip to see its notes. Drag one to where it belongs, or pres
 
 - **Harmonies:** TapeRoom hears the notes and the key of a lead vocal and makes thirds, fifths, sixths or octaves that fit. Each voice is a track of its own that you can mix and correct.
 - **Mastering:** one click sets an equalizer, a compressor and a limiter for a balanced sound at the loudness you want, or close to a song you pick. Every setting stays open to change.
+
+### Voice Separation, an optional plugin
+
+Takes the vocals out of a finished song and puts voice and music on two tracks of their own: to practise, to sing karaoke, or to rework your own recordings.
+
+<img src="docs/images/separation.png" alt="A song in TapeRoom with its voice and its music on separate tracks below" width="100%">
+
+- **Private:** it runs on your own computer. Your songs are never uploaded.
+- **Pay once:** TapeRoom itself is free. The plugin is sold separately, with a key for two computers and no subscription.
+- **Good to know:** it needs 3 GB of free memory and 480 MB on the disk, and works on the processor. A song of 4 minutes takes about 12 minutes on a four-core i3 from 2019.
+
+It does not make music or copy voices. **Coming soon** in the plugin store inside TapeRoom.
 
 ### Everything else
 
@@ -164,6 +176,14 @@ This needs a recording of one voice at a time, like changing notes does.
 3. Switch **Hear the mastered mix** off and on while the song plays to compare. **Take it off** removes the effects again.
 
 After you change the mix, choose **Master again**. Effects of your own on the master are left alone.
+
+### Separating the voice from a song
+
+1. Open **Track > Plugin store**. **Buy** opens the payment page in your browser, where Polar, the seller, takes the payment and gives you a key.
+2. Enter the key in the store and press **Activate**. TapeRoom installs the plugin. The voice model is downloaded the first time you use it.
+3. Select one clip of a song, right-click and choose **Separate the voice**. You can go on working meanwhile.
+
+To move to another computer, choose **Take the key off** in the store first. The key is checked about once a week when there is a connection, and the plugin goes on working without one. Only use songs you have the right to change.
 
 ## Shortcuts
 

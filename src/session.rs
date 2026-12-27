@@ -1239,8 +1239,8 @@ impl Session {
         let bus_index = |id: u64| bus_ids.iter().position(|b| *b == id);
         let mut tracks = vec![];
         for t in project.tracks.iter().filter(|t| t.kind == Kind::Audio) {
-            // Their waveforms are drawn, though they are not played.
-            for c in t.takes.iter().filter(|_| t.show_takes && !export) {
+            // Muted clips, those of frozen tracks and takes are drawn, though they are not played.
+            for c in t.clips.iter().chain(t.takes.iter().filter(|_| t.show_takes)).filter(|_| !export) {
                 self.source(&c.source);
             }
             let mut clips = vec![];
@@ -2503,6 +2503,17 @@ mod tests {
         assert!((clip.len - 1.99).abs() < 1e-6 && (clip.offset - 0.01).abs() < 1e-6);
         s.recovery.clear();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn muted_clips_are_read_too() {
+        let mut s = Session::new(std::ptr::null_mut(), Arc::new(|| {}));
+        let clip = |id, name: &str| Clip { id, name: name.into(), source: name.into(), start: 0.0, offset: 0.0, len: 1.0, fade_in: 0.0, fade_out: 0.0, gain_db: 0.0, muted: true, pitch: 0.0, speed: 1.0, notes: vec![] };
+        s.project.tracks[0].clips = vec![clip(90, "muted")];
+        s.project.tracks[0].takes = vec![clip(91, "hidden take")];
+        let graph = s.build_graph(false);
+        assert!(graph.tracks[0].clips.is_empty());
+        assert!(s.sources.contains_key(Path::new("muted")) && !s.sources.contains_key(Path::new("hidden take")));
     }
 
     #[test]

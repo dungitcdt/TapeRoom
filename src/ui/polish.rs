@@ -60,7 +60,7 @@ impl App {
             let (step, part, left) = job.now();
             ui.label(step_text(step));
             ui.add(ProgressBar::new(part as f32).show_percentage());
-            let left = left.map(|s| trf("About {} minutes left.", &[&((s / 60.0).ceil() as u64)])).unwrap_or_default();
+            let left = left.map(|s| trf("About {} min left.", &[&((s / 60.0).ceil() as u64)])).unwrap_or_default();
             ui.label(RichText::new(format!("{left} {}", tr("You can go on working and close this window."))).color(*theme.text_dim));
             ui.horizontal(|ui| {
                 if ui.button(tr("Close")).clicked() {
