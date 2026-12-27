@@ -76,16 +76,19 @@ impl App {
             (Some(Some(part)), _) => {
                 ui.add(ProgressBar::new(*part).show_percentage());
             }
-            (Some(None), _) => {
-                ui.spinner();
-            }
             (None, Some(e)) => {
                 ui.add(Label::new(RichText::new(e).color(*theme.record)).wrap());
             }
             _ => {}
         }
-        if ui.button(tr("Close")).clicked() {
-            self.dialog = None;
-        }
+        ui.horizontal(|ui| {
+            if ui.button(tr("Close")).clicked() {
+                self.dialog = None;
+            }
+            // Beside the button, so the window keeps its height.
+            if state.work == Some(None) {
+                ui.spinner();
+            }
+        });
     }
 }
