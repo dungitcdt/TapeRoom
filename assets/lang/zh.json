@@ -187,6 +187,7 @@
   "Loading files": "正在加载文件",
   "Loading...": "正在加载...",
   "Loop (L)": "循环 (L)",
+  "Stopping returns to where playback started": "停止时回到开始播放的位置",
   "Loop on or off": "打开或关闭循环",
   "Make a theme from this one": "以此创建主题",
   "Marker {}": "标记 {}",

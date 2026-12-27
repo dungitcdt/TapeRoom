@@ -187,6 +187,7 @@
   "Loading files": "ファイルを読み込み中",
   "Loading...": "読み込み中...",
   "Loop (L)": "ループ (L)",
+  "Stopping returns to where playback started": "停止したら再生を始めた位置に戻る",
   "Loop on or off": "ループのオン/オフ",
   "Make a theme from this one": "これを元にテーマを作る",
   "Marker {}": "マーカー {}",

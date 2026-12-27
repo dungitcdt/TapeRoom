@@ -140,7 +140,7 @@ This works for one voice at a time, not for a finished mix or a choir.
 
 | Key | Action |
 | --- | --- |
-| Space | Play or stop |
+| Space | Play or stop. The arrow button beside Loop makes stopping return to where playback started |
 | R | Record |
 | Home | Back to start |
 | L | Loop on or off |

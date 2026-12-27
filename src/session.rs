@@ -31,6 +31,18 @@ pub const AUDIO_TYPES: [&str; 8] = ["wav", "mp3", "flac", "m4a", "aac", "wma", "
 pub const LYRICS_TYPES: [&str; 2] = ["lrc", "txt"];
 pub const VIDEO_TYPES: [&str; 8] = ["mp4", "mov", "mkv", "avi", "wmv", "webm", "m4v", "3gp"];
 
+/// Which part of the timeline is on the screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Look {
+    /// Pixels per second.
+    pub zoom: f64,
+    /// Seconds at the left edge.
+    pub left: f64,
+    /// Pixels scrolled down through the tracks.
+    pub top: f32,
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -49,6 +61,10 @@ pub struct Config {
     pub linked_app: String,
     /// Project files, the latest first.
     pub recent: Vec<PathBuf>,
+    /// The part of the timeline seen in each project, the last used first.
+    pub places: Vec<(PathBuf, Look)>,
+    /// Stopping returns the playhead to where it started from.
+    pub return_on_stop: bool,
     /// Parts of the inspector that are folded away.
     pub folded: Vec<String>,
     /// Class ids of plugins whose windows stay at 100%.
@@ -57,7 +73,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { audio: AudioConfig::default(), theme: "Tape".into(), other_theme: String::new(), font: "Segoe UI".into(), compact: false, wallpaper: Default::default(), effects_tab: false, language: "en".into(), linked_app: String::new(), recent: vec![], folded: vec![], original_size: vec![] }
+        Config { audio: AudioConfig::default(), theme: "Tape".into(), other_theme: String::new(), font: "Segoe UI".into(), compact: false, wallpaper: Default::default(), effects_tab: false, language: "en".into(), linked_app: String::new(), recent: vec![], places: vec![], return_on_stop: false, folded: vec![], original_size: vec![] }
     }
 }
 
@@ -210,6 +226,8 @@ pub enum Chain {
 }
 
 pub struct Session {
+    /// Where the playhead was when it began to move, in seconds.
+    started: f64,
     pub project: Project,
     /// The project as last recorded in the undo history.
     committed: Project,
@@ -314,6 +332,7 @@ impl Session {
             window,
             retry_audio: None,
             sources: HashMap::new(),
+            started: 0.0,
             toned: HashMap::new(),
             voices: HashMap::new(),
             hold: false,
@@ -453,6 +472,10 @@ impl Session {
             let p = (t.max(0.0) * self.rate() as f64).round() as i64;
             self.shared.pos.store(p, Relaxed);
             self.send(Cmd::Seek(p));
+            if self.playing() {
+                // Listening goes on from here.
+                self.started = p as f64 / self.rate() as f64;
+            }
         }
     }
 
@@ -460,8 +483,14 @@ impl Session {
         if self.audio.is_none() {
             self.messages.push(tr("No audio device is open. Choose one in Settings.").into());
         } else {
+            self.started = self.position();
             self.send(Cmd::Play { count_in: 0 });
         }
+    }
+
+    #[cfg(test)]
+    pub fn started_at(&mut self, t: f64) {
+        self.started = t;
     }
 
     pub fn stop(&mut self) {
@@ -475,8 +504,13 @@ impl Session {
         }
     }
 
-    pub fn toggle_play(&mut self) {
-        if self.playing() { self.stop() } else { self.play() }
+    /// Stops for the listener, who may want to hear the same part again.
+    pub fn halt(&mut self) {
+        let from = self.started;
+        self.stop();
+        if self.config.return_on_stop {
+            self.seek(from);
+        }
     }
 
     // ---- Recording ----
@@ -588,6 +622,7 @@ impl Session {
             looped,
         })));
         if !rolling {
+            self.started = cursor as f64 / rate as f64;
             let count_in = if self.project.count_in { (bar * rate as f64) as i64 } else { 0 };
             self.send(Cmd::Play { count_in });
         }
@@ -1518,6 +1553,23 @@ impl Session {
         list.retain(|p| *p != path);
         list.insert(0, path);
         list.truncate(12);
+    }
+
+    /// Remembers what part of the timeline is seen. This is kept apart from the
+    /// project, so that looking closer is neither an undo step nor a change to save.
+    pub fn keep_look(&mut self, look: Look) {
+        let Some(path) = self.path.as_deref().and_then(|p| std::path::absolute(p).ok()) else { return };
+        let list = &mut self.config.places;
+        if list.first().is_none_or(|(p, l)| *p != path || *l != look) {
+            list.retain(|(p, _)| *p != path);
+            list.insert(0, (path, look));
+            list.truncate(200);
+        }
+    }
+
+    pub fn kept_look(&self) -> Option<Look> {
+        let path = std::path::absolute(self.path.as_deref()?).ok()?;
+        self.config.places.iter().find(|(p, _)| *p == path).map(|(_, l)| *l)
     }
 
     pub fn replace_project(&mut self, project: Project, path: Option<PathBuf>) {

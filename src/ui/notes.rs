@@ -11,6 +11,7 @@ use eframe::egui::*;
 
 /// Width of the piano at the left.
 const PIANO: f32 = 40.0;
+const BAR: f32 = 12.0;
 
 #[derive(Default)]
 pub struct State {
@@ -28,6 +29,10 @@ pub struct State {
     /// Left edge of the notes on the screen.
     #[cfg(test)]
     edge: f32,
+    #[cfg(test)]
+    bar: Option<Rect>,
+    /// Scrolled away from the playhead by hand.
+    away: bool,
     /// Corner of a frame that selects notes.
     frame: Option<Pos2>,
 }
@@ -59,6 +64,11 @@ impl App {
     #[cfg(test)]
     pub fn notes_place(&self, t: f64) -> f32 {
         self.notes.edge + ((t - self.notes.left) * self.notes.zoom as f64) as f32
+    }
+
+    #[cfg(test)]
+    pub fn notes_bar(&self) -> Rect {
+        self.notes.bar.unwrap()
     }
 
     pub fn open_notes(&mut self, id: u64) {
@@ -164,8 +174,12 @@ impl App {
 
     #[allow(clippy::too_many_arguments)]
     fn note_canvas(&mut self, ui: &mut Ui, theme: &Theme, clip: &Clip, found: &[Note], notes: &[Note], curve: &Voice) {
-        let (full, back) = ui.allocate_exact_size(ui.available_size().max(vec2(400.0, 160.0)), Sense::click_and_drag());
+        let (outer, _) = ui.allocate_exact_size(ui.available_size().max(vec2(400.0, 160.0 + BAR)), Sense::click_and_drag());
+        let full = outer.with_max_y(outer.bottom() - BAR);
+        let back = ui.interact(full, ui.scope_id().with("note canvas"), Sense::click_and_drag());
         let rect = full.with_min_x(full.left() + PIANO);
+        // The corner belongs to the handle that resizes the window.
+        let bar = rect.with_min_y(full.bottom()).with_max_y(outer.bottom()).with_max_x(rect.right() - 14.0);
         let (begin, end) = (clip.offset * clip.speed, (clip.offset + clip.len) * clip.speed);
         let long = (end - begin).max(0.1);
         let fit = rect.width() / long as f32;
@@ -176,17 +190,27 @@ impl App {
             let at = clip.source_time(self.session.position());
             s.left = if (begin..end).contains(&at) { at - 0.5 } else { begin };
         }
-        if let Some(at) = back.hover_pos().filter(|_| ui.rect_contains_pointer(full)) {
+        let mut moved_view = false;
+        if let Some(at) = back.hover_pos().filter(|_| ui.rect_contains_pointer(outer)) {
             let (delta, zoom) = ui.input_mut(|i| (std::mem::take(&mut i.smooth_scroll_delta), i.zoom_delta()));
             let t = s.left + ((at.x - rect.left()) / s.zoom) as f64;
+            moved_view |= delta != Vec2::ZERO || zoom != 1.0;
             s.zoom = (s.zoom * zoom).clamp(fit.min(90.0), 1200.0);
             s.left = t - ((at.x - rect.left()) / s.zoom) as f64 - ((delta.x + delta.y) / s.zoom) as f64;
         }
         let playhead = clip.source_time(self.session.position());
         #[cfg(test)]
-        (s.edge = rect.left());
+        ((s.edge, s.bar) = (rect.left(), Some(bar)));
         let seen = (rect.width() / s.zoom) as f64;
-        if self.session.playing() && s.grab.is_none() && (begin..end).contains(&playhead) && !(s.left..s.left + seen * 0.95).contains(&playhead) {
+        let mut from = s.left.min(end - seen).max(begin) - begin;
+        moved_view |= scroll_bar(ui, theme, bar, &mut from, seen, end - begin, tr("Scroll through time"));
+        s.left = begin + from;
+        // Someone who scrolled away is left there until the playhead is seen again.
+        let visible = (s.left..s.left + seen).contains(&playhead);
+        if moved_view || visible || !self.session.playing() {
+            s.away = moved_view && !visible;
+        }
+        if self.session.playing() && !s.away && s.grab.is_none() && (begin..end).contains(&playhead) && !(s.left..s.left + seen * 0.95).contains(&playhead) {
             s.left = playhead - seen * 0.05;
         }
         s.left = s.left.min(end - seen).max(begin);

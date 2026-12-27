@@ -187,6 +187,7 @@
   "Loading files": "Загрузка файлов",
   "Loading...": "Загрузка...",
   "Loop (L)": "Цикл (L)",
+  "Stopping returns to where playback started": "При остановке возвращаться туда, где началось воспроизведение",
   "Loop on or off": "Включить или выключить цикл",
   "Make a theme from this one": "Создать тему на основе этой",
   "Marker {}": "Метка {}",

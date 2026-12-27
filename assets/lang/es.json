@@ -187,6 +187,7 @@
   "Loading files": "Cargando archivos",
   "Loading...": "Cargando...",
   "Loop (L)": "Bucle (L)",
+  "Stopping returns to where playback started": "Al detener, volver a donde empezó la reproducción",
   "Loop on or off": "Activar o desactivar el bucle",
   "Make a theme from this one": "Crear un tema a partir de este",
   "Marker {}": "Marcador {}",

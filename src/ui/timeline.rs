@@ -154,6 +154,14 @@ impl View {
         self.zoom = (self.width as f64 * 0.95 / seconds.max(1.0)).clamp(0.5, 20_000.0);
     }
 
+    /// Shows the place where playback began, unless the user is looking elsewhere.
+    pub fn turn_back(&mut self, t: f64) {
+        let span = self.width as f64 / self.zoom;
+        if self.follow && !self.away && !(self.left..self.left + span).contains(&t) {
+            self.left = (t - span * 0.05).max(0.0);
+        }
+    }
+
     /// Spacing of the drawn lines in beats, wide enough to read.
     fn lines(&self, p: &Project) -> f64 {
         let beat = 60.0 / p.tempo_map().fastest() * self.zoom;

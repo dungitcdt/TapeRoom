@@ -187,6 +187,7 @@
   "Loading files": "파일 불러오는 중",
   "Loading...": "불러오는 중...",
   "Loop (L)": "루프 (L)",
+  "Stopping returns to where playback started": "정지하면 재생을 시작한 위치로 돌아가기",
   "Loop on or off": "루프 켜기/끄기",
   "Make a theme from this one": "이것으로 테마 만들기",
   "Marker {}": "마커 {}",

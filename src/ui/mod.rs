@@ -246,6 +246,13 @@ impl App {
         self.start = false;
         self.backdrop = Default::default();
         self.view = self.view.for_new_project();
+        if let Some(look) = self.session.kept_look() {
+            self.view.zoom = look.zoom.clamp(0.5, 20_000.0);
+            self.view.left = look.left.max(0.0);
+            self.view.top = look.top;
+            // The height is known after the first frame; it must not cut this off before.
+            self.content_height = f32::INFINITY;
+        }
         self.words.next = 0;
         self.notes.clip = None;
         self.open_fx.clear();
@@ -347,7 +354,7 @@ impl App {
             self.time_line();
         }
         if hit(none, Key::Space) {
-            self.session.toggle_play();
+            self.toggle_play();
         }
         if hit(none, Key::R) {
             self.session.toggle_record();
@@ -411,6 +418,17 @@ impl App {
         }
         if hit(none, Key::F) {
             self.view.fit(self.session.project.end());
+        }
+    }
+
+    fn toggle_play(&mut self) {
+        if self.session.playing() { self.halt() } else { self.session.play() }
+    }
+
+    fn halt(&mut self) {
+        self.session.halt();
+        if self.session.config.return_on_stop {
+            self.view.turn_back(self.session.position());
         }
     }
 
@@ -634,7 +652,7 @@ impl App {
         }
         if tool_button(ui, theme, Glyph::Stop, None, size, tr("Stop (Space)")).clicked() {
             // A second press rewinds.
-            if playing { self.session.stop() } else { self.session.seek(0.0) }
+            if playing { self.halt() } else { self.session.seek(0.0) }
         }
         if tool_button(ui, theme, Glyph::Play, playing.then_some(*theme.play), size, tr("Play (Space)")).clicked() && !playing {
             self.session.play();
@@ -646,6 +664,10 @@ impl App {
         let lit = |on: bool| on.then_some(*theme.accent);
         if tool_button(ui, theme, Glyph::Font(icon::LOOP), lit(project.looping), size, tr("Loop (L)")).clicked() {
             project.looping = !project.looping;
+        }
+        let back = &mut self.session.config.return_on_stop;
+        if tool_button(ui, theme, Glyph::Return, lit(*back), size, tr("Stopping returns to where playback started")).clicked() {
+            *back = !*back;
         }
         ui.add_space(6.0);
         self.display(ui, theme);
@@ -905,7 +927,7 @@ impl App {
         if !exporting {
             self.shortcuts(&ctx);
             if crate::plugin_window::space_pressed() && !self.start && self.dialog.is_none() {
-                self.session.toggle_play();
+                self.toggle_play();
             }
             let at = self.session.position();
             for path in ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>()) {
@@ -935,6 +957,10 @@ impl App {
         // One undo step per finished gesture, not per frame of a drag.
         if !ctx.input(|i| i.pointer.any_down()) && !ctx.egui_wants_keyboard_input() && !self.session.writing() {
             self.session.commit();
+        }
+        // Once the view has come to rest, not in every frame of a movement.
+        if ctx.input(|i| !i.pointer.any_down() && i.zoom_delta() == 1.0 && i.smooth_scroll_delta() == Vec2::ZERO) {
+            self.session.keep_look(crate::session::Look { zoom: self.view.zoom, left: self.view.left, top: self.view.top });
         }
         self.session.save_config();
         let mark = if self.session.unsaved() { "* " } else { "" };
@@ -1215,6 +1241,19 @@ mod tests {
         assert!(notes.len() == 2 && far.iter().zip([57.0, 59.0]).all(|(a, b)| (a - b).abs() < 1e-3), "{notes:?}");
         s.click("As sung");
         assert!(s.clips(0)[0].notes.is_empty());
+        // The bar below moves through the clip, also while it plays.
+        let bar = s.app.notes_bar();
+        let begin = s.app.notes_place(0.0);
+        s.frame(vec![Event::PointerMoved(bar.left_top() + vec2(1.0, -40.0))]);
+        s.frame(vec![Event::Zoom(2.0)]);
+        (0..3).for_each(|_| s.frame(vec![]));
+        s.app.session.shared.playing.store(true, std::sync::atomic::Ordering::Relaxed);
+        s.drag(bar.left_center() + vec2(12.0, 0.0), vec2(bar.width(), 0.0));
+        (0..3).for_each(|_| s.frame(vec![]));
+        assert!(s.app.notes_place(0.0) < begin - 20.0, "{begin} {}", s.app.notes_place(0.0));
+        s.app.session.shared.playing.store(false, std::sync::atomic::Ordering::Relaxed);
+        s.drag(s.app.notes_bar().right_center() - vec2(12.0, 0.0), vec2(-bar.width(), 0.0));
+        assert_eq!(s.app.notes_place(0.0), begin);
         // By hand, up to the next key.
         let row = {
             let of = |n: &str| s.texts.iter().find(|(t, _)| t == n).unwrap().1.center();
@@ -1846,6 +1885,81 @@ mod tests {
         s.click(file.file_stem().unwrap().to_str().unwrap());
         assert!(s.app.start);
         s.app.session.config.recent.clear();
+        s.frame(vec![]);
+    }
+
+    #[test]
+    fn each_project_keeps_its_place() {
+        let mut s = with_two_tracks();
+        let file = |n: u32| std::env::temp_dir().join(format!("taperoom-zoom-{n}-{}.taperoom", std::process::id()));
+        assert!(s.app.session.save(file(1)));
+        s.key(Key::Plus, Modifiers::NONE);
+        let near = s.app.view.zoom;
+        assert!(near > 60.0);
+        s.app.view.left = 1.5;
+        s.app.view.top = 20.0;
+        // Low enough for the tracks not to fit.
+        s.size.y = 420.0;
+        (0..3).for_each(|_| s.frame(vec![]));
+        assert_eq!(s.app.view.top, 20.0);
+        // Looking closer is no change to the project.
+        assert!(!s.app.session.unsaved() && !s.app.session.can_undo());
+        // A copy under a new name begins with the same zoom and then has its own.
+        assert!(s.app.session.save(file(2)));
+        s.frame(vec![]);
+        (0..4).for_each(|_| s.key(Key::Minus, Modifiers::NONE));
+        let far = s.app.view.zoom;
+        assert!(far < 60.0);
+        s.app.proceed(Pending::New);
+        s.frame(vec![]);
+        assert_eq!((s.app.view.zoom, s.app.view.left, s.app.view.top), (60.0, 0.0, 0.0));
+        assert!(s.app.open_path(file(1)));
+        (0..3).for_each(|_| s.frame(vec![]));
+        assert_eq!((s.app.view.zoom, s.app.view.left, s.app.view.top), (near, 1.5, 20.0));
+        assert!(s.app.open_path(file(2)));
+        s.frame(vec![]);
+        assert_eq!(s.app.view.zoom, far);
+        // It is on disk for the next start.
+        let config: crate::session::Config = crate::session::read_json("config.json");
+        assert!((config.places[0].1.zoom - far).abs() < 1e-9 && (config.places[1].1.zoom - near).abs() < 1e-9);
+        (1..=2).for_each(|n| std::fs::remove_file(file(n)).unwrap());
+        (s.app.session.config.recent, s.app.session.config.places) = Default::default();
+        s.frame(vec![]);
+    }
+
+    #[test]
+    fn stopping_returns_to_the_start_if_wanted() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut s = with_two_tracks();
+        let shared = s.app.session.shared.clone();
+        let rate = s.app.session.rate() as f64;
+        let run = |s: &mut Screen, from: f64, to: f64| {
+            s.app.session.seek(from);
+            // As if a device were there to play.
+            s.app.session.started_at(from);
+            shared.playing.store(true, Relaxed);
+            shared.pos.store((to * rate) as i64, Relaxed);
+            s.frame(vec![]);
+        };
+        run(&mut s, 2.0, 90.0);
+        s.key(Key::Space, Modifiers::NONE);
+        shared.playing.store(false, Relaxed);
+        assert!((s.app.session.position() - 90.0).abs() < 0.01, "off at first");
+        s.app.session.config.return_on_stop = true;
+        run(&mut s, 2.0, 90.0);
+        assert!(s.app.view.left > 60.0);
+        s.key(Key::Space, Modifiers::NONE);
+        shared.playing.store(false, Relaxed);
+        assert!((s.app.session.position() - 2.0).abs() < 0.01);
+        assert!(s.app.view.left < 2.0, "the start is seen again");
+        // Going elsewhere while it plays makes that the start.
+        run(&mut s, 2.0, 5.0);
+        s.app.session.seek(8.0);
+        shared.pos.store((9.0 * rate) as i64, Relaxed);
+        s.key(Key::Space, Modifiers::NONE);
+        shared.playing.store(false, Relaxed);
+        assert!((s.app.session.position() - 8.0).abs() < 0.01);
+        s.app.session.config.return_on_stop = false;
         s.frame(vec![]);
     }
 

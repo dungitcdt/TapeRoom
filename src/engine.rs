@@ -64,7 +64,7 @@ pub struct Insert {
 }
 
 impl Insert {
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn new(fx: Arc<dyn Fx>) -> Self {
         Insert { fx, key: None, lanes: vec![] }
     }
@@ -208,7 +208,7 @@ pub struct GTrack {
 
 impl GTrack {
     /// An empty track.
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn new(input: Input, state: Arc<StripState>) -> Self {
         GTrack { id: 0, clips: vec![], armed: false, input, monitor: false, trim: 1.0, gain: 1.0, pan: 0.0, moves: Moves::default(), fx: vec![], key: None, state, out: Out::Master, sends: vec![] }
     }

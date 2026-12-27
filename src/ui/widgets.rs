@@ -72,6 +72,7 @@ pub enum Glyph {
     CountIn,
     Punch,
     PreRoll,
+    Return,
     Font(&'static str),
 }
 
@@ -126,6 +127,16 @@ pub fn draw_glyph(p: &Painter, c: Pos2, glyph: Glyph, size: f32, ink: Color32) {
             p.line_segment([at(-6.0, 0.0), at(0.5, 0.0)], line);
             p.add(Shape::line(vec![at(-2.2, -2.8), at(0.6, 0.0), at(-2.2, 2.8)], line));
             p.circle_filled(at(4.2, 0.0), 2.6 * k, ink);
+        }
+        Glyph::Return => {
+            // An arrow that turns around and runs back to a line.
+            p.line_segment([at(-6.0, -5.2), at(-6.0, 5.2)], line);
+            let turn = (0..=8).map(|i| {
+                let a = std::f32::consts::PI * i as f32 / 8.0;
+                at(2.2 + a.sin() * 3.4, -0.2 - a.cos() * 3.4)
+            });
+            p.add(Shape::line(std::iter::once(at(-1.0, -3.6)).chain(turn).chain([at(-3.2, 3.2)]).collect(), line));
+            p.add(Shape::line(vec![at(-0.8, 0.6), at(-3.6, 3.2), at(-0.8, 5.8)], line));
         }
         Glyph::Font(s) => {
 
