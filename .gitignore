@@ -1,1 +1,6 @@
 /target
+
+# Notes stay on this computer. Pictures of the README and texts of the releases do not.
+/docs/*
+!/docs/images/
+!/docs/releases/
