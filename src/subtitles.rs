@@ -29,7 +29,7 @@ fn draw(text: &str, font: &str, size: usize, width: usize) -> Drawn {
     unsafe {
         let dc = CreateCompatibleDC(None);
         let font = CreateFontW(
-            -(size as i32), 0, 0, 0, 700, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, &HSTRING::from(font),
+            -(size as i32), 0, 0, 0, 700, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, &HSTRING::from(crate::fonts::windows_name(font)),
         );
         let old_font = SelectObject(dc, font.into());
         let mut rect = RECT { right: width as i32, ..Default::default() };

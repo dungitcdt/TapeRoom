@@ -81,13 +81,14 @@ impl App {
             theme.fill(p, sheet, 12, *theme.panel, true);
         } else {
             p.rect_filled(sheet, 12, theme.panel.gamma_multiply(0.88));
+            p.add(theme.light(sheet, 12));
         }
         p.rect_stroke(sheet, 12, super::theme::hair(theme.text_dim.gamma_multiply(0.35)), StrokeKind::Inside);
 
         let head = area.with_max_y(area.top() + 46.0);
         let p = ui.painter();
         let mark = Rect::from_min_size(head.min + vec2(0.0, 2.0), vec2(42.0, 30.0));
-        theme.accent_fill(p, mark, 7, 1.0);
+        p.rect_filled(mark, 7, *theme.accent);
         for x in [-9.5, 9.5] {
             p.circle_filled(mark.center() + vec2(x, 0.0), 5.6, *theme.panel);
         }

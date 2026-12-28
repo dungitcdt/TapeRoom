@@ -114,7 +114,7 @@ impl App {
             let back = ui.painter().add(Shape::Noop);
             let card = ui.push_id(slot.uid, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
-                let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+                let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
                 let r = ui.interact(head, ui.scope_id().with("head"), Sense::click_and_drag());
                 r.widget_info(|| WidgetInfo::selected(Role::Button, true, !folded, kind.name()));
                 mixer::drag_effect(&r, theme, slot);
@@ -132,7 +132,7 @@ impl App {
                 let ink = if slot.bypass { *theme.text_dim } else { *theme.text };
                 let fade = if moving == Some(slot.uid) { 0.4 } else { 1.0 };
                 let p = ui.painter();
-                p.text(head.left_center() + vec2(28.0, 0.0), Align2::LEFT_CENTER, kind.name(), strong(11.5), ink.gamma_multiply(fade));
+                p.text(head.left_center() + vec2(28.0, 0.0), Align2::LEFT_CENTER, kind.name(), strong(10.5), ink.gamma_multiply(fade));
                 p.text(head.right_center() - vec2(32.0, 0.0), Align2::CENTER_CENTER, if folded { icon::NEXT } else { icon::DOWN }, super::theme::icons(7.5), *theme.text_dim);
                 let cross = Rect::from_center_size(head.right_center() - vec2(13.0, 0.0), Vec2::splat(18.0));
                 let mut end = super::timeline::child(ui, "end", cross, head);
@@ -215,7 +215,7 @@ impl App {
         ui.horizontal(|ui| {
             let (dot, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
             ui.painter().rect_filled(dot, 2, theme.track(t.color));
-            ui.add(TextEdit::singleline(&mut t.name).font(strong(12.5)).desired_width(f32::INFINITY)).on_hover_text(tr("Track name"));
+            ui.add(TextEdit::singleline(&mut t.name).font(strong(11.0)).desired_width(f32::INFINITY)).on_hover_text(tr("Track name"));
         });
         if open {
             self.track_controls(ui, theme, id);
@@ -290,7 +290,7 @@ impl App {
         let big = matches!(key, "track" | "clip");
         let text = if big { title.to_string() } else { title.to_uppercase() };
         let text = if !open && count > 0 { format!("{text} ({count})") } else { text };
-        let (font, ink) = if big { (strong(12.0), *theme.text) } else { (strong(9.5), *theme.text_dim) };
+        let (font, ink) = if big { (strong(11.0), *theme.text) } else { (strong(9.0), *theme.text_dim) };
         let galley = ui.painter().layout_no_wrap(text, font, ink);
         let width = if big { ui.available_width() } else { galley.size().x + 18.0 };
         let (rect, r) = ui.allocate_exact_size(vec2(width, 17.0), Sense::click());
@@ -448,7 +448,7 @@ fn chain_key(chain: Chain) -> u64 {
 }
 
 fn effect_row(ui: &mut Ui, theme: &Theme, name: &str, kind: &str, pick: impl Fn() -> Pick) -> bool {
-    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), if theme.compact { 16.0 } else { 19.0 }), Sense::click_and_drag());
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), if theme.compact { 15.5 } else { 17.0 }), Sense::click_and_drag());
     r.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
     if !ui.is_rect_visible(rect) {
         return false;
@@ -457,7 +457,7 @@ fn effect_row(ui: &mut Ui, theme: &Theme, name: &str, kind: &str, pick: impl Fn(
     if r.hovered() || r.dragged() || r.has_focus() {
         p.rect_filled(rect, 2, *theme.control);
     }
-    let end = p.text(rect.left_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(11.5), *theme.text).right();
+    let end = p.text(rect.left_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(10.5), *theme.text).right();
     p.text(pos2(end + 8.0, rect.center().y), Align2::LEFT_CENTER, kind, FontId::proportional(10.0), *theme.text_dim);
     if r.drag_started() {
         r.dnd_set_drag_payload(pick());
@@ -482,7 +482,7 @@ pub fn drag_tag(r: &Response, theme: &Theme, name: &str) {
 }
 
 fn heading(ui: &mut Ui, theme: &Theme, text: &str) {
-    ui.label(RichText::new(text).font(strong(12.0)).color(*theme.text));
+    ui.label(RichText::new(text).font(strong(11.0)).color(*theme.text));
     let line = ui.available_rect_before_wrap();
     ui.painter().hline(line.x_range(), line.top() - 1.0, super::theme::hair(theme.text_dim.gamma_multiply(0.3)));
     ui.add_space(2.0);
@@ -494,7 +494,7 @@ fn row(ui: &mut Ui, theme: &Theme, label: &str, add: impl FnOnce(&mut Ui)) {
         ui.set_min_height(20.0);
         let (rect, _) = ui.allocate_exact_size(vec2(58.0, 18.0), Sense::hover());
         let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-        p.text(rect.left_center(), Align2::LEFT_CENTER, label, FontId::proportional(11.0), *theme.text_dim);
+        p.text(rect.left_center(), Align2::LEFT_CENTER, label, FontId::proportional(10.5), *theme.text_dim);
         add(ui);
     });
 }

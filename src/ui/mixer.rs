@@ -14,7 +14,7 @@ use crate::vst3_host::PluginInfo;
 use eframe::egui::*;
 
 fn strip_width(theme: &Theme) -> f32 {
-    if theme.compact { 84.0 } else { 96.0 }
+    if theme.compact { 80.0 } else { 88.0 }
 }
 /// Meter key of the master strip. Track ids start above it.
 pub const MASTER: u64 = 0;
@@ -120,17 +120,11 @@ impl App {
         }
         let label = rect.with_min_y(rect.bottom() - 19.0);
         let p = ui.painter().with_clip_rect(clip);
-        let (top, bottom) = (mix(*theme.header, color, if selected { 0.30 } else { 0.16 }), mix(*theme.header, color, if selected { 0.18 } else { 0.06 }));
-        if theme.glass.is_some() {
-            theme.fill(&p, rect, 0, bottom, true);
-            gradient(&p, rect, color.gamma_multiply(if selected { 0.32 } else { 0.18 }), Color32::TRANSPARENT);
-        } else {
-            gradient(&p, rect, top, bottom);
-        }
+        theme.fill(&p, rect, 0, mix(*theme.header, color, if selected { 0.24 } else { 0.09 }), true);
         p.rect_filled(rect.with_max_y(rect.top() + 2.0), 0, color);
         p.rect_filled(label, 0, if selected { mix(color, Color32::WHITE, 0.25) } else { color });
         let text = p.with_clip_rect(label.shrink2(vec2(3.0, 0.0)).intersect(clip));
-        let galley = p.layout_no_wrap(name.clone(), strong(11.0), ink_on(color));
+        let galley = p.layout_no_wrap(name.clone(), strong(10.5), ink_on(color));
         // Long names keep their beginning.
         let x = (label.center().x - galley.size().x / 2.0).max(label.left() + 4.0);
         text.galley(pos2(x, label.center().y - galley.size().y / 2.0), galley, Color32::WHITE);
@@ -139,6 +133,7 @@ impl App {
         let mut ui = child(ui, ("strip", key), inner, clip);
         let ui = &mut ui;
         ui.spacing_mut().item_spacing = vec2(3.0, 4.0);
+        ui.spacing_mut().interact_size.y = 15.0;
         let controls = if chain == Chain::Master { 22.0 + 60.0 } else { 22.0 + 21.0 + 32.0 + 20.0 };
         let free = inner.height() - controls;
         let tall = (free * if theme.compact { 0.42 } else { 0.5 }).max(118.0).min(free);
@@ -297,7 +292,7 @@ impl App {
         let mut rows = vec![];
         for (i, slot) in slots.iter().enumerate() {
             let error = self.session.plugins.get(&slot.uid).and_then(|p| p.live.as_ref().err());
-            let (rect, _) = ui.allocate_exact_size(vec2(width, if theme.compact { 15.5 } else { 17.0 }), Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(vec2(width, if theme.compact { 14.5 } else { 15.5 }), Sense::hover());
             let r = ui.interact(rect, ui.scope_id().with(("slot", slot.uid)), Sense::click_and_drag());
             rows.push(rect);
             drag_effect(&r, theme, slot);
@@ -310,11 +305,11 @@ impl App {
             let fill = if r.hovered() { *theme.control_hover } else { *theme.control };
             p.rect_filled(rect, 2, if lit { mix(fill, *theme.accent, 0.16) } else { fill });
             let fade = if moving == Some(slot.uid) { 0.4 } else { 1.0 };
-            let dot = if error.is_some() { *theme.record } else if lit { *theme.accent } else { *theme.text_dim };
+            let dot = if error.is_some() { *theme.record } else if lit { theme.on_panel(theme.accent) } else { *theme.text_dim };
             p.text(power.center(), Align2::CENTER_CENTER, icon::POWER, super::theme::icons(8.5), dot);
             let ink = if error.is_some() { *theme.record } else if lit { *theme.text } else { *theme.text_dim };
-            let text = rect.with_min_x(power.right() + 1.0).with_max_x(rect.right() - 3.0);
-            p.with_clip_rect(text.intersect(ui.clip_rect())).text(text.left_center(), Align2::LEFT_CENTER, &slot.name, FontId::proportional(10.5), ink.gamma_multiply(fade));
+            let text = rect.with_min_x(power.right()).with_max_x(rect.right() - 1.0);
+            p.with_clip_rect(text.intersect(ui.clip_rect())).text(text.left_center(), Align2::LEFT_CENTER, &slot.name, FontId::proportional(9.5), ink.gamma_multiply(fade));
             if pr.clicked() {
                 toggle = Some(i);
             }
@@ -508,7 +503,7 @@ impl App {
         let mut remove = None;
         for (i, send) in track.sends.iter_mut().enumerate().filter(|_| open) {
             let Some((_, name)) = buses.iter().find(|(b, _)| *b == send.to) else { continue };
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 17.0), Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 15.5), Sense::hover());
             let r = ui.interact(rect, ui.scope_id().with(("send", i)), Sense::click_and_drag());
             r.widget_info(|| WidgetInfo::slider(true, send.db as f64, name));
             if r.dragged() {
@@ -523,7 +518,7 @@ impl App {
             let level = rect.with_max_x(rect.left() + rect.width() * (send.db - MIN_DB) / (MAX_DB - MIN_DB));
             p.rect_filled(level, 2, theme.accent.gamma_multiply(0.35));
             let text = p.with_clip_rect(rect.with_max_x(rect.right() - 26.0).intersect(ui.clip_rect()));
-            text.text(rect.left_center() + vec2(5.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(10.5), *theme.text);
+            text.text(rect.left_center() + vec2(5.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(9.5), *theme.text);
             p.text(rect.right_center() - vec2(4.0, 0.0), Align2::RIGHT_CENTER, db_short(send.db), digits(9.5), *theme.text);
             let r = r.on_hover_text(tr("Drag sideways to set the level. Right-click to remove."));
             context(&r).show(|ui| {

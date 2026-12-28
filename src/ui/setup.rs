@@ -38,7 +38,7 @@ impl Setup {
         let config: Config = read_json("config.json");
         i18n::load_user_languages(&config_dir().join("languages"));
         i18n::set_language(&config.language);
-        theme::install_fonts(ctx, theme::SEGOE, &config.language);
+        theme::install_fonts(ctx, crate::fonts::INTER, &config.language);
         let theme = Theme::default();
         theme.apply(ctx);
         let before = place.installed();

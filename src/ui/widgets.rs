@@ -76,6 +76,8 @@ pub enum Glyph {
     Return,
     SnapPlayhead,
     Font(&'static str),
+    /// The same as a solid shape, if there is one.
+    Solid(&'static str),
 }
 
 pub fn draw_glyph(p: &Painter, c: Pos2, glyph: Glyph, size: f32, ink: Color32) {
@@ -148,8 +150,8 @@ pub fn draw_glyph(p: &Painter, c: Pos2, glyph: Glyph, size: f32, ink: Color32) {
                 p.line_segment([at(x, 0.4), at(x, 6.2)], line);
             }
         }
-        Glyph::Font(s) => {
-
+        Glyph::Solid(s) if super::hardware::solid(p, c, s, size, ink) => {}
+        Glyph::Font(s) | Glyph::Solid(s) => {
             p.text(c, Align2::CENTER_CENTER, s, icons(size), ink);
         }
     }
@@ -167,17 +169,22 @@ pub fn tool_button(ui: &mut Ui, theme: &Theme, glyph: Glyph, on: Option<Color32>
     r.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), on.is_some(), tip));
     let p = ui.painter();
     match on {
-        Some(c) if c == *theme.accent => theme.accent_fill(p, rect, theme.corner(), 1.0),
         Some(c) => drop(p.rect_filled(rect, theme.corner(), c)),
         None if r.is_pointer_button_down_on() => drop(p.rect_filled(rect, theme.corner(), *theme.control)),
         None if r.hovered() => drop(p.rect_filled(rect, theme.corner(), *theme.control_hover)),
         None => {}
     }
     let ink = match (on, glyph) {
-        (Some(_), _) => *theme.text_on_color,
+        (Some(c), _) => theme.on(c),
         (None, Glyph::Record) => *theme.record,
+        // Solid shapes overlap, which would show if they were transparent.
+        _ if !ui.is_enabled() && theme.hardware => mix(*theme.toolbar, *theme.text_dim, 0.4),
         _ if !ui.is_enabled() => theme.text_dim.gamma_multiply(0.45),
         _ => *theme.text,
+    };
+    let glyph = match glyph {
+        Glyph::Font(s) if theme.hardware => Glyph::Solid(s),
+        other => other,
     };
     draw_glyph(p, rect.center(), glyph, size.y.min(size.x) * 0.58, ink);
     focus_ring(p, &r, theme);
@@ -185,23 +192,23 @@ pub fn tool_button(ui: &mut Ui, theme: &Theme, glyph: Glyph, on: Option<Color32>
 }
 
 /// A lettered on/off button such as M, S or R.
-pub fn letter_toggle(ui: &mut Ui, theme: &Theme, letter: &str, on: &mut bool, color: Color32, tip: &str) {
+pub fn letter_toggle(ui: &mut Ui, theme: &Theme, letter: &'static str, on: &mut bool, color: Color32, tip: &str) {
     let (rect, r) = ui.allocate_exact_size(vec2(18.0, 16.0), Sense::click());
     if r.clicked() {
         *on = !*on;
     }
     r.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, *on, tip));
     let (fill, ink) = match (*on, r.hovered()) {
-        (true, _) => (color, *theme.text_on_color),
+        (true, _) => (color, theme.on(color)),
         (false, true) => (*theme.control_hover, *theme.text),
         (false, false) => (*theme.control, *theme.text_dim),
     };
     let p = ui.painter();
     p.rect_filled(rect, 2, fill);
     if letter.is_ascii() {
-        p.text(rect.center(), Align2::CENTER_CENTER, letter, strong(10.5), ink);
+        p.text(rect.center(), Align2::CENTER_CENTER, letter, strong(10.0), ink);
     } else {
-        p.text(rect.center(), Align2::CENTER_CENTER, letter, icons(10.0), ink);
+        draw_glyph(p, rect.center(), if theme.hardware { Glyph::Solid(letter) } else { Glyph::Font(letter) }, 10.0, ink);
     }
     focus_ring(p, &r, theme);
     r.on_hover_text(tip);
@@ -395,12 +402,12 @@ pub fn name_label(ui: &mut Ui, theme: &Theme, name: &mut String, rename: &mut Op
 
 /// A compact box that opens a menu.
 pub fn dropdown<R>(ui: &mut Ui, theme: &Theme, text: &str, width: f32, tip: &str, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
-    let (rect, r) = ui.allocate_exact_size(vec2(width, 17.0), Sense::click());
+    let (rect, r) = ui.allocate_exact_size(vec2(width, 16.0), Sense::click());
     r.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{tip}: {text}")));
     let p = ui.painter();
     p.rect_filled(rect, 2, if r.hovered() { *theme.control_hover } else { *theme.control });
     let clip = rect.shrink2(vec2(5.0, 0.0)).with_max_x(rect.right() - 13.0);
-    p.with_clip_rect(clip.intersect(ui.clip_rect())).text(clip.left_center(), Align2::LEFT_CENTER, text, FontId::proportional(10.5), *theme.text);
+    p.with_clip_rect(clip.intersect(ui.clip_rect())).text(clip.left_center(), Align2::LEFT_CENTER, text, FontId::proportional(10.0), *theme.text);
     p.text(rect.right_center() - vec2(7.0, 0.0), Align2::CENTER_CENTER, icon::DOWN, icons(7.0), *theme.text_dim);
     focus_ring(p, &r, theme);
     let shown = menu(&r).show(|ui| {
@@ -413,7 +420,7 @@ pub fn dropdown<R>(ui: &mut Ui, theme: &Theme, text: &str, width: f32, tip: &str
 
 /// A dim, spaced caption above a group of controls.
 pub fn caption(ui: &mut Ui, theme: &Theme, text: &str) {
-    ui.label(RichText::new(text.to_uppercase()).font(strong(9.5)).color(*theme.text_dim).extra_letter_spacing(0.6));
+    ui.label(RichText::new(text.to_uppercase()).font(strong(9.0)).color(*theme.text_dim).extra_letter_spacing(0.6));
 }
 
 /// Fills with a vertical blend, which gives flat areas some depth.
@@ -502,29 +509,33 @@ impl Knob<'_> {
         r.widget_info(|| WidgetInfo::slider(true, *value as f64, self.name));
         let t = self.travel(*value).clamp(0.0, 1.0);
         let c = rect.center();
-        let radius = self.size / 2.0 - 1.5;
-        let width = (self.size / 13.0).clamp(1.6, 3.2);
         let p = ui.painter();
-        let point = |t: f32, radius: f32| {
-            let a = (0.75 + t * 1.5) * std::f32::consts::PI;
-            c + vec2(a.cos(), a.sin()) * radius
-        };
-        let arc = |from: f32, to: f32, stroke: epaint::PathStroke| {
-            let n = ((to - from).abs() * 40.0).ceil().max(1.0) as usize;
-            let points = (0..=n).map(|i| point(from + (to - from) * i as f32 / n as f32, radius)).collect();
-            p.add(Shape::line(points, stroke));
-        };
-        arc(0.0, 1.0, Stroke::new(width, *theme.lcd).into());
-        let from = if self.centred { 0.5 } else { 0.0 };
-        if (t - from).abs() > 0.002 {
-            arc(from, t, theme.accent_stroke(width));
-        }
         let hot = r.hovered() || r.dragged();
-        let body = radius - width - 0.5;
-        p.circle_filled(c + vec2(0.0, 0.8), body, Color32::from_black_alpha(70));
-        p.circle_filled(c, body, mix(*theme.control_hover, *theme.text, if hot { 0.18 } else { 0.06 }));
-        p.circle_filled(c, body - 1.0, if hot { *theme.control_hover } else { *theme.control });
-        p.line_segment([point(t, body * 0.35), point(t, body - 0.5)], Stroke::new(width * 0.8, *theme.text));
+        let from = if self.centred { 0.5 } else { 0.0 };
+        if let Some(art) = theme.art {
+            super::hardware::knob(p, theme, art, rect, t, from, hot);
+        } else {
+            let radius = self.size / 2.0 - 1.5;
+            let width = (self.size / 13.0).clamp(1.6, 3.2);
+            let point = |t: f32, radius: f32| {
+                let a = (0.75 + t * 1.5) * std::f32::consts::PI;
+                c + vec2(a.cos(), a.sin()) * radius
+            };
+            let arc = |from: f32, to: f32, stroke: Stroke| {
+                let n = ((to - from).abs() * 40.0).ceil().max(1.0) as usize;
+                let points = (0..=n).map(|i| point(from + (to - from) * i as f32 / n as f32, radius)).collect();
+                p.add(Shape::line(points, stroke));
+            };
+            arc(0.0, 1.0, Stroke::new(width, *theme.lcd));
+            if (t - from).abs() > 0.002 {
+                arc(from, t, Stroke::new(width, *theme.accent));
+            }
+            let body = radius - width - 0.5;
+            p.circle_filled(c + vec2(0.0, 0.8), body, Color32::from_black_alpha(70));
+            p.circle_filled(c, body, mix(*theme.control_hover, *theme.text, if hot { 0.18 } else { 0.06 }));
+            p.circle_filled(c, body - 1.0, if hot { *theme.control_hover } else { *theme.control });
+            p.line_segment([point(t, body * 0.35), point(t, body - 0.5)], Stroke::new(width * 0.8, *theme.text));
+        }
         if r.has_focus() {
             p.circle_stroke(c, self.size / 2.0, Stroke::new(1.0, *theme.accent));
         }
@@ -612,7 +623,7 @@ pub fn fader(ui: &mut Ui, theme: &Theme, db: &mut f32, size: Vec2, name: &str) -
         let x = |t: f32| rect.left() + end + t * length;
         let bar = |a: f32, b: f32| Rect::from_x_y_ranges(a..=b, c.y - 1.5..=c.y + 1.5);
         p.rect_filled(bar(x(0.0), x(1.0)), 1.5, *theme.lcd);
-        theme.accent_fill(p, bar(x(0.0), x(pos)), 1.5, if hot { 1.0 } else { 0.8 });
+        p.rect_filled(bar(x(0.0), x(pos)), 1.5, theme.accent.gamma_multiply(if hot { 1.0 } else { 0.8 }));
         p.circle_filled(pos2(x(pos), c.y), 4.5, if hot { *theme.text } else { mix(*theme.text, *theme.control, 0.25) });
     }
     focus_ring(p, &r, theme);
@@ -744,7 +755,7 @@ pub fn parse_clock(text: &str) -> Option<f64> {
 
 /// Tabs side by side over the whole width.
 pub fn tabs(ui: &mut Ui, theme: &Theme, names: &[&str], chosen: &mut usize) {
-    let height = if theme.compact { 20.0 } else { 24.0 };
+    let height = if theme.compact { 19.0 } else { 22.0 };
     let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     ui.painter().rect_filled(area, theme.corner(), theme.lcd.gamma_multiply(if theme.dark { 0.7 } else { 0.12 }));
     let width = area.width() / names.len() as f32;
@@ -757,7 +768,7 @@ pub fn tabs(ui: &mut Ui, theme: &Theme, names: &[&str], chosen: &mut usize) {
         if on || r.hovered() {
             p.rect_filled(rect, theme.corner(), if on { *theme.control } else { theme.control.gamma_multiply(0.45) });
         }
-        p.text(rect.center(), Align2::CENTER_CENTER, name, strong(11.0), if on { *theme.text } else { *theme.text_dim });
+        p.text(rect.center(), Align2::CENTER_CENTER, name, strong(10.5), if on { *theme.text } else { *theme.text_dim });
         focus_ring(p, &r, theme);
         if r.clicked() {
             *chosen = i;
@@ -780,6 +791,10 @@ pub fn swatch(ui: &mut Ui, color: Color32, on: bool, tip: String) -> bool {
 /// A thin line between groups of buttons.
 pub fn divider(ui: &mut Ui, theme: &Theme) {
     let (rect, _) = ui.allocate_exact_size(vec2(11.0, 18.0), Sense::hover());
+    if theme.hardware {
+        // The groups have edges of their own.
+        return;
+    }
     ui.painter().vline(rect.center().x, rect.y_range(), super::theme::hair(theme.text_dim.gamma_multiply(0.3)));
 }
 
@@ -805,7 +820,8 @@ pub fn tool_window(ctx: &Context, theme: &Theme, window: Window<'_>, id: Id, tit
         // The width is known only now.
         let bar = ui.min_rect().with_max_y(ui.min_rect().top() + TITLE_BAR);
         let r = theme.rounding;
-        ui.painter().set(back, Shape::rect_filled(bar, CornerRadius { nw: r, ne: r, sw: 0, se: 0 }, *theme.toolbar));
+        let title = Shape::rect_filled(bar, CornerRadius { nw: r, ne: r, sw: 0, se: 0 }, if theme.hardware { *theme.accent } else { *theme.toolbar });
+        ui.painter().set(back, Shape::Vec(vec![title, theme.light(ui.min_rect(), r)]));
         ui.painter().hline(bar.x_range(), bar.bottom(), super::theme::hair(*theme.outline));
         ui.painter().galley(pos2(bar.left() + 10.0, bar.center().y - text.size().y / 2.0), text, *theme.text);
         if close_button(ui, theme, Rect::from_min_max(pos2(bar.right() - 28.0, bar.top()), bar.max)) {

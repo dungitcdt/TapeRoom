@@ -58,7 +58,11 @@ impl App {
                     });
 
                     ui.add_space(4.0);
-                    editor(ui, &theme, kind, &mut slot.params, live.as_deref(), rate, false);
+                    let mut controls = |ui: &mut Ui| editor(ui, &theme, kind, &mut slot.params, live.as_deref(), rate, false);
+                    match theme.art {
+                        Some(art) => super::hardware::shell(ui, &theme, art, kind.name(), theme.track(kind as usize), 10.0, controls),
+                        None => controls(ui),
+                    }
             });
             if !open {
                 self.open_fx.retain(|u| *u != uid);
@@ -158,7 +162,7 @@ pub fn editor(ui: &mut Ui, theme: &Theme, kind: Kind, v: &mut [f32], live: Optio
 fn all_knobs(ui: &mut Ui, theme: &Theme, kind: Kind, v: &mut [f32], narrow: bool) {
     let params = kind.params();
     if !narrow {
-        return knobs(ui, theme, kind, v, 0..=params.len() - 1);
+        return knobs(ui, theme, kind, v, 0..=params.len() - 1, false);
     }
     // As many in a row as fit.
     let room = ui.available_width();
@@ -170,7 +174,7 @@ fn all_knobs(ui: &mut Ui, theme: &Theme, kind: Kind, v: &mut [f32], narrow: bool
             to += 1;
             used += 4.0 + knob_width(&params[to]);
         }
-        knobs(ui, theme, kind, v, from..=to);
+        knobs(ui, theme, kind, v, from..=to, true);
         from = to + 1;
     }
 }
@@ -192,14 +196,15 @@ pub fn value_text(p: &Param, v: f32) -> String {
     }
 }
 
-fn knob(ui: &mut Ui, theme: &Theme, p: &Param, value: &mut f32, name: &str) {
+fn knob(ui: &mut Ui, theme: &Theme, p: &Param, value: &mut f32, name: &str, narrow: bool) {
     let width = knob_width(p);
-    ui.allocate_ui_with_layout(vec2(width, 74.0), Layout::top_down(Align::Center), |ui| {
+    let size = if theme.hardware && !narrow { 46.0 } else { 36.0 };
+    ui.allocate_ui_with_layout(vec2(width, 38.0 + size), Layout::top_down(Align::Center), |ui| {
         ui.set_width(width);
         ui.spacing_mut().item_spacing.y = 3.0;
         ui.label(RichText::new(name).size(10.5).color(*theme.text_dim));
         if p.steps.is_empty() {
-            let k = Knob { range: (p.min, p.max), default: p.default, log: p.log, centred: p.min == -p.max, size: 36.0, name };
+            let k = Knob { range: (p.min, p.max), default: p.default, log: p.log, centred: p.min == -p.max, size, name };
             k.show(ui, theme, value, |v| value_text(p, v));
             ui.label(RichText::new(value_text(p, *value)).font(digits(10.0)));
         } else {
@@ -213,12 +218,12 @@ fn knob(ui: &mut Ui, theme: &Theme, p: &Param, value: &mut f32, name: &str) {
     });
 }
 
-fn knobs(ui: &mut Ui, theme: &Theme, kind: Kind, values: &mut [f32], range: RangeInclusive<usize>) {
+fn knobs(ui: &mut Ui, theme: &Theme, kind: Kind, values: &mut [f32], range: RangeInclusive<usize>, narrow: bool) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         for i in range {
             let p = &kind.params()[i];
-            knob(ui, theme, p, &mut values[i], p.name);
+            knob(ui, theme, p, &mut values[i], p.name, narrow);
         }
     });
 }
@@ -396,7 +401,7 @@ fn one_band(ui: &mut Ui, theme: &Theme, v: &mut [f32], picked: Id) {
         ui.spacing_mut().item_spacing.x = 4.0;
         for (i, name) in [(f, "Freq"), (gain, "Gain"), (width, "Q")] {
             if let Some(i) = i {
-                knob(ui, theme, &Kind::Eq.params()[i], &mut v[i], name);
+                knob(ui, theme, &Kind::Eq.params()[i], &mut v[i], name, true);
             }
         }
     });
@@ -467,9 +472,9 @@ fn dynamics(ui: &mut Ui, theme: &Theme, kind: Kind, v: &mut [f32], live: Option<
         ui.vertical(|ui| {
             let count = kind.params().len();
             let half = count.div_ceil(2).max(3).min(count);
-            knobs(ui, theme, kind, v, 0..=half - 1);
+            knobs(ui, theme, kind, v, 0..=half - 1, false);
             if half < count {
-                knobs(ui, theme, kind, v, half..=count - 1);
+                knobs(ui, theme, kind, v, half..=count - 1, false);
             }
         });
     });

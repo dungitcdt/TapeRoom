@@ -9,7 +9,7 @@ use crate::model::*;
 use crate::session::Source;
 use eframe::egui::*;
 
-pub const HEADER: f32 = 232.0;
+pub const HEADER: f32 = 216.0;
 /// Strip above the bar numbers that holds markers and the loop.
 const STRIP: f32 = 20.0;
 const RULER: f32 = 47.0;
@@ -393,10 +393,13 @@ impl App {
         theme.fill(ui.painter(), rect, 0, *theme.toolbar, true);
         ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, super::theme::hair(*theme.outline));
         let mut ui = child(ui, "corner", rect.shrink2(vec2(8.0, 0.0)), rect);
+        super::theme::dense(&mut ui);
         ui.horizontal_centered(|ui| {
             if ui.button(tr("Add track")).clicked() {
                 self.add_track();
             }
+            ui.add_space(if theme.hardware { 5.0 } else { 0.0 });
+            let group = super::hardware::Hollow::begin(ui);
             if tool_button(ui, theme, Glyph::Font(icon::LINK), None, vec2(24.0, 22.0), tr("App audio...")).clicked() {
                 self.open_link();
             }
@@ -406,6 +409,7 @@ impl App {
             if tool_button(ui, theme, Glyph::Font(icon::FLAG), None, vec2(24.0, 22.0), tr("Add marker (M)")).clicked() {
                 self.add_marker();
             }
+            group.end(ui, theme, 20.0);
         });
     }
 
@@ -727,9 +731,6 @@ impl App {
         if bg.clicked() || grab.clicked() {
             self.view.track = Some(id);
         }
-        if grab.hovered() || grab.dragged() {
-            ui.set_cursor_icon(CursorIcon::Grab);
-        }
         if grab.dragged() && let Some(at) = grab.interact_pointer_pos() {
             self.reorder(id, self.view.row_at(at.y));
         }
@@ -755,7 +756,7 @@ impl App {
             ui.spacing_mut().interact_size.y = 16.0;
             ui.horizontal(|ui| {
                 let width = inner.width() - 4.0 * 21.0;
-                let r = name_label(ui, theme, &mut track.name, &mut self.view.rename, Place::Header, id, width, 12.0);
+                let r = name_label(ui, theme, &mut track.name, &mut self.view.rename, Place::Header, id, width, 11.0);
                 if r.clicked() {
                     self.view.track = Some(id);
                 }
@@ -766,14 +767,15 @@ impl App {
                 letter_toggle(ui, theme, icon::HEADPHONES, &mut track.monitor, *theme.play, tr("Hear the input live"));
             });
             ui.horizontal(|ui| {
-                link = super::mixer::input_picker(ui, theme, &mut track.input, &inputs, 88.0);
-                fader(ui, theme, &mut track.volume_db, vec2(inner.width() - 91.0, 17.0), &trf("{} volume", &[&name]));
+                link = super::mixer::input_picker(ui, theme, &mut track.input, &inputs, 80.0);
+                fader(ui, theme, &mut track.volume_db, vec2(inner.width() - 83.0, 16.0), &trf("{} volume", &[&name]));
             });
         }
         // Buttons at the foot of the number, as many as there is room for.
         let takes = !track.takes.is_empty();
         let room = rect.height() > 62.0;
         let mut toggle = false;
+        let mut on_button = false;
         for (what, shown) in [("takes", takes), ("lanes", !takes || room)] {
             if !shown {
                 continue;
@@ -790,6 +792,7 @@ impl App {
             let ink = if on { *theme.background } else { ink_on(color) };
             let r = ui.interact(place, ui.scope_id().with("button"), Sense::click());
             r.widget_info(|| WidgetInfo::selected(Role::Button, true, on, &tip));
+            on_button |= r.hovered();
             if on {
                 ui.painter().rect_filled(place, 2, *theme.text);
             } else if r.hovered() || live {
@@ -804,6 +807,10 @@ impl App {
                     toggle = true;
                 }
             }
+        }
+        // The number counts as hovered under its buttons too, as they cannot be dragged.
+        if grab.dragged() || grab.hovered() && !on_button {
+            ui.set_cursor_icon(CursorIcon::Grab);
         }
         if toggle {
             self.toggle_lanes(id);
@@ -866,15 +873,15 @@ impl App {
         let ui = &mut ui;
         let p = ui.painter().clone();
         const GAP: f32 = 3.0;
-        let height = 17.0f32.min(area.height() - 4.0);
+        let height = 15.5f32.min(area.height() - 4.0);
         let inner = area.shrink((area.height() - height).min(2.0 * GAP) / 2.0);
         // Lay out first, so that the frame fits the rows and the last place can say what is left.
         let mut places: Vec<Rect> = vec![];
         let mut at = inner.min;
         for (i, slot) in slots.iter().enumerate() {
-            let text = p.layout_no_wrap(slot.name.clone(), FontId::proportional(10.0), *theme.text).size().x;
-            let width = (text + 24.0).min(inner.width());
-            let more = if i + 1 < slots.len() { 26.0 } else { 0.0 };
+            let text = p.layout_no_wrap(slot.name.clone(), FontId::proportional(9.5), *theme.text).size().x;
+            let width = (text + 20.0).min(inner.width());
+            let more = if i + 1 < slots.len() { 20.0 } else { 0.0 };
             let last_row = at.y + 2.0 * height + GAP > inner.bottom() + 0.5;
             if at.x > inner.left() && at.x + width + if last_row { more } else { 0.0 } > inner.right() {
                 if last_row {
@@ -900,7 +907,7 @@ impl App {
             super::mixer::drag_effect(&r, theme, slot);
             let fade = if moving == Some(slot.uid) { 0.4 } else { 1.0 };
             r.widget_info(|| WidgetInfo::labeled(Role::Button, true, &slot.name));
-            let power = rect.with_max_x(rect.left() + 17.0);
+            let power = rect.with_max_x(rect.left() + 16.0);
             let pr = ui.interact(power, ui.scope_id().with(("chip power", slot.uid)), Sense::click());
             pr.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, !slot.bypass, trf("{} on", &[&slot.name])));
             let lit = !slot.bypass && !failed;
@@ -909,11 +916,11 @@ impl App {
             if pr.hovered() {
                 p.rect_filled(power, 2, *theme.control_hover);
             }
-            let dot = if failed { *theme.record } else if lit { *theme.accent } else { *theme.text_dim };
+            let dot = if failed { *theme.record } else if lit { theme.on_panel(theme.accent) } else { *theme.text_dim };
             p.text(power.center(), Align2::CENTER_CENTER, icon::POWER, theme::icons(8.5), dot);
             let text = rect.with_min_x(power.right()).with_max_x(rect.right() - 2.0);
             let ink = if failed { *theme.record } else if lit { *theme.text } else { *theme.text_dim };
-            p.with_clip_rect(text.intersect(seen)).text(text.left_center(), Align2::LEFT_CENTER, &slot.name, FontId::proportional(10.0), ink.gamma_multiply(fade));
+            p.with_clip_rect(text.intersect(seen)).text(text.left_center(), Align2::LEFT_CENTER, &slot.name, FontId::proportional(9.5), ink.gamma_multiply(fade));
             if pr.clicked() {
                 toggle = Some(slot.uid);
             } else if r.clicked() {

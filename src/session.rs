@@ -54,6 +54,9 @@ pub struct Config {
     /// The theme to return to when changing between light and dark.
     pub other_theme: String,
     pub font: String,
+    /// False in files from before version 1.3, whose "Segoe UI" was the default and nobody's choice.
+    #[serde(default)]
+    pub font_is_chosen: bool,
     /// Smaller rows and margins, for small screens and large projects.
     pub compact: bool,
     pub wallpaper: crate::ui::Wallpaper,
@@ -85,7 +88,18 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { audio: AudioConfig::default(), theme: "Tape".into(), other_theme: String::new(), font: "Segoe UI".into(), compact: false, wallpaper: Default::default(), effects_tab: false, language: "en".into(), linked_app: String::new(), recent: vec![], places: vec![], return_on_stop: false, snap_playhead: false, video_place: None, look_for_updates: true, last_look: 0, version_seen: String::new(), folded: vec![], original_size: vec![] }
+        Config { audio: AudioConfig::default(), theme: "Tape".into(), other_theme: String::new(), font: crate::fonts::INTER.into(), font_is_chosen: true, compact: false, wallpaper: Default::default(), effects_tab: false, language: "en".into(), linked_app: String::new(), recent: vec![], places: vec![], return_on_stop: false, snap_playhead: false, video_place: None, look_for_updates: true, last_look: 0, version_seen: String::new(), folded: vec![], original_size: vec![] }
+    }
+}
+
+impl Config {
+    /// Moves settings of older versions to the present defaults.
+    pub fn renew(mut self) -> Self {
+        if !self.font_is_chosen && self.font == crate::ui::theme::SEGOE {
+            self.font = crate::fonts::INTER.into();
+        }
+        self.font_is_chosen = true;
+        self
     }
 }
 
@@ -343,7 +357,7 @@ impl Session {
                 }
             });
         }
-        let config: Config = read_json("config.json");
+        let config = read_json::<Config>("config.json").renew();
         let project = Project::default();
         Session {
             committed: project.clone(),

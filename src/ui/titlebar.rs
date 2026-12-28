@@ -156,7 +156,7 @@ impl App {
         // The mark of the app: two reels.
         let mark = Rect::from_center_size(rect.left_center() + vec2(19.0, 0.0), vec2(18.0, 13.0));
         let p = ui.painter().clone();
-        theme.accent_fill(&p, mark, 3, 1.0);
+        p.rect_filled(mark, 3, *theme.accent);
         for x in [-4.0, 4.0] {
             p.circle_filled(mark.center() + vec2(x, 0.0), 2.4, *theme.toolbar);
         }

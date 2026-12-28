@@ -56,6 +56,7 @@ impl App {
             let list = rect.with_max_x(rect.left() + LIST);
             ui.painter().rect_filled(list, CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 }, *theme.toolbar);
             ui.painter().vline(list.right(), rect.y_range(), super::theme::hair(*theme.outline));
+            ui.painter().add(theme.light(rect, 8));
             let mut left = child(ui, "pages", list.shrink2(vec2(8.0, 12.0)), list);
             self.page_list(&mut left, &theme);
 
@@ -122,9 +123,10 @@ impl App {
             Page::AppAudio => self.link_page(ui),
             Page::Plugins => self.plugins_page(ui, theme),
             Page::Themes => {
-                self.theme_picker(ui, theme);
                 self.size_picker(ui);
                 self.font_picker(ui, theme);
+                ui.add_space(8.0);
+                self.theme_picker(ui, theme);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button(tr("Make a theme from this one")).on_hover_text(tr("Saves the colours to a file you can edit.")).clicked() {
@@ -385,8 +387,8 @@ impl App {
                 }
                 ui.data_mut(|d| d.insert_temp(search, text));
             });
-            if current != super::theme::SEGOE && ui.button(tr("Default font")).clicked() {
-                chosen = Some(super::theme::SEGOE.into());
+            if current != crate::fonts::INTER && ui.button(tr("Default font")).clicked() {
+                chosen = Some(crate::fonts::INTER.into());
             }
         });
         ui.label(RichText::new(tr("Fonts of this computer that have every Vietnamese letter.")).color(*theme.text_dim));
@@ -398,7 +400,8 @@ impl App {
 
     pub fn install_font(&mut self, ctx: &Context) {
         if !super::theme::install_fonts(ctx, &self.session.config.font, &self.session.config.language) {
-            let name = std::mem::replace(&mut self.session.config.font, super::theme::SEGOE.into());
+            let name = std::mem::replace(&mut self.session.config.font, crate::fonts::INTER.into());
+            super::theme::install_fonts(ctx, crate::fonts::INTER, &self.session.config.language);
             self.session.messages.push(trf("The font {} is not on this computer.", &[&name]));
         }
     }
@@ -477,7 +480,7 @@ pub fn brand(ui: &mut Ui, theme: &Theme) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
     let p = ui.painter();
     let mark = Rect::from_min_size(rect.min + vec2(2.0, 6.0), vec2(62.0, 44.0));
-    theme.accent_fill(p, mark, 9, 1.0);
+    p.rect_filled(mark, 9, *theme.accent);
     for x in [-14.0, 14.0] {
         p.circle_filled(mark.center() + vec2(x, 0.0), 8.2, *theme.panel);
     }
@@ -495,6 +498,11 @@ fn about(ui: &mut Ui, theme: &Theme) {
             ui.label(value);
             ui.end_row();
         }
+    });
+    ui.add_space(10.0);
+    // Its licence asks to travel with it.
+    CollapsingHeader::new("Inter font - SIL Open Font License 1.1").show(ui, |ui| {
+        ui.label(RichText::new(crate::fonts::INTER_LICENSE).size(10.5).color(*theme.text_dim));
     });
 }
 

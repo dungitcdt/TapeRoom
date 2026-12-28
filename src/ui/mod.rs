@@ -6,6 +6,7 @@ mod backdrop;
 mod dialogs;
 mod effects;
 mod groups;
+mod hardware;
 mod lyrics;
 mod mixer;
 mod news;
@@ -121,7 +122,10 @@ pub struct App {
     backdrop: backdrop::Backdrop,
     canvas: wallpaper::Canvas,
     /// The two accent colours of the theme as a texture.
-    ramp: Option<(theme::Color, theme::Color, TextureHandle)>,
+    /// For a dark or a light theme, large panels and bars.
+    lights: Option<(bool, [TextureHandle; 2])>,
+    /// Grain and knobs, once a theme has asked for them.
+    art: Option<[TextureHandle; 4]>,
     /// The Effects tab shows the master as long as this track stays selected.
     master_effects: Option<Option<u64>>,
     title: String,
@@ -201,7 +205,8 @@ impl App {
             naming: String::new(),
             backdrop: Default::default(),
             canvas: Default::default(),
-            ramp: None,
+            lights: None,
+            art: None,
             master_effects: None,
         };
         app.install_font(ctx);
@@ -595,21 +600,27 @@ impl App {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), if theme.compact { 28.0 } else { 36.0 }), Sense::hover());
         let size = if theme.compact { vec2(23.0, 20.0) } else { vec2(26.0, 23.0) };
         let mut left = timeline::child(ui, "tools", rect, rect);
+        // Room for the edge of the first and the last group.
+        let edge = if theme.hardware { 4.0 } else { 0.0 };
         left.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
+            ui.add_space(edge);
             let tools = [
                 (Tool::Select, Glyph::Pointer, tr("Select and move (1)")),
                 (Tool::Split, Glyph::Font(icon::CUT), tr("Split (2)")),
                 (Tool::Erase, Glyph::Font(icon::ERASE), tr("Erase (3)")),
                 (Tool::Mute, Glyph::Font(icon::MUTE), tr("Mute clips (4)")),
             ];
+            let group = hardware::Hollow::begin(ui);
             for (tool, glyph, tip) in tools {
                 let on = (self.view.tool == tool).then_some(*theme.accent);
                 if tool_button(ui, &theme, glyph, on, size, tip).clicked() {
                     self.view.tool = tool;
                 }
             }
+            group.end(ui, &theme, size.y);
             divider(ui, &theme);
+            let group = hardware::Hollow::begin(ui);
             let on = self.view.snap.then_some(*theme.accent);
             if tool_button(ui, &theme, Glyph::Magnet, on, size, tr("Snap to grid. Hold Alt to move freely.")).clicked() {
                 self.view.snap = !self.view.snap;
@@ -628,7 +639,9 @@ impl App {
                     ui.selectable_value(&mut self.view.grid, i, name(i));
                 }
             });
+            group.end(ui, &theme, size.y);
             divider(ui, &theme);
+            let group = hardware::Hollow::begin(ui);
             ui.add_enabled_ui(self.session.can_undo(), |ui| {
                 if tool_button(ui, &theme, Glyph::Font(icon::UNDO), None, size, tr("Undo")).clicked() {
                     self.session.undo();
@@ -639,6 +652,7 @@ impl App {
                     self.session.redo();
                 }
             });
+            group.end(ui, &theme, size.y);
         });
         let used = left.min_rect().right() + 14.0;
 
@@ -659,17 +673,20 @@ impl App {
         let mut right = timeline::child(ui, "levels", area, area);
         right.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
+            ui.add_space(edge);
             let panels = [
                 (&mut self.show_browser, icon::RIGHT_PANEL, tr("Effect browser"), "F5"),
                 (&mut self.show_mixer, icon::BOTTOM_PANEL, tr("Mixer"), "F3"),
                 (&mut self.show_inspector, icon::LEFT_PANEL, tr("Inspector"), "F4"),
             ];
+            let group = hardware::Hollow::begin(ui);
             for (shown, glyph, name, key) in panels {
-                let on = shown.then_some(if theme.accent_to.is_some() { *theme.accent } else { mix(*theme.accent, *theme.toolbar, 0.25) });
+                let on = shown.then_some(mix(*theme.accent, *theme.toolbar, 0.25));
                 if tool_button(ui, &theme, Glyph::Font(glyph), on, size, &format!("{name} ({key})")).clicked() {
                     *shown = !*shown;
                 }
             }
+            group.end(ui, &theme, size.y);
             ui.add_space(10.0);
             let hold = self.meters.hold(mixer::MASTER);
             let color = if hold > 0.0 { *theme.meter_high } else { *theme.text_dim };
@@ -689,6 +706,8 @@ impl App {
         let recording = self.session.recording.is_some();
         let size = if theme.compact { vec2(23.0, 20.0) } else { vec2(26.0, 22.0) };
         ui.spacing_mut().item_spacing.x = 2.0;
+        ui.add_space(if theme.hardware { 4.0 } else { 0.0 });
+        let group = hardware::Hollow::begin(ui);
         if tool_button(ui, theme, Glyph::Font(icon::START), None, size, tr("Back to start (Home)")).clicked() {
             self.session.seek(0.0);
             self.view.left = 0.0;
@@ -712,9 +731,12 @@ impl App {
         if tool_button(ui, theme, Glyph::Return, lit(*back), size, tr("Stopping returns to where playback started")).clicked() {
             *back = !*back;
         }
-        ui.add_space(6.0);
+        group.end(ui, theme, size.y);
+        let apart = if theme.hardware { 9.0 } else { 6.0 };
+        ui.add_space(apart);
         self.display(ui, theme);
-        ui.add_space(6.0);
+        ui.add_space(apart);
+        let group = hardware::Hollow::begin(ui);
         let project = &mut self.session.project;
         if tool_button(ui, theme, Glyph::Metronome, lit(project.metronome), size, tr("Metronome")).clicked() {
             project.metronome = !project.metronome;
@@ -733,7 +755,7 @@ impl App {
         if tool_button(ui, theme, Glyph::Punch, project.punch.then_some(*theme.record), size, tr("Record only between the ends of the loop (P)")).clicked() {
             project.punch = !project.punch;
         }
-
+        group.end(ui, theme, size.y);
     }
 
     /// Position, tempo and metre in one readout.
@@ -1059,14 +1081,16 @@ impl App {
             self.theme.compact = self.session.config.compact;
             self.theme.apply(ctx);
         }
-        let (from, to) = (self.theme.accent, self.theme.accent_to);
-        if self.ramp.as_ref().map(|(a, b, _)| (*a, *b)) != to.map(|to| (from, to)) {
-            self.ramp = to.map(|to| {
-                let pixels = (0..64).map(|i| from.lerp_to_gamma(*to, i as f32 / 63.0)).collect();
-                (from, to, ctx.load_texture("accent", ColorImage::new([64, 1], pixels), TextureOptions::LINEAR))
-            });
+        let dark = self.theme.dark;
+        if self.lights.as_ref().is_none_or(|l| l.0 != dark) {
+            let load = |name, wall| ctx.load_texture(name, theme::light_picture(dark, wall), TextureOptions::LINEAR);
+            self.lights = Some((dark, [load("wall light", true), load("bar light", false)]));
         }
-        self.theme.ramp = self.ramp.as_ref().map(|r| r.2.id());
+        self.theme.lights = self.lights.as_ref().map(|(_, [wall, bar])| theme::Lights { wall: wall.id(), bar: bar.id() });
+        self.theme.art = self.theme.hardware.then(|| {
+            let [shell, plate, metal, dark] = self.art.get_or_insert_with(|| hardware::load(ctx));
+            hardware::Art { shell: shell.id(), plate: plate.id(), metal: metal.id(), dark: dark.id() }
+        });
         let busy = self.session.playing() || self.session.recording.is_some();
         self.theme.glass = self.canvas.update(ctx, &self.theme, &mut self.session.config.wallpaper, busy);
     }
@@ -1100,14 +1124,21 @@ impl App {
             backed(ui, theme, *theme.panel, |ui| mixer.show(ui, |ui| self.mixer(ui)).response.rect);
         }
         if self.show_inspector {
-            let side = Panel::left("inspector").resizable(true).default_size(232.0).size_range(222.0..=340.0).frame(panel);
-            backed(ui, theme, *theme.panel, |ui| side.show(ui, |ui| self.inspector(ui)).response.rect);
+            let side = Panel::left("inspector").resizable(true).default_size(222.0).size_range(212.0..=340.0).frame(panel);
+            backed(ui, theme, *theme.panel, |ui| side.show(ui, |ui| {
+                theme::dense(ui);
+                self.inspector(ui)
+            }).response.rect);
         }
         if self.show_browser {
             let side = Panel::right("browser").resizable(true).default_size(212.0).size_range(160.0..=420.0).frame(panel);
-            backed(ui, theme, *theme.panel, |ui| side.show(ui, |ui| self.browser(ui)).response.rect);
+            backed(ui, theme, *theme.panel, |ui| side.show(ui, |ui| {
+                theme::dense(ui);
+                self.browser(ui)
+            }).response.rect);
         }
-        CentralPanel::no_frame().show(ui, |ui| self.timeline(ui));
+        let sunk = CentralPanel::no_frame().show(ui, |ui| self.timeline(ui)).response.rect;
+        theme.sink(ui.painter(), sunk);
         self.video_window(ctx);
         self.lyrics_window(ctx);
         self.notes_window(ctx);
@@ -1131,6 +1162,7 @@ mod tests {
         time: f64,
         size: Vec2,
         texts: Vec<(String, Rect)>,
+        cursor: CursorIcon,
         _turn: MutexGuard<'static, ()>,
     }
 
@@ -1143,7 +1175,7 @@ mod tests {
             // Tests share a settings file.
             let config = &mut app.session.config;
             (config.compact, config.effects_tab, config.wallpaper) = Default::default();
-            Screen { ctx, app, time: 0.0, size: vec2(1360.0, 820.0), texts: vec![], _turn: turn }
+            Screen { ctx, app, time: 0.0, size: vec2(1360.0, 820.0), texts: vec![], cursor: CursorIcon::Default, _turn: turn }
         }
 
         fn frame(&mut self, events: Vec<Event>) {
@@ -1157,6 +1189,7 @@ mod tests {
             let app = &mut self.app;
             let mut out = self.ctx.run_ui(input, |ui| app.draw(ui));
             out.textures_delta.clear();
+            self.cursor = out.platform_output.cursor_icon;
             self.texts.clear();
             for s in &out.shapes {
                 collect(&s.shape, &mut self.texts);
@@ -1586,28 +1619,42 @@ mod tests {
     #[test]
     fn other_fonts_can_be_used() {
         let mut s = with_two_tracks();
-        for font in ["Arial", "Cambria", "Bahnschrift"] {
+        for font in ["Arial", "Cambria", "Bahnschrift", theme::SEGOE] {
             s.app.session.config.font = font.into();
             s.app.install_font(&s.ctx.clone());
             assert_eq!(s.app.session.config.font, font);
             (0..2).for_each(|_| s.frame(vec![]));
             s.find("File");
         }
-        s.app.session.config.font = theme::SEGOE.into();
+        s.app.session.config.font = crate::fonts::INTER.into();
+        s.app.install_font(&s.ctx.clone());
         s.app.page = settings::Page::Themes;
         s.app.dialog = Some(Dialog::Settings);
         (0..20).for_each(|_| s.frame(vec![]));
-        s.click(theme::SEGOE);
+        s.click(crate::fonts::INTER);
         (0..10).for_each(|_| s.frame(vec![]));
         s.click("Arial");
         assert_eq!(s.app.session.config.font, "Arial");
         (0..10).for_each(|_| s.frame(vec![]));
         s.click("Default font");
-        assert_eq!(s.app.session.config.font, theme::SEGOE);
+        assert_eq!(s.app.session.config.font, crate::fonts::INTER);
         s.app.session.config.font = "No such font".into();
         s.app.install_font(&s.ctx.clone());
-        assert_eq!(s.app.session.config.font, theme::SEGOE);
+        assert_eq!(s.app.session.config.font, crate::fonts::INTER);
         s.frame(vec![]);
+    }
+
+    #[test]
+    fn the_old_default_font_gives_way_once() {
+        use crate::session::Config;
+        let read = |text: &str| serde_json::from_str::<Config>(text).unwrap().renew();
+        assert_eq!(Config::default().font, crate::fonts::INTER);
+        assert_eq!(read(r#"{"font":"Segoe UI"}"#).font, crate::fonts::INTER);
+        assert_eq!(read(r#"{"font":"Arial"}"#).font, "Arial");
+        // Chosen since then, it stays.
+        let mut c = read(r#"{"font":"Segoe UI"}"#);
+        c.font = theme::SEGOE.into();
+        assert_eq!(read(&serde_json::to_string(&c).unwrap()).font, theme::SEGOE);
     }
 
     #[test]
@@ -1875,7 +1922,7 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            assert!(s.app.theme.glass.is_some() && s.app.theme.ramp.is_some(), "{name}");
+            assert!(s.app.theme.glass.is_some() && s.app.theme.lights.is_some(), "{name}");
         }
         s.app.session.config.compact = true;
         (0..3).for_each(|_| s.frame(vec![]));
@@ -1888,6 +1935,47 @@ mod tests {
         s.app.page = settings::Page::Wallpaper;
         (0..3).for_each(|_| s.frame(vec![]));
         s.find("Add a folder");
+    }
+
+    #[test]
+    fn effects_look_like_devices_where_the_theme_says_so() {
+        let mut s = with_two_tracks();
+        s.app.theme = theme::built_in().into_iter().find(|t| t.hardware).unwrap();
+        let id = s.app.session.project.tracks[0].id;
+        for kind in crate::fx::ALL {
+            s.app.session.chain_mut(Chain::Track(id)).unwrap().clear();
+            s.app.session.add_builtin(Chain::Track(id), kind);
+            let uid = s.app.session.chain_mut(Chain::Track(id)).unwrap()[0].uid;
+            s.app.open_fx = vec![uid];
+            (0..4).for_each(|_| s.frame(vec![]));
+            // The name on the band, above every control.
+            let name = kind.name().to_uppercase();
+            let band = s.texts.iter().rfind(|(t, _)| *t == name).unwrap_or_else(|| panic!("{name} has no band")).1;
+            let last = kind.params().last().unwrap().name;
+            assert!(s.texts.iter().any(|(t, r)| t == last && r.top() > band.bottom()), "{name}: {last}");
+        }
+        assert!(s.app.theme.art.is_some());
+        s.app.theme = Theme::default();
+        (0..2).for_each(|_| s.frame(vec![]));
+        assert!(s.app.theme.art.is_none());
+    }
+
+    #[test]
+    fn only_the_free_part_of_a_track_number_offers_to_drag() {
+        let mut s = with_two_tracks();
+        let at = |s: &mut Screen, pos: Pos2| {
+            (0..2).for_each(|_| s.frame(vec![Event::PointerMoved(pos)]));
+            s.cursor
+        };
+        let head = |s: &Screen, text: &str| s.texts.iter().find(|(t, r)| t == text && r.left() > 222.0 && r.top() > 100.0).unwrap().1.center();
+        for text in ["M", "S", "R", "A", "In 1"] {
+            let pos = head(&s, text);
+            assert_eq!(at(&mut s, pos), CursorIcon::Default, "{text}");
+        }
+        let number = head(&s, "1");
+        assert_eq!(at(&mut s, number), CursorIcon::Grab);
+        let below = head(&s, "A") - vec2(0.0, 20.0);
+        assert_eq!(at(&mut s, below), CursorIcon::Grab);
     }
 
     #[test]
