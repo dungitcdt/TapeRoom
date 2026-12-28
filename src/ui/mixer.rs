@@ -166,12 +166,13 @@ impl App {
                 number(ui, &pan_text(t.pan), 10.0, *theme.text_dim);
             });
             ui.horizontal(|ui| {
-                let count = if kind == Kind::Audio { 3.0 } else { 2.0 };
-                ui.add_space(((inner.width() - count * 18.0 - (count - 1.0) * 3.0) / 2.0 - 3.0).max(0.0));
-                letter_toggle(ui, theme, "M", &mut t.mute, *theme.mute, tr("Mute"));
-                letter_toggle(ui, theme, "S", &mut t.solo, *theme.solo, tr("Solo"));
+                let count = if kind == Kind::Audio { 3 } else { 2 };
+                ui.add_space(((inner.width() - toggles_width(count)) / 2.0 - 3.0).max(0.0));
+                let (mute, solo) = (("M", &mut t.mute, *theme.mute, tr("Mute")), ("S", &mut t.solo, *theme.solo, tr("Solo")));
                 if kind == Kind::Audio {
-                    letter_toggle(ui, theme, "R", &mut t.armed, *theme.record, tr("Arm for recording"));
+                    toggles(ui, theme, [mute, solo, ("R", &mut t.armed, *theme.record, tr("Arm for recording"))]);
+                } else {
+                    toggles(ui, theme, [mute, solo]);
                 }
             });
         }
@@ -303,10 +304,9 @@ impl App {
             let p = ui.painter();
             let lit = !slot.bypass && error.is_none();
             let fill = if r.hovered() { *theme.control_hover } else { *theme.control };
-            p.rect_filled(rect, 2, if lit { mix(fill, *theme.accent, 0.16) } else { fill });
+            p.rect_filled(rect, 2, if lit && !theme.hardware { mix(fill, *theme.accent, 0.16) } else { fill });
             let fade = if moving == Some(slot.uid) { 0.4 } else { 1.0 };
-            let dot = if error.is_some() { *theme.record } else if lit { theme.on_panel(theme.accent) } else { *theme.text_dim };
-            p.text(power.center(), Align2::CENTER_CENTER, icon::POWER, super::theme::icons(8.5), dot);
+            power_mark(p, theme, power.center(), 9.5, lit, pr.hovered());
             let ink = if error.is_some() { *theme.record } else if lit { *theme.text } else { *theme.text_dim };
             let text = rect.with_min_x(power.right()).with_max_x(rect.right() - 1.0);
             level(&p.with_clip_rect(text.intersect(ui.clip_rect())), text.left_center(), slot.name.as_str(), FontId::proportional(9.5), ink.gamma_multiply(fade));

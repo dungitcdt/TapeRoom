@@ -3,7 +3,7 @@
 use super::theme::{Theme, strong};
 use super::timeline::child;
 use super::widgets::*;
-use super::{App, dialogs};
+use super::{App, dialogs, hardware};
 use crate::applink::{self, LinkState};
 use crate::i18n::{self, tr, trf};
 use crate::session::config_dir;
@@ -54,9 +54,11 @@ impl App {
         let modal = Modal::new(Id::unique("settings")).frame(frame).show(ctx, |ui| {
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
             let list = rect.with_max_x(rect.left() + LIST);
-            ui.painter().rect_filled(list, CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 }, *theme.toolbar);
-            ui.painter().vline(list.right(), rect.y_range(), super::theme::hair(*theme.outline));
-            ui.painter().add(theme.light(rect, 8));
+            let edge = f32::from(hardware::EDGE);
+            let p = ui.painter();
+            p.rect_filled(rect, 8, hardware::shell(&theme));
+            let plate = Rect::from_min_max(pos2(list.right(), rect.top() + edge), rect.max - Vec2::splat(edge));
+            p.add(hardware::face(p, &theme, plate, 6, hardware::plate(&theme)));
             let mut left = child(ui, "pages", list.shrink2(vec2(8.0, 12.0)), list);
             self.page_list(&mut left, &theme);
 
@@ -107,7 +109,7 @@ impl App {
             if on || r.hovered() || r.has_focus() {
                 p.rect_filled(rect, 4, if on { *theme.control } else { theme.control.gamma_multiply(0.5) });
             }
-            p.text(pos2(rect.left() + 16.0, rect.center().y), Align2::CENTER_CENTER, glyph, super::theme::icons(13.0), if on { *theme.accent } else { *theme.text });
+            p.text(pos2(rect.left() + 16.0, rect.center().y), Align2::CENTER_CENTER, glyph, super::theme::icons(13.0), if on { theme.on_panel(theme.accent) } else { *theme.text });
             let font = if on { strong(12.0) } else { FontId::proportional(12.0) };
             level(p, pos2(rect.left() + 32.0, rect.center().y), name, font, *theme.text);
             if r.clicked() {

@@ -30,39 +30,41 @@ impl App {
                 slot.params.push(*value);
             }
             let mut open = true;
-            let title = format!("{} - {place}", kind.name());
             let at = ctx.content_rect().center_top() + vec2(-240.0 + 24.0 * i as f32, 110.0 + 24.0 * i as f32);
             let window = Window::new("").resizable(false).default_pos(at);
-            tool_window(ctx, &theme, window, Id::unique("effect").with(uid), &title, &mut open, |ui| {
-                    ui.horizontal(|ui| {
-                        let on = (!slot.bypass).then_some(*theme.accent);
-                        if tool_button(ui, &theme, Glyph::Font(icon::POWER), on, vec2(22.0, 20.0), tr("Bypass")).clicked() {
-                            slot.bypass = !slot.bypass;
-                        }
-                        if ui.button(tr("Reset")).clicked() {
-                            slot.params = defaults.clone();
-                        }
-                        let r = ui.button(tr("Presets"));
-                        menu(&r).show(|ui| {
-                            if let Some(w) = preset_menu(ui, &self.presets, slot) {
-                                wish = Some((uid, w));
-                            }
-                        });
-                        if kind == Kind::Tune && ui.button(tr("Find the key of the song")).clicked() {
-                            find = Some(uid);
-                        }
-                        if kind.has_key() {
-                            ui.add_space(6.0);
-                            key_picker(ui, &theme, slot, &keys, 150.0);
-                        }
-                    });
-
-                    ui.add_space(4.0);
-                    let mut controls = |ui: &mut Ui| editor(ui, &theme, kind, &mut slot.params, live.as_deref(), rate, false);
-                    match theme.art {
-                        Some(art) => super::hardware::shell(ui, &theme, art, kind.name(), theme.track(kind as usize), 10.0, controls),
-                        None => controls(ui),
+            let now = self.presets.of(&slot.cid).find(|(_, p)| p.slots[0].params == slot.params).map(|(_, p)| p.name.clone());
+            // Both parts of the window change the effect, one after the other.
+            let shared = std::cell::RefCell::new(slot);
+            let head = |ui: &mut Ui| {
+                let slot = &mut **shared.borrow_mut();
+                ui.spacing_mut().item_spacing.x = 7.0;
+                if power(ui, &theme, !slot.bypass, vec2(16.0, 20.0), tr("Bypass")).clicked() {
+                    slot.bypass = !slot.bypass;
+                }
+                dropdown_on(ui, &theme, if theme.dark { *theme.lcd } else { *theme.control }, now.as_deref().unwrap_or(tr("Presets")), 150.0, tr("Presets"), |ui| {
+                    if ui.button(tr("Reset")).clicked() {
+                        slot.params = defaults.clone();
                     }
+                    ui.separator();
+                    if let Some(w) = preset_menu(ui, &self.presets, slot) {
+                        wish = Some((uid, w));
+                    }
+                });
+            };
+            super::hardware::device(ctx, &theme, window, Id::unique("effect").with(uid), if theme.hardware { *theme.control_hover } else { *theme.panel }, &place, &mut open, head, |ui| {
+                let slot = &mut **shared.borrow_mut();
+                ui.horizontal(|ui| {
+                    word(ui, kind.name(), FontId::proportional(15.0), *theme.text);
+                    ui.add_space(8.0);
+                    if kind == Kind::Tune && ui.button(tr("Find the key of the song")).clicked() {
+                        find = Some(uid);
+                    }
+                    if kind.has_key() {
+                        key_picker(ui, &theme, slot, &keys, 150.0);
+                    }
+                });
+                ui.add_space(4.0);
+                editor(ui, &theme, kind, &mut slot.params, live.as_deref(), rate, false);
             });
             if !open {
                 self.open_fx.retain(|u| *u != uid);
@@ -202,7 +204,7 @@ fn knob(ui: &mut Ui, theme: &Theme, p: &Param, value: &mut f32, name: &str, narr
     ui.allocate_ui_with_layout(vec2(width, 38.0 + size), Layout::top_down(Align::Center), |ui| {
         ui.set_width(width);
         ui.spacing_mut().item_spacing.y = 3.0;
-        ui.label(RichText::new(name).size(10.5).color(*theme.text_dim));
+        ui.label(RichText::new(name).size(10.5).color(mix(*theme.text_dim, *theme.text, if narrow { 0.0 } else { 0.6 })));
         if p.steps.is_empty() {
             let k = Knob { range: (p.min, p.max), default: p.default, log: p.log, centred: p.min == -p.max, size, name };
             k.show(ui, theme, value, |v| value_text(p, v));

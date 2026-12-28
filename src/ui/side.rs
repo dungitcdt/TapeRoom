@@ -123,9 +123,8 @@ impl App {
                 }
                 let mut bar = super::timeline::child(ui, "bar", head.shrink2(vec2(4.0, 2.0)), head);
                 bar.horizontal_centered(|ui| {
-                    let on = (!slot.bypass).then_some(*theme.accent);
                     let tip = if slot.bypass { tr("Turn on") } else { tr("Bypass") };
-                    if tool_button(ui, theme, Glyph::Font(icon::POWER), on, vec2(18.0, 17.0), tip).clicked() {
+                    if power(ui, theme, !slot.bypass, vec2(18.0, 17.0), tip).clicked() {
                         slot.bypass = !slot.bypass;
                     }
                 });
@@ -172,7 +171,8 @@ impl App {
             ui.data_mut(|d| d.insert_temp(fold, folded));
             let fill = Shape::rect_filled(card, theme.corner(), theme.control.gamma_multiply(0.45));
             let edge = Shape::rect_stroke(card, theme.corner(), super::theme::hair(theme.text_dim.gamma_multiply(0.25)), StrokeKind::Inside);
-            ui.painter().set(back, Shape::Vec(vec![fill, edge]));
+            let look = if theme.hardware { super::hardware::face(ui.painter(), theme, card, theme.rounding, super::hardware::plate(theme)) } else { Shape::Vec(vec![fill, edge]) };
+            ui.painter().set(back, look);
             rows.push((i, card));
         }
         if rows.is_empty() {
@@ -271,11 +271,12 @@ impl App {
             pan(ui, theme, &mut t.pan, 22.0, &trf("{} pan", &[&name]));
             number(ui, &pan_text(t.pan), 10.5, *theme.text);
             ui.add_space(8.0);
-            letter_toggle(ui, theme, "M", &mut t.mute, *theme.mute, tr("Mute"));
-            letter_toggle(ui, theme, "S", &mut t.solo, *theme.solo, tr("Solo"));
+            let (mute, solo) = (("M", &mut t.mute, *theme.mute, tr("Mute")), ("S", &mut t.solo, *theme.solo, tr("Solo")));
             if kind == Kind::Audio {
-                letter_toggle(ui, theme, "R", &mut t.armed, *theme.record, tr("Arm for recording"));
-                letter_toggle(ui, theme, icon::HEADPHONES, &mut t.monitor, *theme.play, tr("Hear the input live"));
+                let arm = ("R", &mut t.armed, *theme.record, tr("Arm for recording"));
+                toggles(ui, theme, [mute, solo, arm, (icon::HEADPHONES, &mut t.monitor, *theme.play, tr("Hear the input live"))]);
+            } else {
+                toggles(ui, theme, [mute, solo]);
             }
         });
         if auto_gain {

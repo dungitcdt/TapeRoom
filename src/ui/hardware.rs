@@ -1,32 +1,27 @@
-//! The look of real devices, for themes that ask for it: grained shells around
-//! the effects, metal knobs and solid symbols. All of it is computed here.
+//! The look of real devices, for themes that ask for it: grained faces for
+//! the effects, machined knobs and solid symbols. All of it is computed here.
 
-use super::theme::{Theme, hair, strong};
-use super::widgets::{ink_on, mix};
+use super::theme::{Theme, hair};
+use super::widgets::mix;
 use eframe::egui::{emath::GuiRounding, *};
 use std::f32::consts::{PI, TAU};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Art {
-    /// Pebbled leather, light and shade only. Repeats.
-    pub shell: TextureId,
-    /// Fine fibres along the width. Repeats.
-    pub plate: TextureId,
-    /// Knob caps.
-    pub metal: TextureId,
-    pub dark: TextureId,
+    /// Fine powder coating, light and shade only. Repeats.
+    pub grain: TextureId,
+    /// The cap of a knob.
+    pub cap: TextureId,
 }
 
 /// Points along one side of the repeating pictures.
 const TILE: usize = 256;
 
-pub fn load(ctx: &Context) -> [TextureHandle; 4] {
+pub fn load(ctx: &Context) -> [TextureHandle; 2] {
     let cap = TextureOptions::LINEAR.with_mipmap_mode(Some(TextureFilter::Linear));
     [
-        ctx.load_texture("shell", shell_picture(), TextureOptions::LINEAR_REPEAT),
-        ctx.load_texture("plate", plate_picture(), TextureOptions::LINEAR_REPEAT),
-        ctx.load_texture("metal cap", cap_picture(true), cap),
-        ctx.load_texture("dark cap", cap_picture(false), cap),
+        ctx.load_texture("grain", grain_picture(), TextureOptions::LINEAR_REPEAT),
+        ctx.load_texture("cap", cap_picture(), cap),
     ]
 }
 
@@ -59,34 +54,11 @@ fn relief(height: impl Fn(usize, usize) -> f32, light: f32, shade: f32) -> Color
     ColorImage::new([TILE, TILE], pixels.collect())
 }
 
-fn shell_picture() -> ColorImage {
-    const CELL: usize = 4;
-    const CELLS: usize = TILE / CELL;
-    relief(
-        |x, y| {
-            // Each place belongs to the nearest pebble, which is highest in its middle.
-            let mut near = f32::MAX;
-            for j in 0..3 {
-                for i in 0..3 {
-                    let (cx, cy) = (x / CELL + CELLS + i - 1, y / CELL + CELLS + j - 1);
-                    let at = |seed| chance(cx % CELLS, cy % CELLS, seed);
-                    let dx = (cx as f32 - CELLS as f32) + at(1) - x as f32 / CELL as f32;
-                    let dy = (cy as f32 - CELLS as f32) + at(2) - y as f32 / CELL as f32;
-                    near = near.min(dx * dx + dy * dy);
-                }
-            }
-            1.0 - near.sqrt() + 0.5 * spots(x, y, 16, 16, 3) + 0.25 * chance(x, y, 4)
-        },
-        0.30,
-        0.75,
-    )
+fn grain_picture() -> ColorImage {
+    relief(|x, y| 0.7 * chance(x, y, 7) + 0.5 * spots(x, y, 2, 2, 5), 0.06, 0.20)
 }
 
-fn plate_picture() -> ColorImage {
-    relief(|x, y| 0.9 * spots(x, y, 16, 2, 5) + 0.6 * spots(x, y, 32, 4, 6) + 0.3 * chance(x, y, 7), 0.07, 0.24)
-}
-
-fn cap_picture(metal: bool) -> ColorImage {
+fn cap_picture() -> ColorImage {
     const N: usize = 128;
     let half = N as f32 / 2.0;
     let pixels = (0..N * N).map(|i| {
@@ -95,13 +67,8 @@ fn cap_picture(metal: bool) -> ColorImage {
         // Turned metal mirrors the light in wedges and is scored in rings.
         let wedges = |a: f32| 0.6 * (2.0 * a + 2.5).cos() + 0.4 * (4.0 * a + 1.0).cos();
         let rings = chance((r * 60.0) as usize, 0, 8) - 0.5;
-        let level = match (metal, r) {
-            (true, r) if r > 0.80 => 0.16 + 0.72 * up * up,
-            (true, r) if r > 0.68 => 0.10 + 0.07 * (a * 36.0).sin(),
-            (true, _) => 0.68 + 0.20 * wedges(a) + 0.08 * rings,
-            (false, r) if r > 0.86 => 0.12 + 0.34 * up * up,
-            (false, _) => 0.23 + 0.06 * wedges(a) + 0.03 * rings,
-        };
+        // A thin edge catches the light from above.
+        let level = if r > 0.94 { 0.20 + 0.42 * up * up } else { 0.235 + 0.05 * up + 0.05 * wedges(a) + 0.02 * rings };
         let cover = ((0.985 - r) * half).clamp(0.0, 1.0);
         let level = (level.clamp(0.0, 1.0) * 255.0) as u8;
         Color32::from_gray(level).gamma_multiply(cover)
@@ -115,66 +82,74 @@ fn grain(p: &Painter, rect: Rect, corner: impl Into<CornerRadius>, texture: Text
     epaint::RectShape::filled(rect, corner, Color32::WHITE.gamma_multiply(strength)).with_texture(texture, uv).into()
 }
 
-/// Blends from the colour at the edge of `outer` to the one at the edge of `inner`.
-fn frame(outer: Rect, inner: Rect, from: Color32, to: Color32) -> Shape {
-    let mut mesh = Mesh::default();
-    for (r, color) in [(outer, from), (inner, to)] {
-        for at in [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()] {
-            mesh.colored_vertex(at, color);
-        }
+/// A coated plate whose upper edge catches the light.
+pub fn face(p: &Painter, theme: &Theme, rect: Rect, round: u8, color: Color32) -> Shape {
+    let mut parts = vec![Shape::rect_filled(rect, round, color)];
+    if let Some(art) = theme.art {
+        parts.push(grain(p, rect, round, art.grain, 0.55));
+        let half = 0.5 / p.pixels_per_point();
+        parts.push(Shape::rect_stroke(rect, round, hair(Color32::from_white_alpha(14)), StrokeKind::Inside));
+        parts.push(Shape::hline(rect.x_range().shrink(f32::from(round)), rect.top() + half, hair(Color32::from_white_alpha(38))));
+    } else {
+        parts.push(theme.light(rect, round));
     }
-    for a in 0..4 {
-        let b = (a + 1) % 4;
-        mesh.add_triangle(a, b, a + 4);
-        mesh.add_triangle(b, b + 4, a + 4);
-    }
-    Shape::mesh(mesh)
+    Shape::Vec(parts)
 }
 
-/// Width of the padded rim.
-const RIM: f32 = 15.0;
-const BAND: f32 = 19.0;
+/// The dark frame of a window.
+pub fn shell(theme: &Theme) -> Color32 {
+    if theme.hardware { mix(*theme.background, *theme.lcd, 0.45) } else { *theme.toolbar }
+}
 
-/// A device around some controls: a padded rim, and sunk into it a plate with
-/// its name on a coloured band. `out` is the margin of the window, which it covers.
-pub fn shell(ui: &mut Ui, theme: &Theme, art: Art, name: &str, color: Color32, out: f32, add: impl FnOnce(&mut Ui)) {
-    let back = ui.painter().add(Shape::Noop);
-    let side = (RIM + 11.0 - out) as i8;
-    let inside = Margin { left: side, right: side, top: (RIM + BAND + 9.0) as i8, bottom: side };
-    let r = Frame::new().inner_margin(inside).show(ui, add).response;
-    let mut rect = r.rect.expand2(vec2(out, 0.0));
-    rect.max.y += out;
-    let p = ui.painter();
+/// The plate of a window with settings and text, darker than that of an effect.
+pub fn plate(theme: &Theme) -> Color32 {
+    if theme.hardware { mix(*theme.panel, *theme.toolbar, 0.35) } else { *theme.panel }
+}
+
+/// Height of the line above the front of a device.
+const HEAD: f32 = 28.0;
+/// The dark frame around the front.
+pub const EDGE: i8 = 4;
+
+/// A window that is a device: a plate in a dark frame. `head` is in the line above
+/// the plate, which has the colour `front`, with `place` at its other end. It is moved by any free place.
+#[allow(clippy::too_many_arguments)]
+pub fn device(ctx: &Context, theme: &Theme, window: Window<'_>, id: Id, front: Color32, place: &str, open: &mut bool, head: impl FnOnce(&mut Ui), add: impl FnOnce(&mut Ui)) {
     let round = theme.rounding + 2;
-    let low = CornerRadius { nw: 0, ne: 0, sw: round, se: round };
-    let rim = mix(*theme.panel, Color32::from_gray(if theme.dark { 62 } else { 170 }), 0.55);
-    let plate = rect.shrink(RIM);
-    let floor = mix(*theme.panel, *theme.background, 0.6);
-    let clear = Color32::TRANSPARENT;
-    let shade = Color32::from_black_alpha;
-
-    let mut parts = vec![Shape::rect_filled(rect, low, rim)];
-    // The rim is round: light on its back, dark where it bends away.
-    parts.push(frame(rect, rect.shrink(RIM * 0.45), shade(120), clear));
-    parts.push(frame(plate.expand(RIM * 0.5), plate, clear, shade(130)));
-    parts.push(grain(p, rect, low, art.shell, 1.0));
-    parts.push(Shape::hline(rect.x_range(), rect.top() + 1.0, hair(Color32::from_white_alpha(40))));
-    // The plate lies deeper.
-    parts.push(Shape::rect_filled(plate.expand(2.5), 6, shade(170)));
-    parts.push(Shape::rect_filled(plate, 5, floor));
-    parts.push(theme.light(plate, 5));
-    parts.push(grain(p, plate, 5, art.plate, 1.0));
-    let band = plate.with_max_y(plate.top() + BAND);
-    let top = CornerRadius { nw: 5, ne: 5, sw: 0, se: 0 };
-    parts.push(Shape::rect_filled(band, top, color));
-    parts.push(grain(p, band, top, art.shell, 0.32));
-    parts.push(epaint::RectShape::stroke(plate, 5, Stroke::new(1.5, color), StrokeKind::Inside).into());
-    p.set(back, Shape::Vec(parts));
-
-    let mut text = text::LayoutJob::default();
-    text.append(&name.to_uppercase(), 0.0, TextFormat { font_id: strong(11.0), color: ink_on(color), extra_letter_spacing: 1.2, ..Default::default() });
-    let text = p.layout_job(text);
-    p.galley(band.center() - text.size() / 2.0, text, Color32::WHITE);
+    let frame = Frame::window(&ctx.global_style()).inner_margin(0).corner_radius(round);
+    // The title bar of the app belongs to Windows: a window under it could not be caught again.
+    let room = ctx.content_rect();
+    let room = room.with_min_y(room.top() + super::titlebar::HEIGHT);
+    window.id(id).constrain_to(room).title_bar(false).frame(frame).show(ctx, |ui| {
+        let spacing = ui.spacing().item_spacing;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let back = ui.painter().add(Shape::Noop);
+        let mut place = text::LayoutJob::simple_singleline(place.into(), FontId::proportional(10.0), *theme.text_dim);
+        place.wrap = text::TextWrapping::truncate_at_width(130.0);
+        let room = ui.painter().layout_job(place.clone()).size().x;
+        ui.allocate_ui_with_layout(vec2(0.0, HEAD), Layout::left_to_right(Align::Center), |ui| {
+            ui.set_min_height(HEAD);
+            ui.add_space(10.0);
+            head(ui);
+            // For the place and the cross.
+            ui.add_space(room + 44.0);
+        });
+        let under = ui.painter().add(Shape::Noop);
+        let body = Frame::new().inner_margin(Margin { left: 12 + EDGE, right: 12 + EDGE, top: 8, bottom: 12 + EDGE }).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = spacing;
+            add(ui);
+        }).response.rect;
+        let all = ui.min_rect();
+        let p = ui.painter();
+        p.set(back, Shape::rect_filled(all, round, shell(theme)));
+        let edge = f32::from(EDGE);
+        let plate = Rect::from_min_max(pos2(all.left() + edge, body.top()), all.max - Vec2::splat(edge));
+        p.set(under, face(p, theme, plate, theme.rounding + 1, front));
+        super::widgets::level_job(p, pos2(all.right() - 34.0 - room, all.top() + HEAD / 2.0), place);
+        if super::widgets::close_button(ui, theme, Rect::from_center_size(pos2(all.right() - 18.0, all.top() + HEAD / 2.0), Vec2::splat(22.0))) {
+            *open = false;
+        }
+    });
 }
 
 /// Buttons that belong together lie in a hollow of the toolbar: darker, in
@@ -220,40 +195,28 @@ impl Hollow {
     }
 }
 
-/// Knobs from this size on are metal with a scale around them.
-const LARGE: f32 = 40.0;
-
 /// `travel` and `from`, where the lit part begins, run from 0 to 1.
 pub fn knob(p: &Painter, theme: &Theme, art: Art, rect: Rect, travel: f32, from: f32, hot: bool) {
     let (c, size) = (rect.center(), rect.width());
-    let large = size >= LARGE;
     let point = |t: f32, radius: f32| c + Vec2::angled((0.75 + t * 1.5) * PI) * radius;
-    let arc = |from: f32, to: f32, radius: f32, stroke: Stroke| {
+    let width = (size / 16.0).clamp(1.6, 3.0);
+    let ring = size / 2.0 - 1.5;
+    let arc = |from: f32, to: f32, color: Color32| {
         let n = ((to - from).abs() * 48.0).ceil().max(1.0) as usize;
-        p.add(Shape::line((0..=n).map(|i| point(from + (to - from) * i as f32 / n as f32, radius)).collect(), stroke));
+        p.add(Shape::line((0..=n).map(|i| point(from + (to - from) * i as f32 / n as f32, ring)).collect(), Stroke::new(width, color)));
     };
-    let width = if large { 2.0 } else { (size / 13.0).clamp(1.6, 3.0) };
-    let ring = size / 2.0 - if large { 4.0 } else { 1.5 };
-    let ink = mix(*theme.panel, *theme.text, 0.75);
-    if large {
-        for i in 0..=10 {
-            let t = i as f32 / 10.0;
-            p.line_segment([point(t, ring), point(t, ring + if i % 5 == 0 { 4.0 } else { 2.8 })], Stroke::new(1.0, ink));
-        }
-    }
-    arc(0.0, 1.0, ring, Stroke::new(width, if large { mix(*theme.panel, *theme.text, 0.35) } else { *theme.lcd }));
+    arc(0.0, 1.0, Color32::from_black_alpha(55));
     if (travel - from).abs() > 0.002 {
-        arc(from, travel, ring, Stroke::new(width, theme.on_panel(theme.accent)));
+        arc(from, travel, theme.on_panel(theme.accent));
     }
-    let body = ring - width - if large { 1.0 } else { 0.0 };
+    // The cap stands on a black skirt, which shows more below.
+    let body = ring - width - size * 0.045;
     let place = Rect::from_center_size(c, Vec2::splat(body * 2.0));
-    let (drop, blur) = if large { (3, 6) } else { (1, 3) };
-    p.add(Shadow { offset: [0, drop], blur, spread: 0, color: Color32::from_black_alpha(170) }.as_shape(place, body as u8));
-    let all = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-    let tint = if hot { Color32::WHITE } else { Color32::from_gray(232) };
-    p.image(if large { art.metal } else { art.dark }, place, all, tint);
-    let (near, far, color) = if large { (0.16, 0.62, Color32::from_gray(16)) } else { (0.35, 0.84, Color32::from_gray(245)) };
-    p.line_segment([point(travel, body * near), point(travel, body * far)], Stroke::new(if large { 2.2 } else { width * 0.8 }, color));
+    p.add(Shadow { offset: [0, 2], blur: 4, spread: 0, color: Color32::from_black_alpha(140) }.as_shape(place, body as u8));
+    p.circle_filled(c + vec2(0.0, size * 0.018), body + size * 0.025, Color32::from_gray(18));
+    let tint = if hot { Color32::WHITE } else { Color32::from_gray(228) };
+    p.image(art.cap, place, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), tint);
+    p.line_segment([point(travel, body * 0.58), point(travel, body * 0.96)], Stroke::new((size / 20.0).max(1.4), mix(theme.on_panel(theme.accent), Color32::WHITE, 0.72)));
 }
 
 /// Draws a symbol of the icon font as a solid shape. False if there is none.
@@ -377,7 +340,7 @@ mod tests {
 
     #[test]
     fn the_grain_repeats_without_a_seam() {
-        for picture in [shell_picture(), plate_picture()] {
+        for picture in [grain_picture()] {
             // Neighbours across the edge differ no more than neighbours elsewhere.
             let level = |x: usize, y: usize| {
                 let c = picture[(x, y)];

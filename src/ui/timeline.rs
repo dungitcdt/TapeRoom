@@ -757,10 +757,12 @@ impl App {
                     self.view.track = Some(id);
                 }
                 label = Some(r);
-                letter_toggle(ui, theme, "M", &mut track.mute, *theme.mute, tr("Mute"));
-                letter_toggle(ui, theme, "S", &mut track.solo, *theme.solo, tr("Solo"));
-                letter_toggle(ui, theme, "R", &mut track.armed, *theme.record, tr("Arm for recording"));
-                letter_toggle(ui, theme, icon::HEADPHONES, &mut track.monitor, *theme.play, tr("Hear the input live"));
+                toggles(ui, theme, [
+                    ("M", &mut track.mute, *theme.mute, tr("Mute")),
+                    ("S", &mut track.solo, *theme.solo, tr("Solo")),
+                    ("R", &mut track.armed, *theme.record, tr("Arm for recording")),
+                    (icon::HEADPHONES, &mut track.monitor, *theme.play, tr("Hear the input live")),
+                ]);
             });
             ui.horizontal(|ui| {
                 link = super::mixer::input_picker(ui, theme, &mut track.input, &inputs, 80.0);
@@ -908,12 +910,8 @@ impl App {
             pr.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, !slot.bypass, trf("{} on", &[&slot.name])));
             let lit = !slot.bypass && !failed;
             let fill = if r.hovered() { *theme.control_hover } else { *theme.control };
-            p.rect_filled(*rect, 2, if lit { mix(fill, *theme.accent, 0.2) } else { fill });
-            if pr.hovered() {
-                p.rect_filled(power, 2, *theme.control_hover);
-            }
-            let dot = if failed { *theme.record } else if lit { theme.on_panel(theme.accent) } else { *theme.text_dim };
-            p.text(power.center(), Align2::CENTER_CENTER, icon::POWER, theme::icons(8.5), dot);
+            p.rect_filled(*rect, 2, if lit && !theme.hardware { mix(fill, *theme.accent, 0.2) } else { fill });
+            power_mark(&p, theme, power.center(), 9.5, lit, pr.hovered());
             let text = rect.with_min_x(power.right()).with_max_x(rect.right() - 2.0);
             let ink = if failed { *theme.record } else if lit { *theme.text } else { *theme.text_dim };
             p.with_clip_rect(text.intersect(seen)).text(text.left_center(), Align2::LEFT_CENTER, &slot.name, FontId::proportional(9.5), ink.gamma_multiply(fade));

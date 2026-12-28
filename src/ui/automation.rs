@@ -102,10 +102,10 @@ impl App {
             });
             ui.horizontal(|ui| {
                 let size = vec2(20.0, 16.0);
-                if tool_button(ui, theme, Glyph::Font(icon::POWER), lane.on.then_some(*theme.accent), size, tr("Follow this lane")).clicked() {
+                if power(ui, theme, lane.on, size, tr("Follow this lane")).clicked() {
                     new.on = !new.on;
                 }
-                letter_toggle(ui, theme, "W", &mut new.write, *theme.record, tr("Write: while the music plays, moving the control draws the lane"));
+                toggles(ui, theme, [("W", &mut new.write, *theme.record, tr("Write: while the music plays, moving the control draws the lane"))]);
                 if tool_button(ui, theme, Glyph::Font(icon::ERASE), None, size, tr("Remove all points")).clicked() {
                     new.points.clear();
                 }

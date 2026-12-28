@@ -191,27 +191,78 @@ pub fn tool_button(ui: &mut Ui, theme: &Theme, glyph: Glyph, on: Option<Color32>
     r.on_hover_text(tip)
 }
 
-/// A lettered on/off button such as M, S or R.
-pub fn letter_toggle(ui: &mut Ui, theme: &Theme, letter: &'static str, on: &mut bool, color: Color32, tip: &str) {
-    let (rect, r) = ui.allocate_exact_size(vec2(18.0, 16.0), Sense::click());
-    if r.clicked() {
-        *on = !*on;
-    }
-    r.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, *on, tip));
-    let (fill, ink) = match (*on, r.hovered()) {
-        (true, _) => (color, theme.on(color)),
-        (false, true) => (*theme.control_hover, *theme.text),
-        (false, false) => (*theme.control, *theme.text_dim),
-    };
-    let p = ui.painter();
-    p.rect_filled(rect, 2, fill);
-    if letter.is_ascii() {
-        p.text(rect.center(), Align2::CENTER_CENTER, letter, strong(10.0), ink);
-    } else {
-        draw_glyph(p, rect.center(), if theme.hardware { Glyph::Solid(letter) } else { Glyph::Font(letter) }, 10.0, ink);
-    }
-    focus_ring(p, &r, theme);
-    r.on_hover_text(tip);
+/// Turns something on and off: only the outline of the symbol, lit while it is on.
+pub fn power(ui: &mut Ui, theme: &Theme, on: bool, size: Vec2, tip: &str) -> Response {
+    let (rect, r) = ui.allocate_exact_size(size, Sense::click());
+    r.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), on, tip));
+    power_mark(ui.painter(), theme, rect.center(), 11.5, on, r.hovered());
+    focus_ring(ui.painter(), &r, theme);
+    r.on_hover_text(tip)
+}
+
+pub fn power_mark(p: &Painter, theme: &Theme, c: Pos2, size: f32, on: bool, hot: bool) {
+    let ink = if on { theme.on_panel(theme.accent) } else { *theme.text_dim };
+    let ink = if hot { mix(ink, *theme.text, 0.5) } else { ink };
+    draw_glyph(p, c, if theme.hardware { Glyph::Solid(icon::POWER) } else { Glyph::Font(icon::POWER) }, size, ink);
+}
+
+/// A lettered on/off button such as M, S or R: letter, state, colour and tooltip.
+pub type Toggle<'a> = (&'static str, &'a mut bool, Color32, &'a str);
+
+/// Width of so many of them together.
+pub fn toggles_width(count: usize) -> f32 {
+    count as f32 * 21.0 - 3.0
+}
+
+/// Lettered buttons that belong together. Real devices have them side by side in one frame.
+pub fn toggles<const N: usize>(ui: &mut Ui, theme: &Theme, list: [Toggle; N]) {
+    let joined = theme.hardware;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = if joined { 0.0 } else { 3.0 };
+        let back = ui.painter().add(Shape::Noop);
+        let round = CornerRadius::same(if joined { 3 } else { 2 });
+        let width = if joined { toggles_width(N) / N as f32 } else { 18.0 };
+        let (mut all, mut fills) = (Rect::NOTHING, vec![]);
+        for (i, (letter, on, color, tip)) in list.into_iter().enumerate() {
+            let (rect, r) = ui.allocate_exact_size(vec2(width, 16.0), Sense::click());
+            if r.clicked() {
+                *on = !*on;
+            }
+            r.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, *on, tip));
+            let (fill, ink) = match (*on, r.hovered()) {
+                (true, _) => (color, theme.on(color)),
+                (false, true) => (*theme.control_hover, *theme.text),
+                (false, false) if joined => (mix(*theme.panel, *theme.toolbar, 0.8), mix(*theme.text_dim, *theme.text, 0.5)),
+                (false, false) => (*theme.control, *theme.text_dim),
+            };
+            let mut corner = round;
+            if joined && i > 0 {
+                (corner.nw, corner.sw) = (0, 0);
+            }
+            if joined && i + 1 < N {
+                (corner.ne, corner.se) = (0, 0);
+            }
+            fills.push(Shape::rect_filled(rect, corner, fill));
+            if joined && i > 0 {
+                fills.push(Shape::vline(rect.left(), rect.y_range(), super::theme::hair(*theme.outline)));
+            }
+            all = all.union(rect);
+            let p = ui.painter();
+            if joined && letter == "R" {
+                p.circle_filled(rect.center(), 3.6, if *on { Color32::WHITE } else { ink });
+            } else if letter.is_ascii() {
+                p.text(rect.center(), Align2::CENTER_CENTER, letter, if joined { FontId::proportional(10.5) } else { strong(10.0) }, ink);
+            } else {
+                draw_glyph(p, rect.center(), if joined { Glyph::Solid(letter) } else { Glyph::Font(letter) }, 10.0, ink);
+            }
+            focus_ring(p, &r, theme);
+            r.on_hover_text(tip);
+        }
+        if joined {
+            fills.push(Shape::rect_stroke(all, round, super::theme::hair(*theme.outline), StrokeKind::Outside));
+        }
+        ui.painter().set(back, Shape::Vec(fills));
+    });
 }
 
 /// Text whose digits all take the same width, so that a running clock stands still.
@@ -404,12 +455,16 @@ pub fn name_label(ui: &mut Ui, theme: &Theme, name: &mut String, rename: &mut Op
 
 /// A compact box that opens a menu.
 pub fn dropdown<R>(ui: &mut Ui, theme: &Theme, text: &str, width: f32, tip: &str, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    dropdown_on(ui, theme, *theme.control, text, width, tip, add)
+}
+
+pub fn dropdown_on<R>(ui: &mut Ui, theme: &Theme, fill: Color32, text: &str, width: f32, tip: &str, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     let (rect, r) = ui.allocate_exact_size(vec2(width, 16.0), Sense::click());
     r.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{tip}: {text}")));
     let p = ui.painter();
-    p.rect_filled(rect, 2, if r.hovered() { *theme.control_hover } else { *theme.control });
+    p.rect_filled(rect, 2, if r.hovered() { mix(fill, *theme.control_hover, 0.6) } else { fill });
     let clip = rect.shrink2(vec2(5.0, 0.0)).with_max_x(rect.right() - 13.0);
-    p.with_clip_rect(clip.intersect(ui.clip_rect())).text(clip.left_center(), Align2::LEFT_CENTER, text, FontId::proportional(10.0), *theme.text);
+    level(&p.with_clip_rect(clip.intersect(ui.clip_rect())), clip.left_center(), text, FontId::proportional(10.0), *theme.text);
     p.text(rect.right_center() - vec2(7.0, 0.0), Align2::CENTER_CENTER, icon::DOWN, icons(7.0), *theme.text_dim);
     focus_ring(p, &r, theme);
     let shown = menu(&r).show(|ui| {
@@ -436,6 +491,11 @@ pub fn level_right(p: &Painter, at: Pos2, text: impl Into<String>, font: FontId,
 /// A label with a number, level with the knob or slider beside it.
 pub fn number(ui: &mut Ui, text: &str, size: f32, ink: Color32) {
     level_label(ui, text, text::LayoutJob::simple_singleline(text.into(), digits(size), ink));
+}
+
+/// A word on a line with buttons, level with them.
+pub fn word(ui: &mut Ui, text: &str, font: FontId, ink: Color32) {
+    level_label(ui, text, text::LayoutJob::simple_singleline(text.into(), font, ink));
 }
 
 fn level_label(ui: &mut Ui, name: &str, job: text::LayoutJob) {
@@ -879,36 +939,10 @@ pub fn divider(ui: &mut Ui, theme: &Theme) {
     ui.painter().vline(rect.center().x, rect.y_range(), super::theme::hair(theme.text_dim.gamma_multiply(0.3)));
 }
 
-/// Height of the bar on windows inside the app.
-const TITLE_BAR: f32 = 24.0;
-
-/// A window with a slim title bar. It moves by dragging any empty part.
+/// A window with its title in a dark frame. It moves by dragging any empty part.
 pub fn tool_window(ctx: &Context, theme: &Theme, window: Window<'_>, id: Id, title: &str, open: &mut bool, add: impl FnOnce(&mut Ui)) {
-    let frame = Frame::window(&ctx.global_style()).inner_margin(0);
-    // The title bar of the app belongs to Windows: a window under it could not be caught again.
-    let room = ctx.content_rect();
-    let room = room.with_min_y(room.top() + super::titlebar::HEIGHT);
-    window.id(id).constrain_to(room).title_bar(false).frame(frame).show(ctx, |ui| {
-        let spacing = ui.spacing().item_spacing;
-        ui.spacing_mut().item_spacing.y = 0.0;
-        let back = ui.painter().add(Shape::Noop);
-        let text = ui.painter().layout_no_wrap(title.into(), strong(11.5), *theme.text);
-        ui.allocate_space(vec2(text.size().x + 46.0, TITLE_BAR));
-        Frame::new().inner_margin(10).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = spacing;
-            add(ui);
-        });
-        // The width is known only now.
-        let bar = ui.min_rect().with_max_y(ui.min_rect().top() + TITLE_BAR);
-        let r = theme.rounding;
-        let title = Shape::rect_filled(bar, CornerRadius { nw: r, ne: r, sw: 0, se: 0 }, if theme.hardware { *theme.accent } else { *theme.toolbar });
-        ui.painter().set(back, Shape::Vec(vec![title, theme.light(ui.min_rect(), r)]));
-        ui.painter().hline(bar.x_range(), bar.bottom(), super::theme::hair(*theme.outline));
-        level_job(ui.painter(), pos2(bar.left() + 10.0, bar.center().y), (*text.job).clone());
-        if close_button(ui, theme, Rect::from_min_max(pos2(bar.right() - 28.0, bar.top()), bar.max)) {
-            *open = false;
-        }
-    });
+    let head = |ui: &mut Ui| word(ui, title, strong(11.5), *theme.text);
+    super::hardware::device(ctx, theme, window, id, super::hardware::plate(theme), "", open, head, add);
 }
 
 pub fn close_button(ui: &mut Ui, theme: &Theme, rect: Rect) -> bool {

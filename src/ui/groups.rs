@@ -57,9 +57,11 @@ impl App {
             ui.horizontal_centered(|ui| {
                 label = Some(name_label(ui, theme, &mut group.name, &mut self.view.rename, Place::Group, id, 74.0, 11.5));
                 fader(ui, theme, &mut group.volume_db, vec2(inner.width() - 74.0 - 3.0 * 21.0 - 5.0, 17.0), &trf("{} volume", &[&group.name]));
-                letter_toggle(ui, theme, "M", &mut group.mute, *theme.mute, tr("Mute the group"));
-                letter_toggle(ui, theme, "S", &mut group.solo, *theme.solo, tr("Solo the group"));
-                letter_toggle(ui, theme, "R", &mut arm, *theme.record, tr("Arm all tracks of the group"));
+                toggles(ui, theme, [
+                    ("M", &mut group.mute, *theme.mute, tr("Mute the group")),
+                    ("S", &mut group.solo, *theme.solo, tr("Solo the group")),
+                    ("R", &mut arm, *theme.record, tr("Arm all tracks of the group")),
+                ]);
             });
         }
         let mut dissolve = false;
