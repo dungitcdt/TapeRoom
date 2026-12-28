@@ -362,7 +362,7 @@ fn equalizer(ui: &mut Ui, theme: &Theme, v: &mut [f32], live: Option<&Builtin>, 
                         let k = Knob { range: (p.min, p.max), default: p.default, log: p.log, centred: p.min == -p.max, size: 24.0, name };
                         k.show(ui, theme, &mut v[i], |v| value_text(p, v));
                         let text = value_text(p, v[i]);
-                        ui.label(RichText::new(if p.unit == "Q" { format!("Q {text}") } else { text }).font(digits(9.5)));
+                        number(ui, &if p.unit == "Q" { format!("Q {text}") } else { text }, 9.5, *theme.text);
                     });
                 }
             });

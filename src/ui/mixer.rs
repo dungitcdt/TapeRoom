@@ -163,7 +163,7 @@ impl App {
                 ui.set_height(28.0);
                 ui.add_space(inner.width() / 2.0 - 29.0);
                 pan(ui, theme, &mut t.pan, 26.0, &trf("{} pan", &[&name]));
-                ui.label(RichText::new(pan_text(t.pan)).font(digits(10.0)).color(*theme.text_dim));
+                number(ui, &pan_text(t.pan), 10.0, *theme.text_dim);
             });
             ui.horizontal(|ui| {
                 let count = if kind == Kind::Audio { 3.0 } else { 2.0 };
@@ -193,9 +193,9 @@ impl App {
         let hold = self.meters.hold(key);
         let p = ui.painter();
         p.rect_filled(r, 2, *theme.lcd);
-        p.text(r.left_center() + vec2(5.0, 0.0), Align2::LEFT_CENTER, db_short(*db), digits(10.0), *theme.lcd_text);
+        level(p, r.left_center() + vec2(5.0, 0.0), db_short(*db), digits(10.0), *theme.lcd_text);
         let ink = if hold > 0.0 { *theme.meter_high } else { theme.lcd_text.gamma_multiply(0.7) };
-        p.text(r.right_center() - vec2(5.0, 0.0), Align2::RIGHT_CENTER, db_short(hold), digits(10.0), ink);
+        level_right(p, r.right_center() - vec2(5.0, 0.0), db_short(hold), digits(10.0), ink);
 
         if chain == Chain::Master {
             context(&bg).show(|ui| {
@@ -220,13 +220,13 @@ impl App {
         let dim = theme.lcd_text.gamma_multiply(0.62);
         let heard = &self.session.heard;
         let text = |v: f32| if v <= crate::loudness::SILENT { "-".into() } else { format!("{v:.1}") };
-        p.text(rect.left_top() + vec2(5.0, 9.0), Align2::LEFT_CENTER, "LUFS", FontId::proportional(8.5), dim);
+        level(p, rect.left_top() + vec2(5.0, 9.0), "LUFS", FontId::proportional(8.5), dim);
         let all = text(heard.integrated());
-        p.text(rect.right_top() + vec2(-5.0, 13.0), Align2::RIGHT_CENTER, &all, digits(15.0), *theme.lcd_text);
+        level_right(p, rect.right_top() + vec2(-5.0, 13.0), all.as_str(), digits(15.0), *theme.lcd_text);
         for (i, (name, v)) in [(tr("Short"), heard.short()), (tr("Now"), heard.momentary())].into_iter().enumerate() {
             let y = rect.top() + 32.0 + i as f32 * 14.0;
-            p.text(pos2(rect.left() + 5.0, y), Align2::LEFT_CENTER, name, FontId::proportional(9.0), dim);
-            p.text(pos2(rect.right() - 5.0, y), Align2::RIGHT_CENTER, text(v), digits(10.0), *theme.lcd_text);
+            level(p, pos2(rect.left() + 5.0, y), name, FontId::proportional(9.0), dim);
+            level_right(p, pos2(rect.right() - 5.0, y), text(v), digits(10.0), *theme.lcd_text);
         }
         r.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("LUFS {all}")));
         if r.on_hover_text(tr("Loudness of the whole mix since you pressed play, of the last 3 seconds, and now. Streaming services play music at about -14 LUFS. Click to start over.")).clicked() {
@@ -309,7 +309,7 @@ impl App {
             p.text(power.center(), Align2::CENTER_CENTER, icon::POWER, super::theme::icons(8.5), dot);
             let ink = if error.is_some() { *theme.record } else if lit { *theme.text } else { *theme.text_dim };
             let text = rect.with_min_x(power.right()).with_max_x(rect.right() - 1.0);
-            p.with_clip_rect(text.intersect(ui.clip_rect())).text(text.left_center(), Align2::LEFT_CENTER, &slot.name, FontId::proportional(9.5), ink.gamma_multiply(fade));
+            level(&p.with_clip_rect(text.intersect(ui.clip_rect())), text.left_center(), slot.name.as_str(), FontId::proportional(9.5), ink.gamma_multiply(fade));
             if pr.clicked() {
                 toggle = Some(i);
             }
@@ -515,11 +515,11 @@ impl App {
             }
             let p = ui.painter();
             p.rect_filled(rect, 2, if r.hovered() { *theme.control_hover } else { *theme.control });
-            let level = rect.with_max_x(rect.left() + rect.width() * (send.db - MIN_DB) / (MAX_DB - MIN_DB));
-            p.rect_filled(level, 2, theme.accent.gamma_multiply(0.35));
+            let filled = rect.with_max_x(rect.left() + rect.width() * (send.db - MIN_DB) / (MAX_DB - MIN_DB));
+            p.rect_filled(filled, 2, theme.accent.gamma_multiply(0.35));
             let text = p.with_clip_rect(rect.with_max_x(rect.right() - 26.0).intersect(ui.clip_rect()));
-            text.text(rect.left_center() + vec2(5.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(9.5), *theme.text);
-            p.text(rect.right_center() - vec2(4.0, 0.0), Align2::RIGHT_CENTER, db_short(send.db), digits(9.5), *theme.text);
+            level(&text, rect.left_center() + vec2(5.0, 0.0), name.as_str(), FontId::proportional(9.5), *theme.text);
+            level_right(p, rect.right_center() - vec2(4.0, 0.0), db_short(send.db), digits(9.5), *theme.text);
             let r = r.on_hover_text(tr("Drag sideways to set the level. Right-click to remove."));
             context(&r).show(|ui| {
                 if ui.button(tr("Remove")).clicked() {

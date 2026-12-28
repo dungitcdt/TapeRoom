@@ -2762,11 +2762,18 @@ mod tests {
             panic!("still at work");
         };
         let files = || std::fs::read_dir(dir.join("Audio").join("Separated")).unwrap().count();
-        for (addon, says) in [(bad, "no luck"), (dead, "unexpectedly")] {
+        // Tests that run at the same time change the language.
+        let ended = |m: &str| {
+            let read = |f: std::fs::DirEntry| serde_json::from_str::<std::collections::HashMap<String, String>>(&std::fs::read_to_string(f.path()).unwrap()).unwrap();
+            let mut words = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/lang")).unwrap().map(|f| read(f.unwrap()));
+            m.contains("unexpectedly") || words.any(|w| w.iter().any(|(k, v)| k.contains("unexpectedly") && m.contains(v.as_str())))
+        };
+        for (addon, died) in [(bad, false), (dead, true)] {
             s.split_voice(id, addon, false);
             assert!(s.busy().is_some());
             wait(&mut s);
-            assert!(s.messages.last().unwrap().contains(says), "{:?}", s.messages);
+            let last = s.messages.last().unwrap();
+            assert!(if died { ended(last) } else { last.contains("no luck") }, "{:?}", s.messages);
             assert_eq!((s.project.tracks.len(), files()), (1, 0));
         }
         let told = s.messages.len();

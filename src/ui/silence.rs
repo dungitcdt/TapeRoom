@@ -1,6 +1,7 @@
 //! Cuts the pauses out of recordings, shown on the clips before it is done.
 
 use super::App;
+use super::widgets::slider;
 use crate::i18n::{tr, trf};
 use crate::model::{Clip, JOIN, db_to_gain, gain_to_db};
 use crate::session::Source;
@@ -61,7 +62,7 @@ impl App {
         let rule = &mut self.quiet.rule;
         Grid::new("silence").num_columns(2).spacing(vec2(16.0, 8.0)).show(ui, |ui| {
             ui.label(tr("Silence is below"));
-            ui.add(Slider::new(&mut rule.threshold, -60.0..=-10.0).step_by(1.0).suffix(" dB"));
+            slider(ui, &self.theme, &mut rule.threshold, -60.0..=-10.0, 1.0, Some((0, " dB")));
             ui.end_row();
             for (name, value, range) in [
                 (tr("Shortest pause"), &mut rule.pause, 0.1..=3.0),
@@ -69,11 +70,11 @@ impl App {
                 (tr("Keep behind"), &mut rule.after, 0.0..=1.0),
             ] {
                 ui.label(name);
-                ui.add(Slider::new(value, range).fixed_decimals(2).suffix(" s"));
+                slider(ui, &self.theme, value, range, 0.0, Some((2, " s")));
                 ui.end_row();
             }
             ui.label(tr("Fade both ends")).on_hover_text(tr("Every part fades in and out over this time"));
-            ui.add(Slider::new(&mut self.quiet.fade, 0.0..=1.0).fixed_decimals(2).suffix(" s"));
+            slider(ui, &self.theme, &mut self.quiet.fade, 0.0..=1.0, 0.0, Some((2, " s")));
             ui.end_row();
         });
         let len = |id: u64| self.quiet.made.iter().flat_map(|(_, c)| c).find(|c| c.id == id).map_or(0.0, |c| c.len);

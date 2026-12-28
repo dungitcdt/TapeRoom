@@ -152,7 +152,7 @@ impl App {
             let mut steady = first.map_or(0.0, |n| n.steady * 100.0);
             ui.label(tr("Steady"));
             ui.spacing_mut().slider_width = 80.0;
-            let r = ui.add(Slider::new(&mut steady, 0.0..=100.0).fixed_decimals(0).suffix("%")).on_hover_text(tr("Takes away the wavering of the selected notes, or of all of them"));
+            let r = slider(ui, &self.theme, &mut steady, 0.0..=100.0, 1.0, Some((0, "%"))).on_hover_text(tr("Takes away the wavering of the selected notes, or of all of them"));
             if r.changed() {
                 self.change_notes(clip, found, notes, |n| n.steady = steady / 100.0);
             }

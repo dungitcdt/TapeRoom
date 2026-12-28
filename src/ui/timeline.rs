@@ -16,7 +16,7 @@ const RULER: f32 = 47.0;
 const VIDEO: f32 = 40.0;
 const CLIP_TITLE: f32 = 14.0;
 const TRACK_HEIGHTS: std::ops::RangeInclusive<f32> = 46.0..=260.0;
-const SCROLL_BAR: f32 = 12.0;
+pub const SCROLL_BAR: f32 = 12.0;
 /// Shortest clip that editing can produce, in seconds.
 const MIN_CLIP: f64 = 0.01;
 
@@ -307,8 +307,6 @@ impl App {
     }
 
     fn scroll_bars(&mut self, ui: &mut Ui, theme: &Theme, outer: Rect, lanes: Rect, position: f64) {
-        theme.fill(ui.painter(), Rect::from_min_max(lanes.left_bottom(), outer.max), 0, *theme.toolbar, true);
-        theme.fill(ui.painter(), outer.with_min_x(lanes.right()), 0, *theme.toolbar, true);
         let below = Rect::from_min_max(lanes.left_bottom(), pos2(lanes.right(), outer.bottom()));
         let beside = Rect::from_min_max(lanes.right_top(), pos2(outer.right(), lanes.bottom()));
         self.view.bars = [below, beside];
@@ -323,8 +321,6 @@ impl App {
         if scroll_bar(ui, theme, beside, &mut top, lanes.height() as f64, self.content_height as f64, tr("Scroll through tracks")) {
             self.view.top = top as f32;
         }
-        ui.painter().hline(lanes.left()..=outer.right(), lanes.bottom() + 0.5, super::theme::hair(*theme.outline));
-        ui.painter().vline(lanes.right() + 0.5, outer.y_range(), super::theme::hair(*theme.outline));
     }
 
     /// The user moved the view by hand: stop turning pages until the playhead is seen again.

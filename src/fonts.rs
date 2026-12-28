@@ -137,7 +137,7 @@ mod tests {
         assert!(super::families().iter().any(|n| n == super::INTER), "it has the Vietnamese letters");
         assert_ne!(super::windows_name(super::INTER), "Segoe UI", "Windows takes it for lyrics in videos");
         for code in ["de", "es", "fr", "pt", "ru", "vi"] {
-            let text = std::fs::read_to_string(format!("assets/lang/{code}.json")).unwrap();
+            let text = std::fs::read_to_string(format!("{}/assets/lang/{code}.json", env!("CARGO_MANIFEST_DIR"))).unwrap();
             let letters: Vec<u16> = text.chars().filter(|c| c.is_alphabetic()).collect::<String>().encode_utf16().collect();
             let mut glyphs = vec![0u16; letters.len()];
             super::with_font(super::INTER, 400, |dc| unsafe {

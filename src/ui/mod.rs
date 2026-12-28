@@ -845,6 +845,7 @@ impl App {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
+                ui.spacing_mut().interact_size.y = 17.0;
                 let size = vec2(20.0, 17.0);
                 if tool_button(ui, &theme, Glyph::Font(icon::FIT), None, size, tr("Show everything")).clicked() {
                     self.view.fit(self.session.project.end());
@@ -854,8 +855,7 @@ impl App {
                 }
                 let mut zoom = self.view.zoom.log2();
                 ui.spacing_mut().slider_width = 90.0;
-                ui.spacing_mut().slider_rail_height = 3.0;
-                if ui.add(Slider::new(&mut zoom, -1.0..=14.0).show_value(false)).on_hover_text(tr("Zoom")).changed() {
+                if slider(ui, &theme, &mut zoom, -1.0..=14.0, 0.0, None).on_hover_text(tr("Zoom")).changed() {
                     self.view.zoom_by(zoom.exp2() / self.view.zoom, 0.5);
                 }
                 if tool_button(ui, &theme, Glyph::Font(icon::ZOOM_OUT), None, size, tr("Zoom out")).clicked() {
@@ -1138,7 +1138,8 @@ impl App {
             }).response.rect);
         }
         let sunk = CentralPanel::no_frame().show(ui, |ui| self.timeline(ui)).response.rect;
-        theme.sink(ui.painter(), sunk);
+        // No shadow falls from the right and from below, where the scroll bars are.
+        theme.sink(&ui.painter().with_clip_rect(sunk), sunk.with_max_x(sunk.right() + timeline::SCROLL_BAR).with_max_y(sunk.bottom() + timeline::SCROLL_BAR));
         self.video_window(ctx);
         self.lyrics_window(ctx);
         self.notes_window(ctx);

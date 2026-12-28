@@ -10,6 +10,8 @@ anyhow = "1"
 cpal = "0.18"
 crossbeam-channel = "0.5"
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow"] }
+# Only for the look of text fields, see `Fields` in src/ui/theme.rs.
+egui = { version = "0.38.1", default-features = false, features = ["experimental"] }
 raw-window-handle = "0.6"
 hound = "3.5"
 rfd = "0.18"

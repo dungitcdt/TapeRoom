@@ -464,6 +464,11 @@ impl Theme {
         p.add(Shape::mesh(mesh));
     }
 
+    /// Handles of sliders: light, on light panels too.
+    pub fn handle(&self) -> Color32 {
+        if self.dark { *self.text } else { Color32::WHITE }
+    }
+
     /// The accent as thin lines on a panel, where a deep one would drown.
     pub fn on_panel(&self, color: Color) -> Color32 {
         if self.dark { self.on_display(color) } else { *color }
@@ -520,10 +525,13 @@ impl Theme {
         v.text_options.subpixel_binning = true;
         v.window_shadow = egui::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(90) };
         v.popup_shadow = egui::Shadow { offset: [0, 3], blur: 10, spread: 0, color: Color32::from_black_alpha(80) };
+        v.text_cursor.stroke = Stroke::new(1.0, *self.text);
         v.button_frame = true;
         // The theme decides, not the Windows light or dark setting.
         ctx.set_theme(if self.dark { egui::Theme::Dark } else { egui::Theme::Light });
         ctx.set_visuals(v);
+        let accent = self.on_panel(self.accent);
+        ctx.replace_widget_theme(Fields { edge: accent.gamma_multiply(0.75), ring: accent.gamma_multiply(0.28) });
         ctx.global_style_mut(|s| {
             use egui::{FontId, TextStyle, vec2};
             s.text_styles = [
@@ -543,7 +551,7 @@ impl Theme {
             s.spacing.icon_spacing = 5.0;
             s.spacing.menu_margin = egui::Margin::same(4);
             s.spacing.window_margin = egui::Margin::same(12);
-            s.spacing.scroll = egui::style::ScrollStyle { bar_width: 8.0, ..egui::style::ScrollStyle::thin() };
+            s.spacing.scroll = egui::style::ScrollStyle { bar_width: 8.0, dormant_background_opacity: 0.0, active_background_opacity: 0.0, interact_background_opacity: 1.0, ..egui::style::ScrollStyle::thin() };
             s.interaction.tooltip_delay = 0.4;
         });
     }
@@ -608,6 +616,24 @@ pub fn follow_windows_text_smoothing() {
         Some(FE_FONTSMOOTHINGORIENTATIONBGR) => LcdText::Bgr,
         _ => LcdText::Rgb,
     });
+}
+
+/// Fields to type in: a quiet edge and a soft ring around it while they have the keyboard.
+struct Fields {
+    edge: Color32,
+    ring: Color32,
+}
+
+impl egui::theme::StyleProvider<egui::widget_style::TextEditStyle> for Fields {
+    fn style(&mut self, args: &egui::widget_style::StyleArgs<'_>) -> egui::widget_style::TextEditStyle {
+        let mut style: egui::widget_style::TextEditStyle = egui::theme::DefaultStyle.style(args);
+        let frame = &mut style.atom_layout.frame;
+        if args.state == egui::widget_style::WidgetState::Active && frame.stroke.width > 0.0 {
+            frame.stroke.color = self.edge;
+            frame.shadow = egui::Shadow { offset: [0, 0], blur: 0, spread: 2, color: self.ring };
+        }
+        style
+    }
 }
 
 /// Smaller words and rows for the panels full of controls. Menus and dialogs keep theirs.

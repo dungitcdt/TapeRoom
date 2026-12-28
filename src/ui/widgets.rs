@@ -258,10 +258,9 @@ pub fn search_field(ui: &mut Ui, theme: &Theme, text: &mut String, hint: &str, w
     r
 }
 
-/// A scroll bar. `offset`, `shown` and `total` share any unit. True if it was moved.
+/// A scroll bar. Only its handle shows until the pointer is over it. `offset`, `shown` and `total` share any unit. True if it was moved.
 pub fn scroll_bar(ui: &mut Ui, theme: &Theme, rect: Rect, offset: &mut f64, shown: f64, total: f64, name: &str) -> bool {
     let p = ui.painter().with_clip_rect(rect);
-    theme.fill(&p, rect, 0, *theme.toolbar, true);
     let wide = rect.width() > rect.height();
     let room = total - shown;
     if room <= 0.0 {
@@ -289,6 +288,9 @@ pub fn scroll_bar(ui: &mut Ui, theme: &Theme, rect: Rect, offset: &mut f64, show
     }
     *offset = offset.clamp(0.0, room);
     r.widget_info(|| WidgetInfo::slider(true, *offset, name));
+    if r.hovered() || r.dragged() {
+        p.rect_filled(rect, 0, *theme.toolbar);
+    }
     let from = start(*offset);
     let size = if wide { vec2(handle, rect.height() - 5.0) } else { vec2(rect.width() - 5.0, handle) };
     let min = rect.min + if wide { vec2(from, 2.5) } else { vec2(2.5, from) };
@@ -418,9 +420,91 @@ pub fn dropdown<R>(ui: &mut Ui, theme: &Theme, text: &str, width: f32, tip: &str
     shown.map(|s| s.inner)
 }
 
+/// Writes a line whose capitals are exactly in the middle of `at.y`, level with the
+/// icons beside them. Fonts leave uneven room above and below their letters.
+pub fn level(p: &Painter, at: Pos2, text: impl Into<String>, font: FontId, ink: Color32) -> Rect {
+    level_job(p, at, text::LayoutJob::simple_singleline(text.into(), font, ink))
+}
+
+/// The same, ending at `at.x`.
+pub fn level_right(p: &Painter, at: Pos2, text: impl Into<String>, font: FontId, ink: Color32) -> Rect {
+    let job = text::LayoutJob::simple_singleline(text.into(), font, ink);
+    let width = p.layout_job(job.clone()).size().x;
+    level_job(p, at - vec2(width, 0.0), job)
+}
+
+/// A label with a number, level with the knob or slider beside it.
+pub fn number(ui: &mut Ui, text: &str, size: f32, ink: Color32) {
+    level_label(ui, text, text::LayoutJob::simple_singleline(text.into(), digits(size), ink));
+}
+
+fn level_label(ui: &mut Ui, name: &str, job: text::LayoutJob) {
+    let size = ui.painter().layout_job(job.clone()).size();
+    let (rect, r) = ui.allocate_exact_size(size, Sense::hover());
+    r.widget_info(|| WidgetInfo::labeled(Role::Label, true, name));
+    level_job(ui.painter(), rect.left_center(), job);
+}
+
+pub fn level_job(p: &Painter, at: Pos2, job: text::LayoutJob) -> Rect {
+    let font = job.sections.first().map_or(FontId::default(), |s| s.format.font_id.clone());
+    let middle = p.layout_no_wrap("H".into(), font, Color32::WHITE).mesh_bounds.center().y;
+    let galley = p.layout_job(job);
+    let px = p.pixels_per_point();
+    let rect = Rect::from_min_size(pos2(at.x, ((at.y - middle) * px).round() / px), galley.size());
+    p.galley(rect.min, galley, Color32::WHITE);
+    rect
+}
+
+/// The handle of a level slider: a small round button that lights up under the pointer.
+fn handle(p: &Painter, theme: &Theme, at: Pos2, hot: bool) {
+    if hot {
+        p.circle_filled(at, 8.0, theme.accent.gamma_multiply(0.3));
+    }
+    p.circle_filled(at + vec2(0.0, 0.8), 5.4, Color32::from_black_alpha(80));
+    p.circle_filled(at, 4.8, if hot { theme.handle() } else { mix(theme.handle(), *theme.control, 0.18) });
+}
+
+/// The rail of a level slider, coloured up to the handle.
+fn rail(p: &Painter, theme: &Theme, y: f32, x: Rangef, at: f32, hot: bool) {
+    let bar = |a: f32, b: f32| Rect::from_x_y_ranges(a..=b, y - 1.5..=y + 1.5);
+    p.rect_filled(bar(x.min, x.max), 1.5, *theme.lcd);
+    p.rect_filled(bar(x.min, at), 1.5, theme.accent.gamma_multiply(if hot { 1.0 } else { 0.8 }));
+    handle(p, theme, pos2(at, y), hot);
+}
+
+/// A slider in the look of the track volumes. `value_text` are the decimals and the unit
+/// of the number beside it, where there is one.
+pub fn slider<N: emath::Numeric>(ui: &mut Ui, theme: &Theme, value: &mut N, range: std::ops::RangeInclusive<N>, step: f64, value_text: Option<(usize, &str)>) -> Response {
+    let Some((decimals, unit)) = value_text else {
+        // egui handles the mouse, the keys and screen readers; only the look is ours.
+        let r = ui.scope(|ui| {
+            let v = ui.visuals_mut();
+            v.handle_shape = style::HandleShape::Circle;
+            v.slider_trailing_fill = false;
+            for state in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
+                state.bg_fill = Color32::TRANSPARENT;
+                state.fg_stroke = Stroke::NONE;
+            }
+            ui.add(Slider::new(value, range.clone()).step_by(step).show_value(false))
+        }).inner;
+        // The same room at the ends as egui leaves for its handle.
+        let x = r.rect.x_range().shrink(r.rect.height() / 2.5);
+        let (from, to) = (range.start().to_f64(), range.end().to_f64());
+        let t = ((value.to_f64() - from) / (to - from)).clamp(0.0, 1.0) as f32;
+        rail(ui.painter(), theme, r.rect.center().y, x, x.min + t * x.span(), r.hovered() || r.dragged() || r.has_focus());
+        return r;
+    };
+    ui.horizontal(|ui| {
+        let r = slider(ui, theme, value, range.clone(), step, None);
+        r | ui.add(DragValue::new(value).range(range).fixed_decimals(decimals).suffix(unit))
+    }).inner
+}
+
 /// A dim, spaced caption above a group of controls.
 pub fn caption(ui: &mut Ui, theme: &Theme, text: &str) {
-    ui.label(RichText::new(text.to_uppercase()).font(strong(9.0)).color(*theme.text_dim).extra_letter_spacing(0.6));
+    let mut job = text::LayoutJob::default();
+    job.append(&text.to_uppercase(), 0.0, TextFormat { font_id: strong(9.0), color: *theme.text_dim, extra_letter_spacing: 0.6, ..Default::default() });
+    level_label(ui, text, job);
 }
 
 /// Fills with a vertical blend, which gives flat areas some depth.
@@ -621,10 +705,7 @@ pub fn fader(ui: &mut Ui, theme: &Theme, db: &mut f32, size: Vec2, name: &str) -
         p.hline(k.x_range().shrink(1.0), k.center().y, Stroke::new(super::theme::px(2.0), *theme.lcd));
     } else {
         let x = |t: f32| rect.left() + end + t * length;
-        let bar = |a: f32, b: f32| Rect::from_x_y_ranges(a..=b, c.y - 1.5..=c.y + 1.5);
-        p.rect_filled(bar(x(0.0), x(1.0)), 1.5, *theme.lcd);
-        p.rect_filled(bar(x(0.0), x(pos)), 1.5, theme.accent.gamma_multiply(if hot { 1.0 } else { 0.8 }));
-        p.circle_filled(pos2(x(pos), c.y), 4.5, if hot { *theme.text } else { mix(*theme.text, *theme.control, 0.25) });
+        rail(p, theme, c.y, Rangef::new(x(0.0), x(1.0)), x(pos), hot);
     }
     focus_ring(p, &r, theme);
     let text = format!("{name}: {}", db_text(*db));
@@ -647,7 +728,7 @@ pub fn db_scale(ui: &mut Ui, theme: &Theme, size: Vec2) {
         }
         last = y;
         let ink = if db == 0 { *theme.text } else { *theme.text_dim };
-        ui.painter().text(pos2(rect.right() - 1.0, y), Align2::RIGHT_CENTER, format!("{}", db.abs()), digits(8.5), ink);
+        level_right(ui.painter(), pos2(rect.right() - 1.0, y), format!("{}", db.abs()), digits(8.5), ink);
     }
 }
 
@@ -823,7 +904,7 @@ pub fn tool_window(ctx: &Context, theme: &Theme, window: Window<'_>, id: Id, tit
         let title = Shape::rect_filled(bar, CornerRadius { nw: r, ne: r, sw: 0, se: 0 }, if theme.hardware { *theme.accent } else { *theme.toolbar });
         ui.painter().set(back, Shape::Vec(vec![title, theme.light(ui.min_rect(), r)]));
         ui.painter().hline(bar.x_range(), bar.bottom(), super::theme::hair(*theme.outline));
-        ui.painter().galley(pos2(bar.left() + 10.0, bar.center().y - text.size().y / 2.0), text, *theme.text);
+        level_job(ui.painter(), pos2(bar.left() + 10.0, bar.center().y), (*text.job).clone());
         if close_button(ui, theme, Rect::from_min_max(pos2(bar.right() - 28.0, bar.top()), bar.max)) {
             *open = false;
         }

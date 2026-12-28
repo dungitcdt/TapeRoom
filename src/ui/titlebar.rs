@@ -183,7 +183,7 @@ impl App {
         let half = name.size().x / 2.0;
         let x = if free.min + half <= free.max - half { rect.center().x.clamp(free.min + half, free.max - half) } else { free.min + half };
         let clip = Rect::from_x_y_ranges(free, rect.y_range());
-        p.with_clip_rect(clip).galley(pos2(x - half, rect.center().y - name.size().y / 2.0), name, ink);
+        level_job(&p.with_clip_rect(clip), pos2(x - half, rect.center().y), (*name.job).clone());
 
         // The mouse reaches these through Windows; keyboard and screen readers through egui.
         let hot = HOT.load(Relaxed);
@@ -252,7 +252,7 @@ impl App {
             p.rect_filled(rect, theme.corner(), *theme.control_hover);
         }
         p.text(rect.left_center() + vec2(13.0, 0.0), Align2::CENTER_CENTER, icon::GLOBE, theme::icons(12.0), *theme.text);
-        p.text(rect.left_center() + vec2(23.0, 0.0), Align2::LEFT_CENTER, code, theme::strong(10.5), *theme.text);
+        level(p, rect.left_center() + vec2(23.0, 0.0), code, theme::strong(10.5), *theme.text);
         focus_ring(p, &r, theme);
         menu(&r).show(|ui| {
             for (code, name) in crate::i18n::languages() {

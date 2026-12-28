@@ -132,7 +132,7 @@ impl App {
                 let ink = if slot.bypass { *theme.text_dim } else { *theme.text };
                 let fade = if moving == Some(slot.uid) { 0.4 } else { 1.0 };
                 let p = ui.painter();
-                p.text(head.left_center() + vec2(28.0, 0.0), Align2::LEFT_CENTER, kind.name(), strong(10.5), ink.gamma_multiply(fade));
+                level(p, head.left_center() + vec2(28.0, 0.0), kind.name(), strong(10.5), ink.gamma_multiply(fade));
                 p.text(head.right_center() - vec2(32.0, 0.0), Align2::CENTER_CENTER, if folded { icon::NEXT } else { icon::DOWN }, super::theme::icons(7.5), *theme.text_dim);
                 let cross = Rect::from_center_size(head.right_center() - vec2(13.0, 0.0), Vec2::splat(18.0));
                 let mut end = super::timeline::child(ui, "end", cross, head);
@@ -265,11 +265,11 @@ impl App {
         }
         row(ui, theme, tr("Volume"), |ui| {
             fader(ui, theme, &mut t.volume_db, vec2(ui.available_width() - 44.0, 17.0), &trf("{} volume", &[&name]));
-            ui.label(RichText::new(db_short(t.volume_db)).font(digits(10.5)));
+            number(ui, &db_short(t.volume_db), 10.5, *theme.text);
         });
         row(ui, theme, tr("Pan"), |ui| {
             pan(ui, theme, &mut t.pan, 22.0, &trf("{} pan", &[&name]));
-            ui.label(RichText::new(pan_text(t.pan)).font(digits(10.5)));
+            number(ui, &pan_text(t.pan), 10.5, *theme.text);
             ui.add_space(8.0);
             letter_toggle(ui, theme, "M", &mut t.mute, *theme.mute, tr("Mute"));
             letter_toggle(ui, theme, "S", &mut t.solo, *theme.solo, tr("Solo"));
@@ -302,7 +302,7 @@ impl App {
         let ink = if r.hovered() { *theme.text } else { *theme.text_dim };
         let p = ui.painter();
         p.text(rect.left_center() + vec2(5.0, 0.0), Align2::CENTER_CENTER, if open { icon::DOWN } else { icon::NEXT }, super::theme::icons(7.5), ink);
-        p.galley(pos2(rect.left() + 14.0, rect.center().y - galley.size().y / 2.0), galley, ink);
+        level_job(p, pos2(rect.left() + 14.0, rect.center().y), (*galley.job).clone());
         if big {
             p.hline(rect.x_range(), rect.bottom() + 1.0, super::theme::hair(theme.text_dim.gamma_multiply(0.3)));
         }

@@ -109,7 +109,7 @@ impl App {
             }
             p.text(pos2(rect.left() + 16.0, rect.center().y), Align2::CENTER_CENTER, glyph, super::theme::icons(13.0), if on { *theme.accent } else { *theme.text });
             let font = if on { strong(12.0) } else { FontId::proportional(12.0) };
-            p.text(pos2(rect.left() + 32.0, rect.center().y), Align2::LEFT_CENTER, name, font, *theme.text);
+            level(p, pos2(rect.left() + 32.0, rect.center().y), name, font, *theme.text);
             if r.clicked() {
                 self.page = page;
             }
@@ -338,7 +338,7 @@ impl App {
                 (tr("Film grain"), &mut e.grain, 0),
             ];
             for (name, value, least) in sliders {
-                line(ui, name, &mut |ui| drop(ui.add(Slider::new(value, least..=100).suffix(" %"))));
+                line(ui, name, &mut |ui| drop(slider(ui, theme, value, least..=100, 1.0, Some((0, " %")))));
             }
             line(ui, tr("Texture"), &mut |ui| {
                 let name = |t: Texture| match t {
@@ -353,10 +353,10 @@ impl App {
                         ui.selectable_value(&mut e.texture, t, name(t));
                     }
                 });
-                ui.add_enabled(e.texture != Texture::None, Slider::new(&mut e.strength, 1..=100).suffix(" %"));
+                ui.add_enabled_ui(e.texture != Texture::None, |ui| slider(ui, theme, &mut e.strength, 1..=100, 1.0, Some((0, " %"))));
             });
             line(ui, tr("Panel opacity"), &mut |ui| {
-                ui.add(Slider::new(&mut set.cover, 30..=100).suffix(" %")).on_hover_text(tr("How much of the picture the panels cover"));
+                slider(ui, theme, &mut set.cover, 30..=100, 1.0, Some((0, " %"))).on_hover_text(tr("How much of the picture the panels cover"));
             });
             ui.checkbox(&mut e.frost, tr("Frosted panels")).on_hover_text(tr("The picture is blurred behind the panels and stays sharp behind the timeline."));
             ui.checkbox(&mut e.readable, tr("Keep text readable")).on_hover_text(tr("Dims a picture more when text would be hard to read on it."));

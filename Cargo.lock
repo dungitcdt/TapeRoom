@@ -2686,6 +2686,7 @@ dependencies = [
  "cpal",
  "crossbeam-channel",
  "eframe",
+ "egui",
  "hound",
  "raw-window-handle",
  "rfd",
