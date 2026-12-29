@@ -82,22 +82,54 @@ fn grain(p: &Painter, rect: Rect, corner: impl Into<CornerRadius>, texture: Text
     epaint::RectShape::filled(rect, corner, Color32::WHITE.gamma_multiply(strength)).with_texture(texture, uv).into()
 }
 
-/// A coated plate whose upper edge catches the light.
+/// A coated plate that stands out from what is behind it, lit from above.
 pub fn face(p: &Painter, theme: &Theme, rect: Rect, round: u8, color: Color32) -> Shape {
-    let mut parts = vec![Shape::rect_filled(rect, round, color)];
+    let rect = rect.round_to_pixels(p.pixels_per_point());
+    // A wide soft shadow, and a tight one where the plate touches the ground.
+    let shadow = |y: i8, blur: u8, dark: u8, light: u8| {
+        let color = Color32::from_black_alpha(if theme.dark { dark } else { light });
+        Shape::from(Shadow { offset: [0, y], blur, spread: 0, color }.as_shape(rect, round))
+    };
+    let mut parts = vec![shadow(4, 10, 110, 34), shadow(1, 2, 120, 30), Shape::rect_filled(rect, round, color)];
     if let Some(art) = theme.art {
         parts.push(grain(p, rect, round, art.grain, 0.55));
-        let half = 0.5 / p.pixels_per_point();
-        parts.push(Shape::rect_stroke(rect, round, hair(Color32::from_white_alpha(14)), StrokeKind::Inside));
-        parts.push(Shape::hline(rect.x_range().shrink(f32::from(round)), rect.top() + half, hair(Color32::from_white_alpha(38))));
-    } else {
-        parts.push(theme.light(rect, round));
     }
+    parts.push(rim(p, theme, rect, round));
     Shape::Vec(parts)
 }
 
-/// The dark frame of a window.
+/// The edge of a plate: one dark line around it, and inside that a line of
+/// light which is brightest at the top and fades out down the sides.
+fn rim(p: &Painter, theme: &Theme, rect: Rect, round: u8) -> Shape {
+    let px = 1.0 / p.pixels_per_point();
+    let inner = rect.shrink(1.5 * px);
+    let r = (f32::from(round) - 1.5 * px).max(0.0);
+    let corners = [(inner.left_top(), vec2(r, r), 0.5), (inner.right_top(), vec2(-r, r), 0.75), (inner.right_bottom(), vec2(-r, -r), 0.0), (inner.left_bottom(), vec2(r, -r), 0.25)];
+    let points: Vec<_> = corners.iter().flat_map(|(at, to, from)| (0..=6).map(move |i| *at + *to + Vec2::angled((from + i as f32 / 24.0) * TAU) * r)).collect();
+    let (light, reach) = (if theme.dark { 46.0 } else { 230.0 }, (rect.height() * 0.6).min(90.0));
+    let top = inner.top();
+    let glow = epaint::PathStroke::new_uv(px, move |_, at| {
+        let left = (1.0 - (at.y - top) / reach).clamp(0.0, 1.0);
+        Color32::from_white_alpha((light * (0.12 + 0.88 * left * left)) as u8)
+    });
+    // The light on a long side needs points in between to fade.
+    let mut path = vec![];
+    for (i, a) in points.iter().enumerate() {
+        let b = points[(i + 1) % points.len()];
+        let n = ((b.y - a.y).abs() / 6.0).ceil().max(1.0) as usize;
+        path.extend((0..n).map(|k| a.lerp(b, k as f32 / n as f32)));
+    }
+    let line = epaint::PathShape { points: path, closed: true, fill: Color32::TRANSPARENT, stroke: glow };
+    Shape::Vec(vec![Shape::rect_stroke(rect, round, hair(*theme.outline), StrokeKind::Inside), line.into()])
+}
+
+/// The frame and title of a window, lighter than the dark app behind it.
 pub fn shell(theme: &Theme) -> Color32 {
+    if theme.dark { mix(*theme.toolbar, *theme.control, 0.6) } else { *theme.toolbar }
+}
+
+/// A dark place for a list inside a window.
+pub fn well(theme: &Theme) -> Color32 {
     if theme.hardware { mix(*theme.background, *theme.lcd, 0.45) } else { *theme.toolbar }
 }
 
@@ -141,7 +173,7 @@ pub fn device(ctx: &Context, theme: &Theme, window: Window<'_>, id: Id, front: C
         }).response.rect;
         let all = ui.min_rect();
         let p = ui.painter();
-        p.set(back, Shape::rect_filled(all, round, shell(theme)));
+        p.set(back, Shape::Vec(vec![Shape::rect_filled(all, round, shell(theme)), rim(p, theme, all, round)]));
         let edge = f32::from(EDGE);
         let plate = Rect::from_min_max(pos2(all.left() + edge, body.top()), all.max - Vec2::splat(edge));
         p.set(under, face(p, theme, plate, theme.rounding + 1, front));

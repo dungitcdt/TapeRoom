@@ -133,7 +133,7 @@ impl App {
         let size = SIZE.min(ui.ctx().content_rect().size() - vec2(70.0, 120.0));
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         let list = rect.with_max_x(rect.left() + LIST);
-        ui.painter().rect_filled(list, theme.rounding + 1, hardware::shell(theme));
+        ui.painter().rect_filled(list, theme.rounding + 1, hardware::well(theme));
         let mut left = child(ui, "products", list.shrink(8.0), list);
         let shown = self.product_list(&mut left, theme, &state);
 

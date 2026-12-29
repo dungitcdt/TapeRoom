@@ -56,7 +56,7 @@ impl App {
             let list = rect.with_max_x(rect.left() + LIST);
             let edge = f32::from(hardware::EDGE);
             let p = ui.painter();
-            p.rect_filled(rect, 8, hardware::shell(&theme));
+            p.rect_filled(rect, 8, hardware::well(&theme));
             let plate = Rect::from_min_max(pos2(list.right(), rect.top() + edge), rect.max - Vec2::splat(edge));
             p.add(hardware::face(p, &theme, plate, 6, hardware::plate(&theme)));
             let mut left = child(ui, "pages", list.shrink2(vec2(8.0, 12.0)), list);

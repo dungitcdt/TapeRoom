@@ -169,9 +169,8 @@ impl App {
                 }
             }).response.rect;
             ui.data_mut(|d| d.insert_temp(fold, folded));
-            let fill = Shape::rect_filled(card, theme.corner(), theme.control.gamma_multiply(0.45));
-            let edge = Shape::rect_stroke(card, theme.corner(), super::theme::hair(theme.text_dim.gamma_multiply(0.25)), StrokeKind::Inside);
-            let look = if theme.hardware { super::hardware::face(ui.painter(), theme, card, theme.rounding, super::hardware::plate(theme)) } else { Shape::Vec(vec![fill, edge]) };
+            let color = if theme.hardware { super::hardware::plate(theme) } else { mix(*theme.panel, *theme.control, 0.45) };
+            let look = super::hardware::face(ui.painter(), theme, card, theme.rounding.max(4), color);
             ui.painter().set(back, look);
             rows.push((i, card));
         }

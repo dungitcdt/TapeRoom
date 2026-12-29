@@ -129,7 +129,8 @@ fn lit(dark: bool, wall: bool, x: f32, y: f32) -> (f32, f32) {
     } else {
         ((1.0 - y / 0.55).max(0.0).powf(1.4) * (1.0 - 0.45 * x), smooth(0.35, 1.0, y) * 0.75)
     };
-    if dark { (light * 0.072, shade * 0.34) } else { (light * 0.8, shade * 0.075) }
+    // Only just there: a panel should read as one colour.
+    if dark { (light * 0.028, shade * 0.10) } else { (light * 0.4, shade * 0.03) }
 }
 
 /// The picture of `lit` that is laid over a panel.
@@ -450,7 +451,7 @@ impl Theme {
     pub fn sink(&self, p: &Painter, rect: Rect) {
         const DEEP: f32 = 9.0;
         let strength = f32::from(self.light.min(100)) / 100.0;
-        let dark = Color32::from_black_alpha(if self.dark { 95 } else { 34 }).gamma_multiply(strength);
+        let dark = Color32::from_black_alpha(if self.dark { 45 } else { 18 }).gamma_multiply(strength);
         let inner = rect.shrink(DEEP);
         let corners = |r: Rect| [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()];
         let mut mesh = egui::Mesh::default();
@@ -736,6 +737,7 @@ mod tests {
                 ("dim text", t.text_dim, t.panel),
                 ("dim text on header", t.text_dim, t.header),
                 ("dim text on toolbar", t.text_dim, t.toolbar),
+                ("dim text on a window frame", t.text_dim, Color(super::super::hardware::shell(&t))),
                 ("display", t.lcd_text, t.lcd),
                 ("on accent", Color(t.on(*t.accent)), t.accent),
                 ("on record", Color(t.on(*t.record)), t.record),
