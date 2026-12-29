@@ -27,13 +27,27 @@ const NAME: &str = "@name";
 
 struct State {
     languages: Vec<(String, &'static Table)>,
-    current: Option<&'static Table>,
 }
 
 static STATE: LazyLock<RwLock<State>> = LazyLock::new(|| {
     let languages = BUILT_IN.iter().map(|(code, json)| (code.to_string(), parse(json).expect("built-in language"))).collect();
-    RwLock::new(State { languages, current: None })
+    RwLock::new(State { languages })
 });
+
+/// The language in use; none for English.
+#[cfg(not(test))]
+static CURRENT: RwLock<Option<&'static Table>> = RwLock::new(None);
+
+// Tests run side by side, so each has a language of its own.
+#[cfg(test)]
+thread_local!(static CURRENT: std::cell::Cell<Option<&'static Table>> = const { std::cell::Cell::new(None) });
+
+fn current() -> Option<&'static Table> {
+    #[cfg(not(test))]
+    return *CURRENT.read().unwrap();
+    #[cfg(test)]
+    CURRENT.get()
+}
 
 /// Languages stay loaded for the life of the app, so text can be `'static`.
 fn parse(json: &str) -> serde_json::Result<&'static Table> {
@@ -72,16 +86,19 @@ pub fn languages() -> Vec<(String, String)> {
 /// Every text of the language in use.
 #[cfg(test)]
 pub fn texts() -> Vec<&'static str> {
-    STATE.read().unwrap().current.map(|t| t.values().copied().collect()).unwrap_or_default()
+    current().map(|t| t.values().copied().collect()).unwrap_or_default()
 }
 
 pub fn set_language(code: &str) {
-    let mut s = STATE.write().unwrap();
-    s.current = s.languages.iter().find(|(c, _)| c == code).map(|(_, t)| *t);
+    let table = STATE.read().unwrap().languages.iter().find(|(c, _)| c == code).map(|(_, t)| *t);
+    #[cfg(not(test))]
+    (*CURRENT.write().unwrap() = table);
+    #[cfg(test)]
+    CURRENT.set(table);
 }
 
 pub fn tr(english: &'static str) -> &'static str {
-    STATE.read().unwrap().current.and_then(|t| t.get(english).copied()).unwrap_or(english)
+    current().and_then(|t| t.get(english).copied()).unwrap_or(english)
 }
 
 /// Translates, then fills each `{}` in order.

@@ -15,7 +15,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TME_NONCLIENT, TRAC
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub const HEIGHT: f32 = 30.0;
+/// Height of the bar, lower in the compact look.
+pub fn height(theme: &Theme) -> f32 {
+    if theme.compact { 24.0 } else { 30.0 }
+}
 const BUTTON: f32 = 44.0;
 
 /// Where the parts are, in pixels of the window, for the questions of Windows.
@@ -147,10 +150,12 @@ impl App {
     pub(super) fn title_bar(&mut self, ui: &mut Ui) {
         let theme = self.theme.clone();
         let ctx = ui.ctx().clone();
+        let height = height(&theme);
         if PRESSED.swap(false, Relaxed) {
             Popup::close_all(&ctx);
         }
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+        let inset = vec2(0.0, if theme.compact { 2.0 } else { 4.0 });
         let (focused, maximized) = ctx.input(|i| (i.viewport().focused != Some(false), i.viewport().maximized == Some(true)));
 
         // The mark of the app: two reels.
@@ -162,12 +167,14 @@ impl App {
         }
 
         let area = rect.with_min_x(mark.right() + 6.0);
-        let mut left = child(ui, "menus", area.shrink2(vec2(0.0, 4.0)), area);
+        let mut left = child(ui, "menus", area.shrink2(inset).translate(vec2(0.0, -0.7)), area);
+        // Capitals stand a little low in their line. The row of menus is as high as its place, so that the words are in the middle.
+        left.spacing_mut().interact_size.y = left.available_height();
         let menus_end = if self.start { area.left() } else { self.menus(&mut left) + 6.0 };
 
         let buttons = rect.right() - 3.0 * BUTTON;
         let area = Rect::from_min_max(pos2(buttons - 96.0, rect.top()), pos2(buttons - 6.0, rect.bottom()));
-        let mut right = child(ui, "looks", area.shrink2(vec2(0.0, 4.0)), area);
+        let mut right = child(ui, "looks", area.shrink2(inset), area);
         right.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             self.look_switch(ui, &theme);
@@ -195,7 +202,7 @@ impl App {
         .into_iter()
         .enumerate()
         {
-            let area = Rect::from_min_size(pos2(buttons + i as f32 * BUTTON, rect.top()), vec2(BUTTON, HEIGHT));
+            let area = Rect::from_min_size(pos2(buttons + i as f32 * BUTTON, rect.top()), vec2(BUTTON, height));
             let r = ui.interact(area, ui.scope_id().with(("window button", i)), Sense::click());
             r.widget_info(|| WidgetInfo::labeled(Role::Button, true, tip));
             let mut sign_ink = ink;
@@ -216,7 +223,7 @@ impl App {
         }
 
         let px = ctx.pixels_per_point();
-        for (part, at) in [(&BAR, HEIGHT), (&DRAG_FROM, menus_end), (&DRAG_TO, area.left()), (&BUTTONS, buttons), (&BUTTON_WIDTH, BUTTON)] {
+        for (part, at) in [(&BAR, height), (&DRAG_FROM, menus_end), (&DRAG_TO, area.left()), (&BUTTONS, buttons), (&BUTTON_WIDTH, BUTTON)] {
             part.store((at * px).round() as i32, Relaxed);
         }
     }
@@ -224,7 +231,7 @@ impl App {
     /// Changes between the dark and the light theme used last.
     fn look_switch(&mut self, ui: &mut Ui, theme: &Theme) {
         let (sign, tip) = if theme.dark { (icon::SUN, tr("Light theme")) } else { (icon::MOON, tr("Dark theme")) };
-        if tool_button(ui, theme, Glyph::Font(sign), None, vec2(28.0, 22.0), tip).clicked() {
+        if tool_button(ui, theme, Glyph::Font(sign), None, vec2(28.0, ui.available_height()), tip).clicked() {
             let other = |t: &&Theme| t.dark != theme.dark;
             let last = self.themes.iter().filter(other).find(|t| t.name == self.session.config.other_theme);
             if let Some(t) = last.or_else(|| self.themes.iter().find(other)).cloned() {
@@ -245,7 +252,7 @@ impl App {
     fn language_menu(&mut self, ui: &mut Ui, theme: &Theme) {
         let current = self.session.config.language.clone();
         let code = current.to_uppercase();
-        let (rect, r) = ui.allocate_exact_size(vec2(46.0, 22.0), Sense::click());
+        let (rect, r) = ui.allocate_exact_size(vec2(46.0, ui.available_height()), Sense::click());
         r.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{}: {code}", tr("Language"))));
         let p = ui.painter();
         if r.hovered() {

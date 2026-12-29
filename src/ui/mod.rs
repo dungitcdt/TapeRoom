@@ -132,6 +132,7 @@ pub struct App {
     updater: crate::update::Updater,
     store: crate::store::Store,
     licence_key: String,
+    shop: store::Shop,
 }
 
 /// The icon in the taskbar.
@@ -198,6 +199,7 @@ impl App {
             updater: Default::default(),
             store: Default::default(),
             licence_key: String::new(),
+            shop: Default::default(),
             start: false,
             recent: vec![],
             own: vec![],
@@ -926,7 +928,7 @@ impl App {
         let held = ctx.input(|i| i.pointer.any_down() || i.pointer.any_released());
         // A small program window pushes it aside and shrinks it. That is undone once there is room.
         if let Some([x, y, ..]) = kept.filter(|_| !held) {
-            let room = area.size() - vec2(20.0, titlebar::HEIGHT + 20.0);
+            let room = area.size() - vec2(20.0, titlebar::height(&theme) + 20.0);
             window = window.current_pos(pos2(x, y)).min_size(size.min(room).max(vec2(100.0, 60.0)));
         }
         let id = Id::unique("video window");
@@ -1911,6 +1913,23 @@ mod tests {
     }
 
     #[test]
+    fn menus_are_in_the_middle_of_the_title_bar() {
+        let mut s = with_two_tracks();
+        let mut heights = vec![];
+        for compact in [false, true] {
+            s.app.session.config.compact = compact;
+            (0..3).for_each(|_| s.frame(vec![]));
+            let height = titlebar::height(&s.app.theme);
+            for name in ["File", "Settings"] {
+                let off = s.find(name).y - height / 2.0;
+                assert!(off.abs() <= 1.0, "{name} is {off} off, compact: {compact}");
+            }
+            heights.push(height);
+        }
+        assert!(heights[1] < heights[0]);
+    }
+
+    #[test]
     fn gradient_themes_and_the_compact_look_draw() {
         let mut s = with_two_tracks();
         let tall = s.app.view.bars[0].top();
@@ -2340,10 +2359,13 @@ mod tests {
         let mut s = with_two_tracks();
         s.app.dialog = Some(Dialog::Store);
         let mut show = |here: Option<&str>, version: &str, on_sale: bool, failed: Option<&str>, sees: &[&str], not: &[&str]| {
-            let mut offer = if on_sale { offer() } else { Default::default() };
+            let mut offer = offer();
+            if !on_sale {
+                offer.buy.clear();
+            }
             offer.version = version.into();
             let here = here.map(|l| About { missing: 0, version: "1.0.0".into(), licence: l.into() });
-            s.app.store.set(State { offer, here, work: None, failed: failed.map(Into::into) });
+            s.app.store.set(State { offers: vec![offer], here, work: None, failed: failed.map(Into::into) });
             (0..3).for_each(|_| s.frame(vec![]));
             sees.iter().for_each(|t| assert!(s.texts.iter().any(|x| x.0 == *t), "{t} is missing"));
             not.iter().for_each(|t| assert!(!s.texts.iter().any(|x| x.0 == *t), "{t} is shown"));
@@ -2353,6 +2375,14 @@ mod tests {
         show(Some("none"), "1.0.0", true, None, &["Buy for $9", "Activate", "Remove"], &["Take the key off", "Update to 1.0.0"]);
         show(Some("ok"), "1.1.0", true, None, &["Update to 1.1.0", "Take the key off", "Remove"], &["Buy for $9", "Activate"]);
         show(Some("open"), "", false, None, &["Remove"], &["Coming soon.", "Take the key off", "Activate"]);
+        // Only what is on this computer.
+        s.click("Installed");
+        (0..2).for_each(|_| s.frame(vec![]));
+        s.find("Voice separation");
+        s.app.store.set(State { offers: vec![offer()], here: None, work: None, failed: None });
+        (0..2).for_each(|_| s.frame(vec![]));
+        s.find("Nothing installed yet.");
+        assert!(!s.texts.iter().any(|t| t.0 == "Buy for $9"));
     }
 
     #[test]

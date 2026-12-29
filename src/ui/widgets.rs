@@ -488,6 +488,13 @@ pub fn level_right(p: &Painter, at: Pos2, text: impl Into<String>, font: FontId,
     level_job(p, at - vec2(width, 0.0), job)
 }
 
+/// The same, with `at` in its middle.
+pub fn level_center(p: &Painter, at: Pos2, text: impl Into<String>, font: FontId, ink: Color32) -> Rect {
+    let job = text::LayoutJob::simple_singleline(text.into(), font, ink);
+    let width = p.layout_job(job.clone()).size().x;
+    level_job(p, at - vec2(width / 2.0, 0.0), job)
+}
+
 /// A label with a number, level with the knob or slider beside it.
 pub fn number(ui: &mut Ui, text: &str, size: f32, ink: Color32) {
     level_label(ui, text, text::LayoutJob::simple_singleline(text.into(), digits(size), ink));

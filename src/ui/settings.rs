@@ -48,7 +48,7 @@ const LIST: f32 = 184.0;
 impl App {
     pub fn settings(&mut self, ctx: &Context) {
         let theme = self.theme.clone();
-        let size = SIZE.min(ctx.content_rect().size() - vec2(40.0, 2.0 * super::titlebar::HEIGHT + 12.0));
+        let size = SIZE.min(ctx.content_rect().size() - vec2(40.0, 2.0 * super::titlebar::height(&theme) + 12.0));
         let mut close = false;
         let frame = Frame::window(&ctx.global_style()).inner_margin(0).corner_radius(8);
         let modal = Modal::new(Id::unique("settings")).frame(frame).show(ctx, |ui| {

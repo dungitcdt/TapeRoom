@@ -119,7 +119,7 @@ pub fn device(ctx: &Context, theme: &Theme, window: Window<'_>, id: Id, front: C
     let frame = Frame::window(&ctx.global_style()).inner_margin(0).corner_radius(round);
     // The title bar of the app belongs to Windows: a window under it could not be caught again.
     let room = ctx.content_rect();
-    let room = room.with_min_y(room.top() + super::titlebar::HEIGHT);
+    let room = room.with_min_y(room.top() + super::titlebar::height(theme));
     window.id(id).constrain_to(room).title_bar(false).frame(frame).show(ctx, |ui| {
         let spacing = ui.spacing().item_spacing;
         ui.spacing_mut().item_spacing.y = 0.0;

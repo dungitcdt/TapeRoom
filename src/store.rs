@@ -15,7 +15,7 @@ const LARGEST: usize = 100 << 20;
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Offer {
-    id: String,
+    pub id: String,
     pub version: String,
     /// As it is shown, with its currency.
     pub price: String,
@@ -32,24 +32,31 @@ impl Offer {
     }
 }
 
-/// The voice separation in a list.
-fn read(list: &[u8]) -> Result<Offer> {
+/// Everything in a list, which always has the voice separation.
+fn read(list: &[u8]) -> Result<Vec<Offer>> {
     #[derive(Deserialize)]
     struct List {
         addons: Vec<Offer>,
     }
     let list: List = serde_json::from_slice(list).context("addons.json")?;
-    list.addons.into_iter().find(|o| o.id == "stems").context("addons.json")
+    ensure!(list.addons.iter().any(|o| o.id == "stems"), "addons.json");
+    Ok(list.addons)
 }
 
 #[derive(Clone, Debug)]
 pub struct State {
-    pub offer: Offer,
-    /// The add-on on this computer.
+    pub offers: Vec<Offer>,
+    /// The voice separation on this computer.
     pub here: Option<About>,
     /// Something is going on, with how much of it is done if that is known.
     pub work: Option<Option<f32>>,
     pub failed: Option<String>,
+}
+
+impl State {
+    pub fn offer(&self, id: &str) -> Offer {
+        self.offers.iter().find(|o| o.id == id).cloned().unwrap_or_default()
+    }
 }
 
 #[derive(Clone)]
@@ -57,7 +64,7 @@ pub struct Store(Arc<Mutex<State>>);
 
 impl Default for Store {
     fn default() -> Self {
-        Store(Arc::new(Mutex::new(State { offer: read(LIST.as_bytes()).unwrap_or_default(), here: None, work: None, failed: None })))
+        Store(Arc::new(Mutex::new(State { offers: read(LIST.as_bytes()).unwrap_or_default(), here: None, work: None, failed: None })))
     }
 }
 
@@ -78,8 +85,8 @@ impl Store {
         self.work(wake, |s| {
             s.see();
             // Without a network the list that came with this version stays.
-            if let Ok(offer) = update::get(&format!("https://raw.githubusercontent.com/{REPO}/main/store/addons.json"), 1 << 20, &|_| ()).and_then(|l| read(&l)) {
-                s.0.lock().unwrap().offer = offer;
+            if let Ok(offers) = update::get(&format!("https://raw.githubusercontent.com/{REPO}/main/store/addons.json"), 1 << 20, &|_| ()).and_then(|l| read(&l)) {
+                s.0.lock().unwrap().offers = offers;
             }
             Ok(())
         });
@@ -141,7 +148,7 @@ impl Store {
     }
 
     fn fetch(&self, wake: &Wake) -> Result<PathBuf> {
-        let offer = self.state().offer;
+        let offer = self.state().offer("stems");
         ensure!(offer.on_sale(), "addons.json");
         let data = update::get(&offer.url, LARGEST, &|have| {
             self.0.lock().unwrap().work = Some(Some((have as f32 / offer.size.max(1) as f32).min(1.0)));
@@ -174,7 +181,7 @@ pub mod tests {
 
     #[test]
     fn only_a_complete_offer_is_sold_and_only_the_right_file_kept() {
-        assert!(!read(LIST.as_bytes()).unwrap().version.is_empty());
+        assert!(!read(LIST.as_bytes()).unwrap()[0].version.is_empty());
         let offer = on_sale();
         assert!(offer.on_sale());
         for broken in [Offer { buy: "http://a".into(), ..offer.clone() }, Offer { url: String::new(), ..offer.clone() }, Offer { sha256: String::new(), ..offer.clone() }] {
