@@ -114,7 +114,7 @@ impl App {
             let back = ui.painter().add(Shape::Noop);
             let card = ui.push_id(slot.uid, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
-                let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+                let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
                 let r = ui.interact(head, ui.scope_id().with("head"), Sense::click_and_drag());
                 r.widget_info(|| WidgetInfo::selected(Role::Button, true, !folded, kind.name()));
                 mixer::drag_effect(&r, theme, slot);
@@ -132,12 +132,18 @@ impl App {
                 let fade = if moving == Some(slot.uid) { 0.4 } else { 1.0 };
                 let p = ui.painter();
                 level(p, head.left_center() + vec2(28.0, 0.0), kind.name(), strong(10.5), ink.gamma_multiply(fade));
-                p.text(head.right_center() - vec2(32.0, 0.0), Align2::CENTER_CENTER, if folded { icon::NEXT } else { icon::DOWN }, super::theme::icons(7.5), *theme.text_dim);
-                let cross = Rect::from_center_size(head.right_center() - vec2(13.0, 0.0), Vec2::splat(18.0));
-                let mut end = super::timeline::child(ui, "end", cross, head);
-                if tool_button(&mut end, theme, Glyph::Font(icon::CLOSE), None, cross.size(), tr("Remove")).clicked() {
-                    remove = Some(i);
-                }
+                let buttons = Rect::from_center_size(head.right_center() - vec2(23.0, 0.0), vec2(38.0, 18.0));
+                let mut end = super::timeline::child(ui, "end", buttons, head);
+                end.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let size = Vec2::splat(18.0);
+                    if tool_button(ui, theme, Glyph::Fold(folded), None, size, if folded { tr("Unfold") } else { tr("Fold") }).clicked() {
+                        folded = !folded;
+                    }
+                    if tool_button(ui, theme, Glyph::Cross, None, size, tr("Remove")).clicked() {
+                        remove = Some(i);
+                    }
+                });
                 context(&r).show(|ui| {
                     ui.menu_button(tr("Presets"), |ui| {
                         if let Some(w) = super::effects::preset_menu(ui, &self.presets, slot) {
@@ -152,6 +158,13 @@ impl App {
                     }
                 });
                 if !folded {
+                    // A groove under the title: dark, with light on its lower edge.
+                    let px = 1.0 / ui.ctx().pixels_per_point();
+                    let y = ui.painter().round_to_pixel_center(head.bottom());
+                    let across = head.x_range().shrink(1.0);
+                    ui.painter().hline(across, y, super::theme::hair(*theme.outline));
+                    ui.painter().hline(across, y + px, super::theme::hair(Color32::from_white_alpha(if theme.dark { 14 } else { 150 })));
+                    ui.add_space(4.0);
                     Frame::new().inner_margin(Margin { left: 5, right: 5, top: 0, bottom: 8 }).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         if slot.bypass {

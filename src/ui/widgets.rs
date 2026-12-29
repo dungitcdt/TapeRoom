@@ -75,6 +75,9 @@ pub enum Glyph {
     PreRoll,
     Return,
     SnapPlayhead,
+    /// Beside each other on a card, drawn with the same line: open or folded, and away with it.
+    Fold(bool),
+    Cross,
     Font(&'static str),
     /// The same as a solid shape, if there is one.
     Solid(&'static str),
@@ -114,6 +117,15 @@ pub fn draw_glyph(p: &Painter, c: Pos2, glyph: Glyph, size: f32, ink: Color32) {
             p.add(Shape::line(points.collect(), thick));
             for x in [-3.8, 3.8] {
                 p.line_segment([at(x, -5.2), at(x, -3.0)], thick);
+            }
+        }
+        Glyph::Fold(folded) => {
+            let points = [(-4.4, -2.2), (0.0, 2.2), (4.4, -2.2)].map(|(x, y)| if folded { at(y, x) } else { at(x, y) });
+            p.add(Shape::line(points.to_vec(), Stroke::new(1.7 * k, ink)));
+        }
+        Glyph::Cross => {
+            for y in [-3.9, 3.9] {
+                p.line_segment([at(-3.9, y), at(3.9, -y)], Stroke::new(1.7 * k, ink));
             }
         }
         Glyph::CountIn => {
