@@ -125,7 +125,7 @@ pub struct App {
     /// For a dark or a light theme, large panels and bars.
     lights: Option<(bool, [TextureHandle; 2])>,
     /// Grain and knobs, once a theme has asked for them.
-    art: Option<[TextureHandle; 2]>,
+    art: Option<[TextureHandle; 3]>,
     /// The Effects tab shows the master as long as this track stays selected.
     master_effects: Option<Option<u64>>,
     title: String,
@@ -1090,8 +1090,8 @@ impl App {
         }
         self.theme.lights = self.lights.as_ref().map(|(_, [wall, bar])| theme::Lights { wall: wall.id(), bar: bar.id() });
         self.theme.art = self.theme.hardware.then(|| {
-            let [grain, cap] = self.art.get_or_insert_with(|| hardware::load(ctx));
-            hardware::Art { grain: grain.id(), cap: cap.id() }
+            let [grain, fade, cap] = self.art.get_or_insert_with(|| hardware::load(ctx));
+            hardware::Art { grain: grain.id(), fade: fade.id(), cap: cap.id() }
         });
         let busy = self.session.playing() || self.session.recording.is_some();
         self.theme.glass = self.canvas.update(ctx, &self.theme, &mut self.session.config.wallpaper, busy);

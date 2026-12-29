@@ -51,7 +51,7 @@ impl App {
                     }
                 });
             };
-            super::hardware::device(ctx, &theme, window, Id::unique("effect").with(uid), if theme.hardware { *theme.control_hover } else { *theme.panel }, &place, &mut open, head, |ui| {
+            super::hardware::device(ctx, &theme, window, Id::unique("effect").with(uid), super::hardware::plate(&theme), &place, &mut open, head, |ui| {
                 let slot = &mut **shared.borrow_mut();
                 ui.horizontal(|ui| {
                     word(ui, kind.name(), FontId::proportional(15.0), *theme.text);

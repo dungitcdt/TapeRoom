@@ -10,6 +10,8 @@ use std::f32::consts::{PI, TAU};
 pub struct Art {
     /// Fine powder coating, light and shade only. Repeats.
     pub grain: TextureId,
+    /// Shade that grows towards the lower edge of a plate.
+    pub fade: TextureId,
     /// The cap of a knob.
     pub cap: TextureId,
 }
@@ -17,10 +19,11 @@ pub struct Art {
 /// Points along one side of the repeating pictures.
 const TILE: usize = 256;
 
-pub fn load(ctx: &Context) -> [TextureHandle; 2] {
+pub fn load(ctx: &Context) -> [TextureHandle; 3] {
     let cap = TextureOptions::LINEAR.with_mipmap_mode(Some(TextureFilter::Linear));
     [
         ctx.load_texture("grain", grain_picture(), TextureOptions::LINEAR_REPEAT),
+        ctx.load_texture("fade", fade_picture(), TextureOptions::LINEAR),
         ctx.load_texture("cap", cap_picture(), cap),
     ]
 }
@@ -33,29 +36,48 @@ fn chance(x: usize, y: usize, seed: u32) -> f32 {
     (h ^ (h >> 15)) as f32 / u32::MAX as f32
 }
 
-/// Smooth noise with spots of `w` by `h` points, which must divide `TILE`.
-fn spots(x: usize, y: usize, w: usize, h: usize, seed: u32) -> f32 {
-    let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
-    let (i, j) = (x / w, y / h);
-    let (u, v) = (smooth((x % w) as f32 / w as f32), smooth((y % h) as f32 / h as f32));
-    let at = |i: usize, j: usize| chance(i % (TILE / w), j % (TILE / h), seed);
-    let (top, bottom) = (at(i, j) + (at(i + 1, j) - at(i, j)) * u, at(i, j + 1) + (at(i + 1, j + 1) - at(i, j + 1)) * u);
-    top + (bottom - top) * v
+/// Noise in the repeating picture, smoothed to bumps of about `size` points and
+/// brought to a spread of 1.
+fn bumps(size: f32, seed: u32) -> Vec<f32> {
+    let reach = (size * 3.0).ceil() as usize;
+    let weights: Vec<f32> = (0..=2 * reach).map(|i| (-0.5 * ((i as f32 - reach as f32) / size).powi(2)).exp()).collect();
+    // Once along each side; the picture goes on at its other end.
+    let blur = |from: &[f32], step: (usize, usize)| -> Vec<f32> {
+        (0..TILE * TILE).map(|i| {
+            let (x, y) = (i % TILE + TILE - reach * step.0, i / TILE + TILE - reach * step.1);
+            weights.iter().enumerate().map(|(k, w)| w * from[(y + k * step.1) % TILE * TILE + (x + k * step.0) % TILE]).sum()
+        }).collect()
+    };
+    let raw: Vec<f32> = (0..TILE * TILE).map(|i| chance(i % TILE, i / TILE, seed) - 0.5).collect();
+    let mut soft = blur(&blur(&raw, (1, 0)), (0, 1));
+    let spread = (soft.iter().map(|v| v * v).sum::<f32>() / soft.len() as f32).sqrt();
+    soft.iter_mut().for_each(|v| *v /= spread);
+    soft
 }
 
-/// A height map seen in light from the upper left, as light and shade to lay over a colour.
-fn relief(height: impl Fn(usize, usize) -> f32, light: f32, shade: f32) -> ColorImage {
-    let heights: Vec<f32> = (0..TILE * TILE).map(|i| height(i % TILE, i / TILE)).collect();
+/// Matt moulded plastic: fine round pimples, alike in every direction, as they
+/// look in the soft light of a room. A lamp from one side would make streaks of them.
+fn grain_picture() -> ColorImage {
+    let (fine, wide) = (bumps(0.6, 7), bumps(1.6, 5));
     let pixels = (0..TILE * TILE).map(|i| {
-        let (x, y) = (i % TILE, i / TILE);
-        let slope = heights[i] - heights[(y + 1) % TILE * TILE + (x + 1) % TILE];
-        if slope > 0.0 { Color32::from_white_alpha((slope * light * 255.0).min(90.0) as u8) } else { Color32::from_black_alpha((-slope * shade * 255.0).min(150.0) as u8) }
+        let below = (i + TILE) % (TILE * TILE);
+        // Tops are lighter than the ground, and a touch of the light comes from above.
+        let v = fine[i] + 0.3 * (fine[i] - fine[below]) + 0.35 * wide[i];
+        let level = 0.03 * (v + 0.5 * (v - 2.0).max(0.0));
+        let cover = (level.abs().min(1.0) * 255.0) as u8;
+        if level > 0.0 { Color32::from_white_alpha(cover) } else { Color32::from_black_alpha((level.abs().min(0.5) * 2.0 * 255.0) as u8) }
     });
     ColorImage::new([TILE, TILE], pixels.collect())
 }
 
-fn grain_picture() -> ColorImage {
-    relief(|x, y| 0.7 * chance(x, y, 7) + 0.5 * spots(x, y, 2, 2, 5), 0.06, 0.20)
+/// Even over the upper third, then a seventh darker at the bottom.
+fn fade_picture() -> ColorImage {
+    const N: usize = 64;
+    let shade = |y: usize| {
+        let t = ((y as f32 / (N - 1) as f32 - 0.3) / 0.7).max(0.0);
+        Color32::from_black_alpha((0.15 * t.powf(1.2) * 255.0).round() as u8)
+    };
+    ColorImage::new([1, N], (0..N).map(shade).collect())
 }
 
 fn cap_picture() -> ColorImage {
@@ -90,9 +112,12 @@ pub fn face(p: &Painter, theme: &Theme, rect: Rect, round: u8, color: Color32) -
         let color = Color32::from_black_alpha(if theme.dark { dark } else { light });
         Shape::from(Shadow { offset: [0, y], blur, spread: 0, color }.as_shape(rect, round))
     };
-    let mut parts = vec![shadow(4, 10, 110, 34), shadow(1, 2, 120, 30), Shape::rect_filled(rect, round, color)];
+    let mut parts = vec![shadow(2, 6, 46, 16), shadow(1, 1, 50, 14), Shape::rect_filled(rect, round, color)];
     if let Some(art) = theme.art {
-        parts.push(grain(p, rect, round, art.grain, 0.55));
+        let all = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+        parts.push(epaint::RectShape::filled(rect, round, Color32::WHITE).with_texture(art.fade, all).into());
+        // Hardly to be seen; it also hides the steps of the shade.
+        parts.push(grain(p, rect, round, art.grain, 0.13));
     }
     parts.push(rim(p, theme, rect, round));
     Shape::Vec(parts)
@@ -106,7 +131,7 @@ fn rim(p: &Painter, theme: &Theme, rect: Rect, round: u8) -> Shape {
     let r = (f32::from(round) - 1.5 * px).max(0.0);
     let corners = [(inner.left_top(), vec2(r, r), 0.5), (inner.right_top(), vec2(-r, r), 0.75), (inner.right_bottom(), vec2(-r, -r), 0.0), (inner.left_bottom(), vec2(r, -r), 0.25)];
     let points: Vec<_> = corners.iter().flat_map(|(at, to, from)| (0..=6).map(move |i| *at + *to + Vec2::angled((from + i as f32 / 24.0) * TAU) * r)).collect();
-    let (light, reach) = (if theme.dark { 46.0 } else { 230.0 }, (rect.height() * 0.6).min(90.0));
+    let (light, reach) = (if theme.dark { 28.0 } else { 230.0 }, (rect.height() * 0.6).min(90.0));
     let top = inner.top();
     let glow = epaint::PathStroke::new_uv(px, move |_, at| {
         let left = (1.0 - (at.y - top) / reach).clamp(0.0, 1.0);
@@ -133,9 +158,11 @@ pub fn well(theme: &Theme) -> Color32 {
     if theme.hardware { mix(*theme.background, *theme.lcd, 0.45) } else { *theme.toolbar }
 }
 
-/// The plate of a window with settings and text, darker than that of an effect.
+/// The plate of a window: charcoal, with less colour in it than the bars.
 pub fn plate(theme: &Theme) -> Color32 {
-    if theme.hardware { mix(*theme.panel, *theme.toolbar, 0.35) } else { *theme.panel }
+    let c = *theme.toolbar;
+    let grey = Color32::from_gray(((u16::from(c.r()) + u16::from(c.g()) + u16::from(c.b())) / 3) as u8);
+    if theme.hardware { mix(mix(c, grey, 0.6), Color32::BLACK, 0.04) } else { *theme.panel }
 }
 
 /// Height of the line above the front of a device.
